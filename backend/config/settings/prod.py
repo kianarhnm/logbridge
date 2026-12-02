@@ -15,6 +15,40 @@ from .base import (
 
 DEBUG = False
 
+if not REDIS_URL:  # noqa: F405
+    import warnings
+
+    warnings.warn(
+        "REDIS_URL is not set: API rate limiting uses per-process memory and is NOT "
+        "effective on serverless deployments. Configure a shared Redis cache.",
+        RuntimeWarning,
+        stacklevel=1,
+    )
+
+# Report ALL missing required variables in ONE clear message (so a truncated build log
+# on Vercel still shows exactly what to configure). Still fails closed: no defaults.
+_missing_env = [
+    name
+    for name in (
+        "DJANGO_SECRET_KEY",
+        "ALLOWED_HOSTS",
+        "CORS_ALLOWED_ORIGINS",
+        "CSRF_TRUSTED_ORIGINS",
+    )
+    if not os.environ.get(name, "").strip()
+]
+if not os.environ.get("DATABASE_URL", "").strip() and not all(
+    os.environ.get(name, "").strip()
+    for name in ("POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD")
+):
+    _missing_env.append("DATABASE_URL")
+if _missing_env:
+    raise ImproperlyConfigured(
+        "MISSING REQUIRED ENVIRONMENT VARIABLES: "
+        + ", ".join(_missing_env)
+        + ". Add them in Vercel > Project > Settings > Environment Variables, then redeploy."
+    )
+
 SECRET_KEY = get_required_env("DJANGO_SECRET_KEY")
 if SECRET_KEY == "replace-with-a-long-random-secret-key":
     raise ImproperlyConfigured(
