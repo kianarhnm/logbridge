@@ -1,0 +1,260 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useState } from 'react';
+import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom';
+import { LogBridgeLogo } from '../components/common/LogBridgeLogo';
+import { ThemeLangControls } from '../components/common/ThemeLangControls';
+import { useUiPreferences } from '../context/UiPreferencesContext';
+import { useAuthSession } from '../context/AuthSessionContext';
+import {
+  Activity,
+  Briefcase,
+  ChevronDown,
+  LogIn,
+  LogOut,
+  Menu,
+  Shield,
+  UserPlus,
+  X,
+} from 'lucide-react';
+
+export const PublicLayout: React.FC = () => {
+  const { t } = useUiPreferences();
+  const { currentAccount, logout } = useAuthSession();
+  const navigate = useNavigate();
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [envMenuOpen, setEnvMenuOpen] = useState(false);
+
+  const navLinks = [
+    { to: '/', label: t('خانه', 'Home'), end: true },
+    { to: '/how-it-works', label: t('نحوه عملکرد', 'How It Works') },
+    { to: '/features', label: t('ویژگی‌ها', 'Features') },
+    { to: '/domains', label: t('۶ ماژول', '6 Domains') },
+    { to: '/experts', label: t('متخصصان', 'Experts') },
+    { to: '/pricing', label: t('تعرفه‌ها', 'Pricing') },
+    { to: '/docs', label: t('مستندات', 'Docs') },
+  ];
+
+  return (
+    <div className="min-h-screen bg-[var(--bg-app)] text-[var(--text-primary)] flex flex-col">
+      {/* Public Top Navigation */}
+      <header className="sticky top-0 z-40 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur-md">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+          <Link to="/" className="shrink-0">
+            <LogBridgeLogo size="sm" showTagline={false} />
+          </Link>
+
+          {/* Desktop Public Nav */}
+          <nav className="hidden lg:flex items-center gap-1">
+            {navLinks.map((item) => (
+              <NavLink
+                key={item.to}
+                to={item.to}
+                end={item.end}
+                className={({ isActive }) =>
+                  `px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition ${
+                    isActive
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-panel)]'
+                  }`
+                }
+              >
+                {item.label}
+              </NavLink>
+            ))}
+          </nav>
+
+          {/* Right/End Auth & Preference Controls */}
+          <div className="flex items-center gap-2 shrink-0">
+            <ThemeLangControls />
+
+            {!currentAccount ? (
+              <div className="hidden sm:flex items-center gap-2">
+                <Link
+                  to="/login"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:border-emerald-500 text-xs font-bold whitespace-nowrap transition"
+                >
+                  <LogIn className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span>{t('ورود دمو', 'Demo Sign In')}</span>
+                </Link>
+                <Link
+                  to="/register-organization"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold whitespace-nowrap transition shadow-xs"
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  <span>{t('شروع سازمان', 'Start Org')}</span>
+                </Link>
+              </div>
+            ) : (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setEnvMenuOpen(!envMenuOpen)}
+                  className="flex items-center gap-2 px-3 py-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 text-xs font-bold text-[var(--text-primary)] cursor-pointer"
+                >
+                  <span className="w-6 h-6 rounded-lg bg-emerald-600 text-white text-[10px] font-mono flex items-center justify-center">
+                    {currentAccount.avatar}
+                  </span>
+                  <span className="hidden md:inline max-w-[120px] truncate">{currentAccount.name}</span>
+                  <ChevronDown className="w-3.5 h-3.5 opacity-70" />
+                </button>
+
+                {envMenuOpen && (
+                  <div className="absolute end-0 mt-2 w-64 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-strong)] shadow-xl p-2 z-50 space-y-1">
+                    <div className="px-3 py-2 border-b border-[var(--border-subtle)]">
+                      <p className="text-xs font-bold">{currentAccount.name}</p>
+                      <p className="text-[10px] text-[var(--text-muted)] font-mono">{currentAccount.email}</p>
+                    </div>
+                    {currentAccount.orgMemberships.map((m) => (
+                      <button
+                        key={m.organizationId}
+                        onClick={() => {
+                          setEnvMenuOpen(false);
+                          navigate(`/org/${m.organizationSlug}/overview`);
+                        }}
+                        className="w-full flex items-center gap-2 px-3 py-2 rounded-xl hover:bg-[var(--bg-surface)] text-xs font-bold text-start cursor-pointer"
+                      >
+                        <Activity className="w-4 h-4 text-emerald-500 shrink-0" />
+                        <span className="truncate">{m.organizationName.en}</span>
+                      </button>
+                    ))}
+                    {currentAccount.environments.includes('expert') && (
+                      <button
+                        onClick={() => {
+                          setEnvMenuOpen(false);
+                          navigate('/expert');
+                        }}
+                        className="w-full flex items-center gap-2 px-3 py-2 rounded-xl hover:bg-[var(--bg-surface)] text-xs font-bold text-start cursor-pointer"
+                      >
+                        <Briefcase className="w-4 h-4 text-sky-500 shrink-0" />
+                        <span>{t('میزکار متخصص', 'Expert Workspace')}</span>
+                      </button>
+                    )}
+                    {currentAccount.isPlatformAdmin && (
+                      <button
+                        onClick={() => {
+                          setEnvMenuOpen(false);
+                          navigate('/admin');
+                        }}
+                        className="w-full flex items-center gap-2 px-3 py-2 rounded-xl hover:bg-[var(--bg-surface)] text-xs font-bold text-start cursor-pointer"
+                      >
+                        <Shield className="w-4 h-4 text-violet-500 shrink-0" />
+                        <span>{t('پنل مدیر پلتفرم', 'Platform Admin')}</span>
+                      </button>
+                    )}
+                    <div className="pt-1 border-t border-[var(--border-subtle)]">
+                      <button
+                        onClick={() => {
+                          setEnvMenuOpen(false);
+                          logout();
+                        }}
+                        className="w-full flex items-center gap-2 px-3 py-2 rounded-xl hover:bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-bold cursor-pointer"
+                      >
+                        <LogOut className="w-4 h-4" />
+                        <span>{t('خروج از حساب', 'Sign Out')}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
+              className="lg:hidden p-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] cursor-pointer"
+              aria-label="Toggle Menu"
+            >
+              {mobileMenuOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
+            </button>
+          </div>
+        </div>
+
+        {/* Mobile Drawer */}
+        {mobileMenuOpen && (
+          <div className="lg:hidden border-t border-[var(--border-subtle)] bg-[var(--bg-card)] px-4 py-3 space-y-2">
+            <div className="grid grid-cols-2 gap-1.5">
+              {navLinks.map((item) => (
+                <NavLink
+                  key={item.to}
+                  to={item.to}
+                  end={item.end}
+                  onClick={() => setMobileMenuOpen(false)}
+                  className={({ isActive }) =>
+                    `px-3 py-2 rounded-xl text-xs font-bold ${
+                      isActive ? 'bg-emerald-600 text-white' : 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
+                    }`
+                  }
+                >
+                  {item.label}
+                </NavLink>
+              ))}
+            </div>
+            {!currentAccount && (
+              <div className="flex gap-2 pt-2 border-t border-[var(--border-subtle)]">
+                <Link
+                  to="/login"
+                  onClick={() => setMobileMenuOpen(false)}
+                  className="flex-1 text-center py-2 rounded-xl border border-[var(--border-subtle)] text-xs font-bold"
+                >
+                  {t('ورود', 'Sign In')}
+                </Link>
+                <Link
+                  to="/register-organization"
+                  onClick={() => setMobileMenuOpen(false)}
+                  className="flex-1 text-center py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold"
+                >
+                  {t('ثبت‌نام سازمان', 'Register Org')}
+                </Link>
+              </div>
+            )}
+          </div>
+        )}
+      </header>
+
+      {/* Main Content */}
+      <main className="flex-1">
+        <Outlet />
+      </main>
+
+      {/* Public Footer */}
+      <footer className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] py-10 mt-12">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 grid grid-cols-1 md:grid-cols-4 gap-8 text-xs">
+          <div className="space-y-3 md:col-span-2">
+            <LogBridgeLogo size="sm" showTagline />
+            <p className="text-[var(--text-secondary)] leading-relaxed max-w-md">
+              {t(
+                'پلتفرم رخدادمحور عملیات فناوری اطلاعات و همکاری با متخصصان: اتصال ابزارهای پایش موجود، همبسته‌سازی رخدادها، پالایش کنترل‌شده اسرار پیش از اشتراک‌گذاری و حفظ دانش حل بحران.',
+                'Incident-Centric IT Operations & Expert Collaboration Platform. Connects your existing monitoring tools, correlates events into incidents, enforces sanitization review gates before specialist sharing, and turns approved resolutions into runbooks.'
+              )}
+            </p>
+            <span className="inline-block font-mono text-[10px] px-2.5 py-1 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-300">
+              {t('نمایش رابط کاربری تعاملی (حالت دمو / بدون بک‌اند فعال)', 'Frontend Demonstration Build — Isolated Demo Data & Session')}
+            </span>
+          </div>
+          <div className="space-y-2">
+            <h4 className="font-extrabold text-[var(--text-primary)]">{t('پلتفرم', 'Platform')}</h4>
+            <div className="flex flex-col gap-1.5 text-[var(--text-secondary)]">
+              <Link to="/features" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('ویژگی‌ها', 'Features')}</Link>
+              <Link to="/how-it-works" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('فرآیند ۶ گام', 'How It Works')}</Link>
+              <Link to="/domains" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('۶ ماژول پایش', '6 Monitoring Modules')}</Link>
+              <Link to="/docs" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('مستندات فنی', 'Documentation')}</Link>
+            </div>
+          </div>
+          <div className="space-y-2">
+            <h4 className="font-extrabold text-[var(--text-primary)]">{t('شروع به کار', 'Get Started')}</h4>
+            <div className="flex flex-col gap-1.5 text-[var(--text-secondary)]">
+              <Link to="/login" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('ورود به محیط‌های دمو', 'Demo Sign In')}</Link>
+              <Link to="/register-organization" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('ثبت‌نام سازمان جدید', 'Register Organization')}</Link>
+              <Link to="/experts/apply" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('درخواست عضویت متخصصان', 'Apply as Expert')}</Link>
+              <Link to="/pricing" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('طرح‌ها و تعرفه', 'Plans & Pricing')}</Link>
+            </div>
+          </div>
+        </div>
+      </footer>
+    </div>
+  );
+};

@@ -1,0 +1,232 @@
+"""DRF serializers for Phase 5.5 Alert Rules and Alerts (never exposing raw telemetry payloads)."""
+
+from __future__ import annotations
+
+from rest_framework import serializers
+
+from apps.alerts.models import Alert, AlertRule
+from apps.alerts.validators import (
+    MAX_COOLDOWN_SECONDS,
+    MAX_EVALUATION_WINDOW_SECONDS,
+    MIN_EVALUATION_WINDOW_SECONDS,
+)
+from apps.rbac.catalog import CanonicalModule
+from apps.telemetry.models import LogEvent
+
+
+class AlertRuleSerializer(serializers.ModelSerializer):
+    """Read serializer for AlertRule metadata and validated condition configuration."""
+
+    service_slug = serializers.CharField(source="service.slug", read_only=True)
+    environment_slug = serializers.CharField(
+        source="environment.slug",
+        read_only=True,
+        allow_null=True,
+    )
+
+    class Meta:
+        model = AlertRule
+        fields = [
+            "id",
+            "organization",
+            "service",
+            "service_slug",
+            "environment",
+            "environment_slug",
+            "monitoring_module",
+            "name",
+            "description",
+            "rule_type",
+            "condition_config",
+            "severity",
+            "is_enabled",
+            "evaluation_window_seconds",
+            "cooldown_seconds",
+            "reopen_on_recurrence",
+            "is_archived",
+            "archived_at",
+            "archived_by",
+            "archived_by_membership",
+            "created_by",
+            "created_by_membership",
+            "updated_by",
+            "updated_by_membership",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = fields
+
+
+class AlertRuleCreateSerializer(serializers.Serializer):
+    """Validated request body for creating an AlertRule."""
+
+    service_id = serializers.UUIDField()
+    environment_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    monitoring_module = serializers.ChoiceField(
+        choices=CanonicalModule.choices,
+        default=CanonicalModule.SOFTWARE,
+        required=False,
+    )
+    name = serializers.CharField(max_length=160)
+    description = serializers.CharField(required=False, allow_blank=True, default="")
+    rule_type = serializers.ChoiceField(choices=AlertRule.RuleType.choices)
+    condition_config = serializers.DictField()
+    severity = serializers.ChoiceField(
+        choices=LogEvent.Severity.choices,
+        default=LogEvent.Severity.ERROR,
+        required=False,
+    )
+    is_enabled = serializers.BooleanField(default=True, required=False)
+    evaluation_window_seconds = serializers.IntegerField(
+        min_value=MIN_EVALUATION_WINDOW_SECONDS,
+        max_value=MAX_EVALUATION_WINDOW_SECONDS,
+        default=300,
+        required=False,
+    )
+    cooldown_seconds = serializers.IntegerField(
+        min_value=0,
+        max_value=MAX_COOLDOWN_SECONDS,
+        default=300,
+        required=False,
+    )
+    reopen_on_recurrence = serializers.BooleanField(default=False, required=False)
+
+
+class AlertRuleUpdateSerializer(serializers.Serializer):
+    """Validated partial update payload for AlertRule."""
+
+    environment_id = serializers.UUIDField(required=False, allow_null=True)
+    monitoring_module = serializers.ChoiceField(
+        choices=CanonicalModule.choices,
+        required=False,
+    )
+    name = serializers.CharField(max_length=160, required=False)
+    description = serializers.CharField(required=False, allow_blank=True)
+    rule_type = serializers.ChoiceField(choices=AlertRule.RuleType.choices, required=False)
+    condition_config = serializers.DictField(required=False)
+    severity = serializers.ChoiceField(choices=LogEvent.Severity.choices, required=False)
+    is_enabled = serializers.BooleanField(required=False)
+    evaluation_window_seconds = serializers.IntegerField(
+        min_value=MIN_EVALUATION_WINDOW_SECONDS,
+        max_value=MAX_EVALUATION_WINDOW_SECONDS,
+        required=False,
+    )
+    cooldown_seconds = serializers.IntegerField(
+        min_value=0,
+        max_value=MAX_COOLDOWN_SECONDS,
+        required=False,
+    )
+    reopen_on_recurrence = serializers.BooleanField(required=False)
+
+
+class AlertLastEventSummarySerializer(serializers.Serializer):
+    """Restricted summary of the latest triggering LogEvent (no raw telemetry payload)."""
+
+    id = serializers.UUIDField()
+    source = serializers.CharField()
+    source_event_id = serializers.CharField()
+    event_type = serializers.CharField()
+    severity = serializers.CharField()
+    occurred_at = serializers.DateTimeField()
+    received_at = serializers.DateTimeField()
+    fingerprint = serializers.CharField()
+
+
+class AlertLastMetricPointSummarySerializer(serializers.Serializer):
+    """Restricted summary of the latest triggering MetricPoint."""
+
+    id = serializers.UUIDField()
+    series_id = serializers.UUIDField()
+    metric_name = serializers.CharField()
+    metric_type = serializers.CharField()
+    unit = serializers.CharField()
+    value = serializers.FloatField()
+    timestamp = serializers.DateTimeField()
+
+
+class AlertSerializer(serializers.ModelSerializer):
+    """Read serializer for correlated Alerts without exposing raw telemetry payloads."""
+
+    service_slug = serializers.CharField(source="service.slug", read_only=True)
+    environment_slug = serializers.CharField(
+        source="environment.slug",
+        read_only=True,
+        allow_null=True,
+    )
+    rule_name = serializers.CharField(source="rule.name", read_only=True)
+    rule_type = serializers.CharField(source="rule.rule_type", read_only=True)
+    last_log_event_summary = serializers.SerializerMethodField()
+    last_metric_point_summary = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Alert
+        fields = [
+            "id",
+            "organization",
+            "service",
+            "service_slug",
+            "environment",
+            "environment_slug",
+            "rule",
+            "rule_name",
+            "rule_type",
+            "monitoring_module",
+            "title",
+            "description",
+            "severity",
+            "status",
+            "first_detected_at",
+            "last_detected_at",
+            "last_notified_at",
+            "occurrence_count",
+            "fingerprint",
+            "acknowledged_at",
+            "acknowledged_by",
+            "acknowledged_by_membership",
+            "resolved_at",
+            "resolved_by",
+            "resolved_by_membership",
+            "reopened_at",
+            "reopened_by",
+            "reopened_by_membership",
+            "last_log_event",
+            "last_log_event_summary",
+            "last_metric_point",
+            "last_metric_point_summary",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = fields
+
+    def get_last_log_event_summary(self, obj: Alert) -> dict[str, object] | None:
+        if obj.last_log_event_id is None:
+            return None
+        ev = obj.last_log_event
+        return AlertLastEventSummarySerializer(
+            {
+                "id": ev.id,
+                "source": ev.source,
+                "source_event_id": ev.source_event_id,
+                "event_type": ev.event_type,
+                "severity": ev.severity,
+                "occurred_at": ev.occurred_at,
+                "received_at": ev.received_at,
+                "fingerprint": ev.fingerprint,
+            }
+        ).data
+
+    def get_last_metric_point_summary(self, obj: Alert) -> dict[str, object] | None:
+        if obj.last_metric_point_id is None:
+            return None
+        pt = obj.last_metric_point
+        return AlertLastMetricPointSummarySerializer(
+            {
+                "id": pt.id,
+                "series_id": pt.series_id,
+                "metric_name": pt.series.name,
+                "metric_type": pt.series.metric_type,
+                "unit": pt.series.unit,
+                "value": pt.value,
+                "timestamp": pt.timestamp,
+            }
+        ).data

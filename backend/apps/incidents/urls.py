@@ -1,0 +1,81 @@
+"""Organization-scoped Incident URL routing under /api/v1/organizations/<slug>/."""
+
+from django.urls import path
+
+from apps.incidents.views import (
+    IncidentAcknowledgeView,
+    IncidentAlertsView,
+    IncidentAssignView,
+    IncidentCloseView,
+    IncidentDetailView,
+    IncidentEvidenceView,
+    IncidentInvestigateView,
+    IncidentListCreateView,
+    IncidentNotesCreateView,
+    IncidentResolveView,
+    IncidentSeverityView,
+    IncidentTimelineView,
+)
+
+urlpatterns = [
+    path(
+        "incidents/",
+        IncidentListCreateView.as_view(),
+        name="org-incident-list-create",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/",
+        IncidentDetailView.as_view(),
+        name="org-incident-detail",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/timeline/",
+        IncidentTimelineView.as_view(),
+        name="org-incident-timeline",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/alerts/",
+        IncidentAlertsView.as_view(),
+        name="org-incident-alerts",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/evidence/",
+        IncidentEvidenceView.as_view(),
+        name="org-incident-evidence",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/acknowledge/",
+        IncidentAcknowledgeView.as_view(),
+        name="org-incident-acknowledge",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/investigate/",
+        IncidentInvestigateView.as_view(),
+        name="org-incident-investigate",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/assign/",
+        IncidentAssignView.as_view(),
+        name="org-incident-assign",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/severity/",
+        IncidentSeverityView.as_view(),
+        name="org-incident-severity",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/notes/",
+        IncidentNotesCreateView.as_view(),
+        name="org-incident-note-create",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/resolve/",
+        IncidentResolveView.as_view(),
+        name="org-incident-resolve",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/close/",
+        IncidentCloseView.as_view(),
+        name="org-incident-close",
+    ),
+]

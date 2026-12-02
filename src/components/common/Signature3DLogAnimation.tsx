@@ -30,16 +30,18 @@ export const Signature3DLogAnimation: React.FC<Signature3DLogAnimationProps> = (
     ingestRate: '4.8k',
     eventId: 'EVT-9842',
     status: 'NORMALIZED',
-    leakAudit: '0-LEAK',
+    leakAudit: 'MASK_GUARD',
   });
 
   const mouseRef = useRef({ x: 0, y: 0, targetX: 0, targetY: 0, isDown: false, lastX: 0, lastY: 0 });
 
   useEffect(() => {
     // Check system prefers-reduced-motion
-    const mediaQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
-    if (mediaQuery.matches) {
-      setIsReducedMotion(true);
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      const mediaQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+      if (mediaQuery.matches) {
+        setIsReducedMotion(true);
+      }
     }
   }, []);
 
@@ -75,11 +77,16 @@ export const Signature3DLogAnimation: React.FC<Signature3DLogAnimationProps> = (
     camera.position.set(0, 30, variant === 'header' ? 140 : 160);
 
     // Renderer
-    const renderer = new THREE.WebGLRenderer({
-      antialias: !isSoftwareGl,
-      alpha: true,
-      powerPreference: 'high-performance',
-    });
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: !isSoftwareGl,
+        alpha: true,
+        powerPreference: 'high-performance',
+      });
+    } catch {
+      return;
+    }
     renderer.setSize(width, height);
     renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.75));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -163,8 +170,8 @@ export const Signature3DLogAnimation: React.FC<Signature3DLogAnimationProps> = (
       'LATENCY:14ms',
       'TEMP:42°C',
       'eBPF_HOOK',
-      'ZERO_LEAK',
-      'STATUS:99.99%',
+      'MASK_GUARD',
+      'STATUS:HEALTHY',
       'SHA-256',
       'NVMe_SMART_OK',
     ];
@@ -393,7 +400,7 @@ export const Signature3DLogAnimation: React.FC<Signature3DLogAnimationProps> = (
         ingestRate: randRate,
         eventId: randId,
         status: Math.random() > 0.08 ? 'NORMALIZED' : 'EVALUATING',
-        leakAudit: '0-LEAK',
+        leakAudit: 'MASK_GUARD',
       });
     }, 3200);
 
@@ -470,7 +477,7 @@ export const Signature3DLogAnimation: React.FC<Signature3DLogAnimationProps> = (
       <div className="absolute bottom-3 inset-x-4 flex items-center justify-between text-[11px] font-mono text-neutral-400 dark:text-[#9BA39E] pointer-events-none">
         <div className="flex items-center gap-2 bg-neutral-950/85 dark:bg-[#262B28]/85 px-2.5 py-1 rounded-lg border border-neutral-800 dark:border-[#3B433E]">
           <span className="w-2 h-2 rounded-full bg-emerald-400" />
-          <span>{t('هسته پردازش سه‌بعدی BridgeLog', 'BridgeLog 3D Log Ingestion Core')}</span>
+          <span>{t('هسته پردازش سه‌بعدی LogBridge', 'LogBridge 3D Log Ingestion Core')}</span>
         </div>
 
         <div className="pointer-events-auto flex items-center gap-2">

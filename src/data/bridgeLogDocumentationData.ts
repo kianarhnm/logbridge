@@ -14,17 +14,17 @@ export const BRIDGE_LOG_DOCUMENTATION_ITEMS: DocumentationDetailItem[] = [
     groupId: 'A',
     itemNumber: 1,
     title: {
-      fa: 'معرفی جامع پلتفرم BridgeLog',
-      en: 'A. Project Introduction — BridgeLog Platform Overview',
+      fa: 'معرفی جامع پلتفرم LogBridge',
+      en: 'A. Project Introduction — LogBridge Platform Overview',
     },
     summary: {
-      fa: 'معرفی چیستی BridgeLog، چرایی نیاز سازمان‌ها، معماری دوگانه عملیاتی/متخصص و گردش کار از شناسایی خطا تا حل امن.',
-      en: 'Comprehensive overview of BridgeLog, why modern organizations need it, dual operational/expert architecture, and full resolution lifecycle.',
+      fa: 'معرفی چیستی LogBridge، چرایی نیاز سازمان‌ها، معماری دوگانه عملیاتی/متخصص و گردش کار از شناسایی خطا تا حل امن.',
+      en: 'Comprehensive overview of LogBridge, why modern organizations need it, dual operational/expert architecture, and full resolution lifecycle.',
     },
     available: true,
     introduction: {
-      fa: 'پلتفرم BridgeLog یک سامانه یکپارچه برای مدیریت هوشمند رخدادهای عملیاتی IT و دسترسی امن به شبکه متخصصان فنی مستقل است. این سامانه فاصله میان «شناسایی اختلال درون‌سازمانی» و «حل قطعی آن به کمک تخصص بیرونی بدون افشای اسرار تجاری» را پر می‌کند.',
-      en: 'BridgeLog is an integrated platform for intelligent IT incident operations and privacy-preserving access to independent technical specialists, bridging the gap between internal detection and secure external expert remediation.',
+      fa: 'پلتفرم LogBridge یک سامانه یکپارچه برای مدیریت هوشمند رخدادهای عملیاتی IT و دسترسی امن به شبکه متخصصان فنی مستقل است. این سامانه فاصله میان «شناسایی اختلال درون‌سازمانی» و «حل قطعی آن به کمک تخصص بیرونی بدون افشای اسرار تجاری» را پر می‌کند.',
+      en: 'LogBridge is an integrated platform for intelligent IT incident operations and privacy-preserving access to independent technical specialists, bridging the gap between internal detection and secure external expert remediation.',
     },
     definition: {
       fa: 'سامانه تلفیقی پایش رصدپذیری (Observability) و بازارگاه تخصصی، مجهز به موتور ارزیابی سیاست‌های خودکار، پالایشگر حریم خصوصی (Privacy Redaction)، و فضای کار اشتراکی زمان‌مند.',
@@ -94,7 +94,7 @@ export const BRIDGE_LOG_DOCUMENTATION_ITEMS: DocumentationDetailItem[] = [
     },
     realisticExample: {
       fa: 'در فروشگاه آنلاین، اشباع استخر کانکشن‌های دیتابیس به ۹۲٪ می‌رسد. سیاست DB-01 ماشه را فعال کرده و هشدار بحرانی صادر می‌شود. تیم داخلی علت کوئری کند را نمی‌داند. سیستم پرونده را پالایش کرده، آی‌پی‌ها را به [INTERNAL_IP_REDACTED_A] تبدیل نموده و مشاور ارشد PostgreSQL در کمتر از ۲۰ دقیقه ایندکس گمشده را پیشنهاد می‌دهد.',
-      en: 'In an e-commerce platform, PostgreSQL connection pool hits 92%. Policy DB-01 trips, generating a critical alert. Internal staff cannot isolate the query. BridgeLog sanitizes the logs, masks internal IPs to [INTERNAL_IP_REDACTED_A], and matches a senior DBA who identifies the missing index within 20 minutes.',
+      en: 'In an e-commerce platform, PostgreSQL connection pool hits 92%. Policy DB-01 trips, generating a critical alert. Internal staff cannot isolate the query. LogBridge sanitizes the logs, masks internal IPs to [INTERNAL_IP_REDACTED_A], and matches a senior DBA who identifies the missing index within 20 minutes.',
     },
     implementationApproach: {
       fa: 'پیاده‌سازی ماژولار مبتنی بر رویداد (Event-Driven) در React و تایپ‌اسکریپت، به همراه انیمیشن سه‌بعدی Three.js برای نمایش بصری لوله‌های جریان داده.',
@@ -105,7 +105,7 @@ export const BRIDGE_LOG_DOCUMENTATION_ITEMS: DocumentationDetailItem[] = [
       en: 'Evaluated by MTTR reduction, verified zero-leak privacy audits, and time-to-expert match metrics.',
     },
     whatHappensBefore: {
-      fa: 'سازمان منابع، سرورها و برنامه‌های خود را در BridgeLog ثبت نموده و سیاست‌های پیش‌فرض را فعال می‌سازد.',
+      fa: 'سازمان منابع، سرورها و برنامه‌های خود را در LogBridge ثبت نموده و سیاست‌های پیش‌فرض را فعال می‌سازد.',
       en: 'The organization connects its infrastructure sources and configures baseline operational policies.',
     },
     whatHappensAfter: {
@@ -161,21 +161,21 @@ export const BRIDGE_LOG_DOCUMENTATION_ITEMS: DocumentationDetailItem[] = [
       ],
     },
     howItWorks: {
-      fa: 'BridgeLog هر چالش را به یک قابلیت مشخص متصل می‌کند: لاگ‌های پراکنده با کاوشگر دامنه حل می‌شوند؛ خطاهای پیچیده با شبکه متخصصان پوشش داده می‌شوند؛ و خطر نشت با پالایشگر خودکار از بین می‌رود.',
-      en: 'BridgeLog pairs each operational bottleneck with an exact architectural capability: fragmented logs are unified by domain explorers, complex outages are served by expert matching, and leaks are blocked by automated redaction.',
+      fa: 'LogBridge هر چالش را به یک قابلیت مشخص متصل می‌کند: لاگ‌های پراکنده با کاوشگر دامنه حل می‌شوند؛ خطاهای پیچیده با شبکه متخصصان پوشش داده می‌شوند؛ و خطر نشت با پالایشگر خودکار از بین می‌رود.',
+      en: 'LogBridge pairs each operational bottleneck with an exact architectural capability: fragmented logs are unified by domain explorers, complex outages are served by expert matching, and leaks are blocked by automated redaction.',
     },
     stepByStepProcess: {
       fa: [
         '۱. نگاشت نقاط شکست در سیستم‌های مانیتورینگ موجود',
         '۲. تحلیل هزینه‌های ناشی از قطعی طولانی سرویس (Downtime)',
         '۳. ارزیابی ریسک‌های امنیتی ناشی از ارسال کدهای پیکربندی و لاگ‌ها',
-        '۴. تعریف نیازمندی‌های سیستم استاندارد BridgeLog',
+        '۴. تعریف نیازمندی‌های سیستم استاندارد LogBridge',
       ],
       en: [
         '1. Mapping failure modes in existing monitoring stacks',
         '2. Quantifying downtime and business disruption costs',
         '3. Auditing confidentiality exposure in traditional consulting',
-        '4. Formulating technical requirements for BridgeLog modules',
+        '4. Formulating technical requirements for LogBridge modules',
       ],
     },
     inputs: {
@@ -195,8 +195,8 @@ export const BRIDGE_LOG_DOCUMENTATION_ITEMS: DocumentationDetailItem[] = [
       en: 'Directly informs the architecture of monitoring domains, policy evaluation, and the expert network.',
     },
     realisticExample: {
-      fa: 'یک شرکت پرداختی در روز بلک‌فرایدی با افت شدید پاسخگویی مواجه می‌شود. ارسال فایل لاگ nginx به مشاور بیرونی به صورت تصادفی توکن‌های JWT کاربران را افشا می‌کند. با BridgeLog، لاگ‌ها به شکل خودکار پاکسازی شده و مشاور بدون دیدن توکن‌ها، تنظیمات keepalive را اصلاح می‌کند.',
-      en: 'A fintech gateway suffers latency spikes on Black Friday. Emailing an nginx log to a consultant accidentally leaks JWT session tokens. With BridgeLog, tokens are automatically redacted into [TOKEN_REDACTED_SEC], enabling the consultant to fix keepalive timeouts with zero disclosure.',
+      fa: 'یک شرکت پرداختی در روز بلک‌فرایدی با افت شدید پاسخگویی مواجه می‌شود. ارسال فایل لاگ nginx به مشاور بیرونی به صورت تصادفی توکن‌های JWT کاربران را افشا می‌کند. با LogBridge، لاگ‌ها به شکل خودکار پاکسازی شده و مشاور بدون دیدن توکن‌ها، تنظیمات keepalive را اصلاح می‌کند.',
+      en: 'A fintech gateway suffers latency spikes on Black Friday. Emailing an nginx log to a consultant accidentally leaks JWT session tokens. With LogBridge, tokens are automatically redacted into [TOKEN_REDACTED_SEC], enabling the consultant to fix keepalive timeouts with zero disclosure.',
     },
     implementationApproach: {
       fa: 'تحلیل شکاف (Gap Analysis) و تدوین ماتریس حل مسئله در هسته پلتفرم.',
@@ -233,8 +233,8 @@ export const BRIDGE_LOG_DOCUMENTATION_ITEMS: DocumentationDetailItem[] = [
     },
     available: true,
     introduction: {
-      fa: 'شناخت دقیق ذی‌نفعان BridgeLog برای سفارشی‌سازی کنسول عملیات ضروری است. این پلتفرم برای سازمان‌هایی طراحی شده که نیازمند پایداری بالای سرویس هستند اما بودجه بی‌نهایت برای استخدام ده‌ها متخصص تمام‌وقت ندارند.',
-      en: 'Understanding BridgeLog stakeholders ensures domain-tailored experiences. The platform serves organizations where uptime is critical but budget constraints prohibit hiring dozens of full-time domain specialists.',
+      fa: 'شناخت دقیق ذی‌نفعان LogBridge برای سفارشی‌سازی کنسول عملیات ضروری است. این پلتفرم برای سازمان‌هایی طراحی شده که نیازمند پایداری بالای سرویس هستند اما بودجه بی‌نهایت برای استخدام ده‌ها متخصص تمام‌وقت ندارند.',
+      en: 'Understanding LogBridge stakeholders ensures domain-tailored experiences. The platform serves organizations where uptime is critical but budget constraints prohibit hiring dozens of full-time domain specialists.',
     },
     definition: {
       fa: 'دسته‌بندی ساختاریافته مشتریان سازمانی، پرسوناهای تصمیم‌گیرنده (CTO، مدیر زیرساخت) و متخصصان مستقل متقاضی پروژه.',
@@ -337,8 +337,8 @@ export const BRIDGE_LOG_DOCUMENTATION_ITEMS: DocumentationDetailItem[] = [
     },
     available: true,
     introduction: {
-      fa: 'گردش کار BridgeLog یک زنجیره پیوسته، منطقی و یکپارچه است که بدون وقفه از ثبت لاگ‌های خام شروع شده، شرایط را ارزیابی می‌کند، در صورت بحران هشدار صادر کرده و در صورت نیاز تخصص بیرونی را بدون ریسک امنیتی به کار می‌گیرد.',
-      en: 'The BridgeLog lifecycle is a seamless chain: from raw telemetry ingestion to automated policy evaluation, incident alerting, confidential sanitization, expert matching, and institutional knowledge capture.',
+      fa: 'گردش کار LogBridge یک زنجیره پیوسته، منطقی و یکپارچه است که بدون وقفه از ثبت لاگ‌های خام شروع شده، شرایط را ارزیابی می‌کند، در صورت بحران هشدار صادر کرده و در صورت نیاز تخصص بیرونی را بدون ریسک امنیتی به کار می‌گیرد.',
+      en: 'The LogBridge lifecycle is a seamless chain: from raw telemetry ingestion to automated policy evaluation, incident alerting, confidential sanitization, expert matching, and institutional knowledge capture.',
     },
     definition: {
       fa: 'نقشه راه استاندارد ۱۷ مرحله‌ای سیستم که تعامل تمامی مؤلفه‌های نر‌م‌افزاری و انسانی پلتفرم را تعریف می‌کند.',
@@ -374,7 +374,7 @@ export const BRIDGE_LOG_DOCUMENTATION_ITEMS: DocumentationDetailItem[] = [
     },
     stepByStepProcess: {
       fa: [
-        '۱. ثبت‌نام و پیکربندی سازمان در BridgeLog',
+        '۱. ثبت‌نام و پیکربندی سازمان در LogBridge',
         '۲. اتصال درگاه‌های دریافت داده (Elastic, Prometheus, Syslog)',
         '۳. ورود جریان زنده تلمتری و لاگ‌ها',
         '۴. تفکیک هوشمند لاگ‌ها به ۵ حوزه عملیاتی',
@@ -467,8 +467,8 @@ export const BRIDGE_LOG_DOCUMENTATION_ITEMS: DocumentationDetailItem[] = [
     },
     available: true,
     introduction: {
-      fa: 'معماری رصدپذیری BridgeLog رویدادها، متریک‌ها و لاگ‌ها را در یک ساختار چندلایه جمع‌آوری می‌کند. برخلاف ابزارهای سنتی که همه چیز را در یک لیست درهم می‌ریزند، BridgeLog داده‌ها را بر اساس دامنه فنی و سطح دسترسی کاربر تفکیک می‌نماید.',
-      en: 'BridgeLog observability architecture collects events, metrics, and logs in a structured multi-tier schema, decoupling telemetry by technical domain and user access boundary.',
+      fa: 'معماری رصدپذیری LogBridge رویدادها، متریک‌ها و لاگ‌ها را در یک ساختار چندلایه جمع‌آوری می‌کند. برخلاف ابزارهای سنتی که همه چیز را در یک لیست درهم می‌ریزند، LogBridge داده‌ها را بر اساس دامنه فنی و سطح دسترسی کاربر تفکیک می‌نماید.',
+      en: 'LogBridge observability architecture collects events, metrics, and logs in a structured multi-tier schema, decoupling telemetry by technical domain and user access boundary.',
     },
     definition: {
       fa: 'پایپ‌لاین پردازش، نرمال‌سازی و نگاشت تلمتری ورودی به فیلدهای استاندارد شامل timestamp, severity, domain, source, service, eventId, correlationId.',
@@ -573,8 +573,8 @@ export const BRIDGE_LOG_DOCUMENTATION_ITEMS: DocumentationDetailItem[] = [
     },
     available: true,
     introduction: {
-      fa: 'سیاست‌های عملیاتی (Policies) قلب تپنده خودکارسازی در BridgeLog هستند. به جای اینکه پرسنل فنی ساعت‌ها خیره به نمودارها بمانند، سیاست‌ها پیوسته وضعیت حوزه‌ها را با شروط منطقی مقایسه کرده و در لحظه تخطی از آستانه اقدام مقتضی را صادر می‌کنند.',
-      en: 'Operational policies form the automation core of BridgeLog. Rather than requiring engineers to manually monitor screens, policies evaluate live metrics and execute actions instantly when thresholds are violated.',
+      fa: 'سیاست‌های عملیاتی (Policies) قلب تپنده خودکارسازی در LogBridge هستند. به جای اینکه پرسنل فنی ساعت‌ها خیره به نمودارها بمانند، سیاست‌ها پیوسته وضعیت حوزه‌ها را با شروط منطقی مقایسه کرده و در لحظه تخطی از آستانه اقدام مقتضی را صادر می‌کنند.',
+      en: 'Operational policies form the automation core of LogBridge. Rather than requiring engineers to manually monitor screens, policies evaluate live metrics and execute actions instantly when thresholds are violated.',
     },
     definition: {
       fa: 'قاعده پیکربندی‌شده‌ای شامل شرط ماشه (Trigger Condition)، آستانه مجاز، بازه ارزیابی (Interval)، حوزه هدف، شدت، و اقدام واکنشی خودکار.',
@@ -679,8 +679,8 @@ export const BRIDGE_LOG_DOCUMENTATION_ITEMS: DocumentationDetailItem[] = [
     },
     available: true,
     introduction: {
-      fa: 'هر لاگ یا هشدار به تنهایی یک رخداد نیست. در BridgeLog، «رخداد» (Incident) زمانی شکل می‌گیرد که یک اختلال عملیاتی ملموس نیاز به بررسی، تریاژ و اقدام مهندسی داشته باشد. رخدادها چتری هستند که چندین هشدار، لاگ مرتبط و اقدام اصلاحی را به یکدیگر پیوند می‌دهند.',
-      en: 'A single log or alert is not an incident. In BridgeLog, an Incident represents a concrete operational disruption requiring investigation, triage, and coordinated remediation.',
+      fa: 'هر لاگ یا هشدار به تنهایی یک رخداد نیست. در LogBridge، «رخداد» (Incident) زمانی شکل می‌گیرد که یک اختلال عملیاتی ملموس نیاز به بررسی، تریاژ و اقدام مهندسی داشته باشد. رخدادها چتری هستند که چندین هشدار، لاگ مرتبط و اقدام اصلاحی را به یکدیگر پیوند می‌دهند.',
+      en: 'A single log or alert is not an incident. In LogBridge, an Incident represents a concrete operational disruption requiring investigation, triage, and coordinated remediation.',
     },
     definition: {
       fa: 'موجودیت عملیاتی ساختاریافته شامل شناسه تیکت، عنوان، دامنه، شدت (Low تا Critical)، لاگ‌های اولیه، هشدارهای مرتبط، وضعیت چرخه حیات و گزارش حل.',
@@ -789,8 +789,8 @@ export const BRIDGE_LOG_DOCUMENTATION_ITEMS: DocumentationDetailItem[] = [
     },
     available: true,
     introduction: {
-      fa: 'بزرگ‌ترین مانع شرکت‌ها برای بهره‌گیری از مشاوران فنی مستقل، ترس از افشای اسرار، پسوردها، آدرس‌های IP داخلی و اطلاعات هویتی کاربران است. BridgeLog این چالش را با تفکیک کامل «فضای کار خصوصی» از «پرونده بهداشتی‌شده» و پایپ‌لاین خودکار پالایش حل می‌کند.',
-      en: 'The foremost hesitation in hiring external specialists is fear of exposing credentials, internal network topologies, and customer data. BridgeLog resolves this through strict separation of Private Workspaces from Sanitized Cases.',
+      fa: 'بزرگ‌ترین مانع شرکت‌ها برای بهره‌گیری از مشاوران فنی مستقل، ترس از افشای اسرار، پسوردها، آدرس‌های IP داخلی و اطلاعات هویتی کاربران است. LogBridge این چالش را با تفکیک کامل «فضای کار خصوصی» از «پرونده بهداشتی‌شده» و پایپ‌لاین خودکار پالایش حل می‌کند.',
+      en: 'The foremost hesitation in hiring external specialists is fear of exposing credentials, internal network topologies, and customer data. LogBridge resolves this through strict separation of Private Workspaces from Sanitized Cases.',
     },
     definition: {
       fa: 'سازوکار امنیتی دوگانه شامل پایپ‌لاین فیلترینگ و مهار داده‌های حساس (Redaction Engine) و درگاه تایید مدیر سازمان پیش از دسترسی هر متخصص بیرونی.',
@@ -895,8 +895,8 @@ export const BRIDGE_LOG_DOCUMENTATION_ITEMS: DocumentationDetailItem[] = [
     },
     available: true,
     introduction: {
-      fa: 'شبکه متخصصان BridgeLog یک بازارگاه حرفه‌ای مستقل از کنسول مانیتورینگ سازمان است. در این محیط، متخصصان ارشد فنی می‌توانند فرصت‌های تاییدشده و پالایش‌شده را مشاهده کنند، پروپوزال ارسال نمایند و پس از انتخاب توسط سازمان، وارد فضای کار اشتراکی امن شوند.',
-      en: 'The BridgeLog Expert Network is a decoupled professional talent marketplace. Verified senior engineers review sanitized opportunities, submit competitive proposals, and collaborate safely.',
+      fa: 'شبکه متخصصان LogBridge یک بازارگاه حرفه‌ای مستقل از کنسول مانیتورینگ سازمان است. در این محیط، متخصصان ارشد فنی می‌توانند فرصت‌های تاییدشده و پالایش‌شده را مشاهده کنند، پروپوزال ارسال نمایند و پس از انتخاب توسط سازمان، وارد فضای کار اشتراکی امن شوند.',
+      en: 'The LogBridge Expert Network is a decoupled professional talent marketplace. Verified senior engineers review sanitized opportunities, submit competitive proposals, and collaborate safely.',
     },
     definition: {
       fa: 'بازارگاه فنی خدمات تخصصی IT مجهز به موتور تطبیق مهارت، سیستم بررسی پروپوزال‌ها و اتاق حل مسئله مبتنی بر مایل‌استون.',
@@ -1003,8 +1003,8 @@ export const BRIDGE_LOG_DOCUMENTATION_ITEMS: DocumentationDetailItem[] = [
     },
     available: true,
     introduction: {
-      fa: 'حاکمیت داده و امنیت اطلاعات در BridgeLog بر پایه مدل دسترسی مبتنی بر نقش (RBAC) استوار است. دسترسی‌ها نه تنها در سطح منوها و دکمه‌ها، بلکه در لایه فیلتر داده‌های تلمتری و لاگ‌ها به صورت ایزوله اعمال می‌شوند.',
-      en: 'Security and data governance in BridgeLog rely on strict Role-Based Access Control (RBAC), enforced not only at the UI navigation layer but directly within telemetry and log query filters.',
+      fa: 'حاکمیت داده و امنیت اطلاعات در LogBridge بر پایه مدل دسترسی مبتنی بر نقش (RBAC) استوار است. دسترسی‌ها نه تنها در سطح منوها و دکمه‌ها، بلکه در لایه فیلتر داده‌های تلمتری و لاگ‌ها به صورت ایزوله اعمال می‌شوند.',
+      en: 'Security and data governance in LogBridge rely on strict Role-Based Access Control (RBAC), enforced not only at the UI navigation layer but directly within telemetry and log query filters.',
     },
     definition: {
       fa: 'چارچوب تعیین مجوزها بر مبنای ۴ نقش سازمانی و تخصصی به همراه ماتریس صریح دسترسی به داده‌های عملیاتی و بازارگاه.',
@@ -1105,8 +1105,8 @@ export const BRIDGE_LOG_DOCUMENTATION_ITEMS: DocumentationDetailItem[] = [
     },
     available: true,
     introduction: {
-      fa: 'یکپارچگی BridgeLog حاصل ارتباط ارگانیک میان موجودیت‌های داده است. هیچ داده‌ای به صورت مجزا وجود ندارد؛ هر هشدار به یک سیاست متصل است، هر رخداد لاگ‌های همبسته دارد، و هر درخواست متخصص به یک پرونده پالایش‌شده پیوند خورده است.',
-      en: 'BridgeLog consistency stems from disciplined relational entity modeling. No record floats in isolation: every alert links to a policy, every incident references correlated logs, and every expert bid binds to a sanitized case.',
+      fa: 'یکپارچگی LogBridge حاصل ارتباط ارگانیک میان موجودیت‌های داده است. هیچ داده‌ای به صورت مجزا وجود ندارد؛ هر هشدار به یک سیاست متصل است، هر رخداد لاگ‌های همبسته دارد، و هر درخواست متخصص به یک پرونده پالایش‌شده پیوند خورده است.',
+      en: 'LogBridge consistency stems from disciplined relational entity modeling. No record floats in isolation: every alert links to a policy, every incident references correlated logs, and every expert bid binds to a sanitized case.',
     },
     definition: {
       fa: 'مدل مفهومی و رابطه‌ای داده‌های پلتفرم و جریان حرکت بسته‌های تلمتری از لایه ورودی تا حل نهایی.',
@@ -1211,8 +1211,8 @@ export const BRIDGE_LOG_DOCUMENTATION_ITEMS: DocumentationDetailItem[] = [
     },
     available: true,
     introduction: {
-      fa: 'طراحی تجاری پلتفرم BridgeLog بر پایه یک مدل هیبرید دوطرفه (Two-Sided Platform + B2B SaaS) استوار است. درآمدها هم از محل نظارت مستمر بر زیرساخت سازمان‌ها و هم از کارمزد تراکنش‌های مشاوره فنی محقق می‌شود.',
-      en: 'The commercial viability of BridgeLog is grounded in a hybrid two-sided platform and B2B SaaS revenue model, capturing value from ongoing telemetry monitoring and expert project transactions.',
+      fa: 'طراحی تجاری پلتفرم LogBridge بر پایه یک مدل هیبرید دوطرفه (Two-Sided Platform + B2B SaaS) استوار است. درآمدها هم از محل نظارت مستمر بر زیرساخت سازمان‌ها و هم از کارمزد تراکنش‌های مشاوره فنی محقق می‌شود.',
+      en: 'The commercial viability of LogBridge is grounded in a hybrid two-sided platform and B2B SaaS revenue model, capturing value from ongoing telemetry monitoring and expert project transactions.',
     },
     definition: {
       fa: 'چارچوب درآمدزایی پیشنهادی شامل اشتراک ابری سازمان‌ها، کارمزد بازارگاه متخصصان، خدمات فروش پالایه‌های سیاست و لایسنس سازمانی.',
@@ -1276,7 +1276,7 @@ export const BRIDGE_LOG_DOCUMENTATION_ITEMS: DocumentationDetailItem[] = [
     },
     realisticExample: {
       fa: 'سازمان هایپرمارکت آنلاین ماهانه ۵ میلیون تومان برای پایش ۸ سرور و ۳ دیتابیس می‌پردازد. در بحران بلک‌فرایدی، پروژه‌ای به ارزش ۱۰ میلیون تومان به متخصص دیتابیس واگذار می‌شود؛ ۱.۵ میلیون تومان کارمزد پلتفرم و ۸.۵ میلیون تومان به متخصص پرداخت می‌شود.',
-      en: 'An e-commerce customer pays a monthly SaaS fee for 8 nodes. During an outage, a $1,000 emergency consulting ticket is engaged: BridgeLog retains $150 commission while $850 is disbursed to the specialist.',
+      en: 'An e-commerce customer pays a monthly SaaS fee for 8 nodes. During an outage, a $1,000 emergency consulting ticket is engaged: LogBridge retains $150 commission while $850 is disbursed to the specialist.',
     },
     implementationApproach: {
       fa: 'تبیین صریح مدل در مستندات و تفکیک پیشنهادهای اقتصادی در ماژول متخصصان.',
@@ -1411,8 +1411,8 @@ export const BRIDGE_LOG_DOCUMENTATION_ITEMS: DocumentationDetailItem[] = [
     },
     available: true,
     introduction: {
-      fa: 'پلتفرمی که به تلمتری، لاگ‌ها و عیب‌یابی سرورها دسترسی دارد باید بالاترین استانداردهای امنیتی را رعایت کند. در BridgeLog، امنیت یک افزونه ثانویه نیست، بلکه در تاروپود معماری سیستم تعبیه شده است.',
-      en: 'A platform handling infrastructure telemetry, logs, and troubleshooting must enforce the highest security rigor. In BridgeLog, security is foundational rather than an afterthought.',
+      fa: 'پلتفرمی که به تلمتری، لاگ‌ها و عیب‌یابی سرورها دسترسی دارد باید بالاترین استانداردهای امنیتی را رعایت کند. در LogBridge، امنیت یک افزونه ثانویه نیست، بلکه در تاروپود معماری سیستم تعبیه شده است.',
+      en: 'A platform handling infrastructure telemetry, logs, and troubleshooting must enforce the highest security rigor. In LogBridge, security is foundational rather than an afterthought.',
     },
     definition: {
       fa: 'مجموعه اصول مهندسی امنیت شامل ایزولاسیون کامل داده‌ها، اصل حداقل اختیارات (Least Privilege)، سوابق ممیزی غیرقابل تغییر و دسترسی امن زمان‌مند.',
@@ -1493,8 +1493,8 @@ export const BRIDGE_LOG_DOCUMENTATION_ITEMS: DocumentationDetailItem[] = [
       en: 'Builds upon MVP Scope definitions from Topic M.',
     },
     whatHappensAfter: {
-      fa: 'تکمیل چرخه کامل مستندات مهندسی پلتفرم BridgeLog.',
-      en: 'Completes the comprehensive 14-topic engineering curriculum of BridgeLog.',
+      fa: 'تکمیل چرخه کامل مستندات مهندسی پلتفرم LogBridge.',
+      en: 'Completes the comprehensive 14-topic engineering curriculum of LogBridge.',
     },
   },
 ];

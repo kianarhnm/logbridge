@@ -1,0 +1,919 @@
+"""DRF API views for Organization Collaboration, External Expert Workspace, and Knowledge Base."""
+
+from __future__ import annotations
+
+import uuid
+
+from drf_spectacular.utils import OpenApiParameter, extend_schema
+from rest_framework import status
+from rest_framework.exceptions import ValidationError
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.request import Request
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from apps.accounts.permissions import IsEligibleAccount, IsVerifiedAccount
+from apps.collaboration.serializers import (
+    CollaborationAccessGrantSerializer,
+    CollaborationCompleteSerializer,
+    CollaborationCreateSerializer,
+    CollaborationInviteSerializer,
+    CollaborationMessageCreateSerializer,
+    CollaborationMessageSerializer,
+    CollaborationRejectSerializer,
+    CollaborationRequestOrgSerializer,
+    CollaborationRevokeCancelSerializer,
+    EvidenceScopeActionSerializer,
+    EvidenceShareDetailSerializer,
+    EvidenceShareSummarySerializer,
+    ExpertCollaborationSerializer,
+    ExpertDiscoverySerializer,
+    ExpertOwnProfileSerializer,
+    ExpertProfileWriteSerializer,
+    ExpertResolutionSubmitSerializer,
+    KnowledgeArticleCreateSerializer,
+    KnowledgeArticleOrgSerializer,
+    KnowledgeArticlePublishSerializer,
+    OrganizationResolutionReviewSerializer,
+    PublicKnowledgeArticleSerializer,
+    SkillSerializer,
+)
+from apps.collaboration.services import (
+    accept_collaboration_invitation,
+    approve_evidence_share,
+    approve_knowledge_article,
+    cancel_collaboration_request,
+    complete_collaboration_request,
+    create_collaboration_request,
+    create_knowledge_article,
+    discover_experts_by_skill,
+    get_collaboration_request_for_org,
+    get_expert_approved_evidence_share,
+    get_expert_collaboration_detail,
+    get_expert_profile_for_user,
+    get_org_knowledge_article,
+    get_public_knowledge_article,
+    invite_expert_to_collaboration,
+    list_collaboration_messages_for_expert,
+    list_collaboration_messages_for_org,
+    list_collaboration_requests,
+    list_evidence_shares_for_org,
+    list_expert_collaborations,
+    list_expert_invitations,
+    list_org_knowledge_articles,
+    list_public_knowledge_articles,
+    list_skill_catalog,
+    post_collaboration_message_for_expert,
+    post_collaboration_message_for_org,
+    preview_evidence_for_collaboration,
+    publish_knowledge_article,
+    register_or_update_expert_profile,
+    reject_collaboration_invitation,
+    review_expert_resolution,
+    revoke_collaboration_access,
+    submit_expert_resolution,
+)
+from apps.organizations.tenancy import resolve_organization_for_user
+
+
+def _get_correlation_id(request: Request) -> str:
+    return (
+        request.headers.get("X-Correlation-ID")
+        or request.headers.get("X-Request-ID")
+        or ""
+    ).strip()[:128]
+
+
+def _parse_optional_uuid(raw_value: str | None, param_name: str) -> uuid.UUID | None:
+    if raw_value is None or not raw_value.strip():
+        return None
+    try:
+        return uuid.UUID(raw_value.strip())
+    except ValueError as exc:
+        raise ValidationError({param_name: [f"Query parameter '{param_name}' must be a valid UUID."]}) from exc
+
+
+# ---------------------------------------------------------------------------
+# Organization-Scoped Collaboration Views (/api/v1/organizations/<slug>/...)
+# ---------------------------------------------------------------------------
+
+
+class OrganizationExpertDiscoveryView(APIView):
+    """Discover eligible external experts by normalized skill tags inside an organization."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Collaboration"],
+        summary="Discover eligible external experts by skills",
+        parameters=[
+            OpenApiParameter(name="skill", type=str, required=False),
+            OpenApiParameter(name="skills", type=str, required=False),
+            OpenApiParameter(name="availability_status", type=str, required=False),
+            OpenApiParameter(name="incident_id", type=str, required=False),
+            OpenApiParameter(name="search", type=str, required=False),
+        ],
+        responses={200: ExpertDiscoverySerializer(many=True)},
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        skill_slugs: list[str] = []
+        single_skill = request.query_params.get("skill")
+        if single_skill:
+            skill_slugs.append(single_skill)
+        multi_skills = request.query_params.get("skills")
+        if multi_skills:
+            skill_slugs.extend([s for s in multi_skills.split(",") if s.strip()])
+
+        experts = discover_experts_by_skill(
+            organization=org,
+            actor=request.user,
+            skill_slugs=skill_slugs or None,
+            availability_status=request.query_params.get("availability_status"),
+            incident_id=_parse_optional_uuid(request.query_params.get("incident_id"), "incident_id"),
+            search=request.query_params.get("search"),
+        )
+        return Response(
+            {"results": ExpertDiscoverySerializer(experts, many=True).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class OrganizationCollaborationListCreateView(APIView):
+    """List incident-scoped collaboration requests or create a new request."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Collaboration"],
+        summary="List organization collaboration requests",
+        parameters=[
+            OpenApiParameter(name="incident_id", type=str, required=False),
+            OpenApiParameter(name="status", type=str, required=False),
+        ],
+        responses={200: CollaborationRequestOrgSerializer(many=True)},
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        items = list_collaboration_requests(
+            organization=org,
+            actor=request.user,
+            incident_id=_parse_optional_uuid(request.query_params.get("incident_id"), "incident_id"),
+            status_filter=request.query_params.get("status"),
+        )
+        return Response(
+            {"results": CollaborationRequestOrgSerializer(items, many=True).data},
+            status=status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        tags=["Collaboration"],
+        summary="Create incident collaboration request",
+        request=CollaborationCreateSerializer,
+        responses={201: CollaborationRequestOrgSerializer()},
+    )
+    def post(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = CollaborationCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        collab = create_collaboration_request(
+            organization=org,
+            actor=request.user,
+            correlation_id=_get_correlation_id(request),
+            **serializer.validated_data,
+        )
+        return Response(
+            {"collaboration": CollaborationRequestOrgSerializer(collab).data},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class OrganizationCollaborationDetailView(APIView):
+    """Retrieve a single collaboration request inside {slug}."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Collaboration"],
+        summary="Retrieve organization collaboration detail",
+        responses={200: CollaborationRequestOrgSerializer()},
+    )
+    def get(self, request: Request, slug: str, collab_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        collab = get_collaboration_request_for_org(
+            organization=org,
+            actor=request.user,
+            collab_id=collab_id,
+        )
+        return Response(
+            {"collaboration": CollaborationRequestOrgSerializer(collab).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class OrganizationCollaborationInviteView(APIView):
+    """Invite a selected eligible expert to a draft/requested collaboration."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Collaboration"],
+        summary="Invite external expert to collaboration",
+        request=CollaborationInviteSerializer,
+        responses={200: CollaborationRequestOrgSerializer()},
+    )
+    def post(self, request: Request, slug: str, collab_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = CollaborationInviteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        collab = invite_expert_to_collaboration(
+            organization=org,
+            actor=request.user,
+            collab_id=collab_id,
+            correlation_id=_get_correlation_id(request),
+            **serializer.validated_data,
+        )
+        return Response(
+            {"collaboration": CollaborationRequestOrgSerializer(collab).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class OrganizationEvidencePreviewView(APIView):
+    """Preview sanitized evidence snapshot before explicit sharing approval."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Collaboration"],
+        summary="Preview sanitized evidence before sharing",
+        request=EvidenceScopeActionSerializer,
+    )
+    def post(self, request: Request, slug: str, collab_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = EvidenceScopeActionSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        preview = preview_evidence_for_collaboration(
+            organization=org,
+            actor=request.user,
+            collab_id=collab_id,
+            shared_scope=serializer.validated_data.get("shared_scope"),
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response({"preview": preview}, status=status.HTTP_200_OK)
+
+
+class OrganizationEvidenceShareView(APIView):
+    """List approved evidence share versions or approve a new immutable snapshot."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Collaboration"],
+        summary="List approved evidence shares for collaboration",
+        responses={200: EvidenceShareSummarySerializer(many=True)},
+    )
+    def get(self, request: Request, slug: str, collab_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        shares = list_evidence_shares_for_org(
+            organization=org,
+            actor=request.user,
+            collab_id=collab_id,
+        )
+        return Response(
+            {"results": EvidenceShareSummarySerializer(shares, many=True).data},
+            status=status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        tags=["Collaboration"],
+        summary="Approve and freeze immutable sanitized evidence snapshot",
+        request=EvidenceScopeActionSerializer,
+        responses={201: EvidenceShareDetailSerializer()},
+    )
+    def post(self, request: Request, slug: str, collab_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = EvidenceScopeActionSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        share = approve_evidence_share(
+            organization=org,
+            actor=request.user,
+            collab_id=collab_id,
+            shared_scope=serializer.validated_data.get("shared_scope"),
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {"evidence_share": EvidenceShareDetailSerializer(share).data},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class OrganizationCollaborationMessagesView(APIView):
+    """Read or post sanitized messages in an organization collaboration room."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Collaboration"],
+        summary="List collaboration room messages (organization)",
+        responses={200: CollaborationMessageSerializer(many=True)},
+    )
+    def get(self, request: Request, slug: str, collab_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        messages = list_collaboration_messages_for_org(
+            organization=org,
+            actor=request.user,
+            collab_id=collab_id,
+        )
+        return Response(
+            {"results": CollaborationMessageSerializer(messages, many=True).data},
+            status=status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        tags=["Collaboration"],
+        summary="Post collaboration room message (organization)",
+        request=CollaborationMessageCreateSerializer,
+        responses={201: CollaborationMessageSerializer()},
+    )
+    def post(self, request: Request, slug: str, collab_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = CollaborationMessageCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        msg = post_collaboration_message_for_org(
+            organization=org,
+            actor=request.user,
+            collab_id=collab_id,
+            correlation_id=_get_correlation_id(request),
+            **serializer.validated_data,
+        )
+        return Response(
+            {"message": CollaborationMessageSerializer(msg).data},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class OrganizationCollaborationReviewResolutionView(APIView):
+    """Review an expert-submitted resolution proposal inside an organization."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Collaboration"],
+        summary="Review expert resolution proposal",
+        request=OrganizationResolutionReviewSerializer,
+        responses={200: CollaborationRequestOrgSerializer()},
+    )
+    def post(self, request: Request, slug: str, collab_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = OrganizationResolutionReviewSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        collab = review_expert_resolution(
+            organization=org,
+            actor=request.user,
+            collab_id=collab_id,
+            correlation_id=_get_correlation_id(request),
+            **serializer.validated_data,
+        )
+        return Response(
+            {"collaboration": CollaborationRequestOrgSerializer(collab).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class OrganizationCollaborationRevokeAccessView(APIView):
+    """Immediately revoke an external expert's active collaboration grant."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Collaboration"],
+        summary="Revoke external expert collaboration access immediately",
+        request=CollaborationRevokeCancelSerializer,
+        responses={200: CollaborationRequestOrgSerializer()},
+    )
+    def post(self, request: Request, slug: str, collab_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = CollaborationRevokeCancelSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        collab = revoke_collaboration_access(
+            organization=org,
+            actor=request.user,
+            collab_id=collab_id,
+            reason=serializer.validated_data.get("reason", ""),
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {"collaboration": CollaborationRequestOrgSerializer(collab).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class OrganizationCollaborationCancelView(APIView):
+    """Cancel a collaboration request and revoke any active external grant."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Collaboration"],
+        summary="Cancel collaboration request",
+        request=CollaborationRevokeCancelSerializer,
+        responses={200: CollaborationRequestOrgSerializer()},
+    )
+    def post(self, request: Request, slug: str, collab_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = CollaborationRevokeCancelSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        collab = cancel_collaboration_request(
+            organization=org,
+            actor=request.user,
+            collab_id=collab_id,
+            reason=serializer.validated_data.get("reason", ""),
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {"collaboration": CollaborationRequestOrgSerializer(collab).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class OrganizationCollaborationCompleteView(APIView):
+    """Complete a collaboration request cleanly and terminate active grants."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Collaboration"],
+        summary="Complete collaboration and terminate external access",
+        request=CollaborationCompleteSerializer,
+        responses={200: CollaborationRequestOrgSerializer()},
+    )
+    def post(self, request: Request, slug: str, collab_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = CollaborationCompleteSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        collab = complete_collaboration_request(
+            organization=org,
+            actor=request.user,
+            collab_id=collab_id,
+            note=serializer.validated_data.get("note", ""),
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {"collaboration": CollaborationRequestOrgSerializer(collab).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Controlled Knowledge Base Organization Views
+# ---------------------------------------------------------------------------
+
+
+class OrganizationKnowledgeArticleListCreateView(APIView):
+    """List organization knowledge articles or create a new draft article."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Knowledge"],
+        summary="List organization knowledge articles",
+        parameters=[
+            OpenApiParameter(name="status", type=str, required=False),
+            OpenApiParameter(name="visibility", type=str, required=False),
+            OpenApiParameter(name="source_incident_id", type=str, required=False),
+            OpenApiParameter(name="search", type=str, required=False),
+        ],
+        responses={200: KnowledgeArticleOrgSerializer(many=True)},
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        articles = list_org_knowledge_articles(
+            organization=org,
+            actor=request.user,
+            status_filter=request.query_params.get("status"),
+            visibility_filter=request.query_params.get("visibility"),
+            source_incident_id=_parse_optional_uuid(
+                request.query_params.get("source_incident_id"),
+                "source_incident_id",
+            ),
+            search=request.query_params.get("search"),
+        )
+        return Response(
+            {"results": KnowledgeArticleOrgSerializer(articles, many=True).data},
+            status=status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        tags=["Knowledge"],
+        summary="Create organization knowledge article draft",
+        request=KnowledgeArticleCreateSerializer,
+        responses={201: KnowledgeArticleOrgSerializer()},
+    )
+    def post(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = KnowledgeArticleCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        article = create_knowledge_article(
+            organization=org,
+            actor=request.user,
+            correlation_id=_get_correlation_id(request),
+            **serializer.validated_data,
+        )
+        return Response(
+            {"article": KnowledgeArticleOrgSerializer(article).data},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class OrganizationKnowledgeArticleDetailView(APIView):
+    """Retrieve a single organization knowledge article."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Knowledge"],
+        summary="Retrieve organization knowledge article",
+        responses={200: KnowledgeArticleOrgSerializer()},
+    )
+    def get(self, request: Request, slug: str, article_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        article = get_org_knowledge_article(
+            organization=org,
+            actor=request.user,
+            article_id=article_id,
+        )
+        return Response(
+            {"article": KnowledgeArticleOrgSerializer(article).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class OrganizationKnowledgeArticleApproveView(APIView):
+    """Approve a draft knowledge article for publication."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Knowledge"],
+        summary="Approve draft knowledge article",
+        responses={200: KnowledgeArticleOrgSerializer()},
+    )
+    def post(self, request: Request, slug: str, article_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        article = approve_knowledge_article(
+            organization=org,
+            actor=request.user,
+            article_id=article_id,
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {"article": KnowledgeArticleOrgSerializer(article).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class OrganizationKnowledgeArticlePublishView(APIView):
+    """Publish an approved knowledge article privately or publicly (with strict sanitization)."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Knowledge"],
+        summary="Publish approved knowledge article",
+        request=KnowledgeArticlePublishSerializer,
+        responses={200: KnowledgeArticleOrgSerializer()},
+    )
+    def post(self, request: Request, slug: str, article_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = KnowledgeArticlePublishSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        article = publish_knowledge_article(
+            organization=org,
+            actor=request.user,
+            article_id=article_id,
+            visibility=serializer.validated_data["visibility"],
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {"article": KnowledgeArticleOrgSerializer(article).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+# ---------------------------------------------------------------------------
+# External Expert Workspace Views (/api/v1/expert/...)
+# ---------------------------------------------------------------------------
+
+
+class SkillCatalogListView(APIView):
+    """List normalized Skill tags for authenticated users."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(tags=["Expert"], summary="List skill tags", responses={200: SkillSerializer(many=True)})
+    def get(self, request: Request) -> Response:
+        skills = list_skill_catalog(search=request.query_params.get("search"))
+        return Response({"results": SkillSerializer(skills, many=True).data}, status=status.HTTP_200_OK)
+
+
+class ExpertProfileView(APIView):
+    """Retrieve, register, or update caller's external ExpertProfile."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(tags=["Expert"], summary="Get own expert profile", responses={200: ExpertOwnProfileSerializer()})
+    def get(self, request: Request) -> Response:
+        profile = get_expert_profile_for_user(user=request.user)
+        return Response(
+            {"expert_profile": ExpertOwnProfileSerializer(profile).data},
+            status=status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        tags=["Expert"],
+        summary="Register or update own expert profile",
+        request=ExpertProfileWriteSerializer,
+        responses={200: ExpertOwnProfileSerializer(), 201: ExpertOwnProfileSerializer()},
+    )
+    def post(self, request: Request) -> Response:
+        serializer = ExpertProfileWriteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        profile, created = register_or_update_expert_profile(
+            user=request.user,
+            correlation_id=_get_correlation_id(request),
+            **serializer.validated_data,
+        )
+        return Response(
+            {"expert_profile": ExpertOwnProfileSerializer(profile).data},
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        tags=["Expert"],
+        summary="Update own expert profile",
+        request=ExpertProfileWriteSerializer,
+        responses={200: ExpertOwnProfileSerializer()},
+    )
+    def patch(self, request: Request) -> Response:
+        serializer = ExpertProfileWriteSerializer(data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        profile, _ = register_or_update_expert_profile(
+            user=request.user,
+            correlation_id=_get_correlation_id(request),
+            **serializer.validated_data,
+        )
+        return Response(
+            {"expert_profile": ExpertOwnProfileSerializer(profile).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class ExpertInvitationListView(APIView):
+    """List pending collaboration invitations addressed to caller's ExpertProfile."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Expert"],
+        summary="List expert collaboration invitations",
+        responses={200: ExpertCollaborationSerializer(many=True)},
+    )
+    def get(self, request: Request) -> Response:
+        items = list_expert_invitations(user=request.user)
+        return Response(
+            {"results": ExpertCollaborationSerializer(items, many=True).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class ExpertCollaborationListView(APIView):
+    """List collaborations granted to caller's ExpertProfile."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Expert"],
+        summary="List granted collaborations for expert",
+        responses={200: ExpertCollaborationSerializer(many=True)},
+    )
+    def get(self, request: Request) -> Response:
+        items = list_expert_collaborations(user=request.user)
+        return Response(
+            {"results": ExpertCollaborationSerializer(items, many=True).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class ExpertCollaborationDetailView(APIView):
+    """Retrieve a granted or pending collaboration for the authenticated expert."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Expert"],
+        summary="Get granted collaboration detail",
+        responses={200: ExpertCollaborationSerializer()},
+    )
+    def get(self, request: Request, collab_id: uuid.UUID) -> Response:
+        collab, grant = get_expert_collaboration_detail(
+            user=request.user,
+            collab_id=collab_id,
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {
+                "collaboration": ExpertCollaborationSerializer(collab).data,
+                "grant": CollaborationAccessGrantSerializer(grant).data if grant else None,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class ExpertCollaborationAcceptView(APIView):
+    """Accept a pending collaboration invitation and activate time-bounded grant."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Expert"],
+        summary="Accept collaboration invitation",
+        responses={200: ExpertCollaborationSerializer()},
+    )
+    def post(self, request: Request, collab_id: uuid.UUID) -> Response:
+        collab, grant = accept_collaboration_invitation(
+            user=request.user,
+            collab_id=collab_id,
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {
+                "collaboration": ExpertCollaborationSerializer(collab).data,
+                "grant": CollaborationAccessGrantSerializer(grant).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class ExpertCollaborationRejectView(APIView):
+    """Reject a pending collaboration invitation."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Expert"],
+        summary="Reject collaboration invitation",
+        request=CollaborationRejectSerializer,
+        responses={200: ExpertCollaborationSerializer()},
+    )
+    def post(self, request: Request, collab_id: uuid.UUID) -> Response:
+        serializer = CollaborationRejectSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        collab = reject_collaboration_invitation(
+            user=request.user,
+            collab_id=collab_id,
+            reason=serializer.validated_data.get("reason", ""),
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {"collaboration": ExpertCollaborationSerializer(collab).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class ExpertCollaborationEvidenceView(APIView):
+    """Retrieve ONLY the active explicitly approved sanitized EvidenceShare snapshot."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Expert"],
+        summary="Retrieve approved sanitized evidence snapshot",
+        responses={200: EvidenceShareDetailSerializer()},
+    )
+    def get(self, request: Request, collab_id: uuid.UUID) -> Response:
+        share = get_expert_approved_evidence_share(
+            user=request.user,
+            collab_id=collab_id,
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {"evidence_share": EvidenceShareDetailSerializer(share).data if share else None},
+            status=status.HTTP_200_OK,
+        )
+
+
+class ExpertCollaborationMessagesView(APIView):
+    """Read or post sanitized messages inside an active granted collaboration room."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Expert"],
+        summary="List collaboration room messages (expert)",
+        responses={200: CollaborationMessageSerializer(many=True)},
+    )
+    def get(self, request: Request, collab_id: uuid.UUID) -> Response:
+        messages = list_collaboration_messages_for_expert(
+            user=request.user,
+            collab_id=collab_id,
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {"results": CollaborationMessageSerializer(messages, many=True).data},
+            status=status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        tags=["Expert"],
+        summary="Post collaboration room message (expert)",
+        request=CollaborationMessageCreateSerializer,
+        responses={201: CollaborationMessageSerializer()},
+    )
+    def post(self, request: Request, collab_id: uuid.UUID) -> Response:
+        serializer = CollaborationMessageCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        msg = post_collaboration_message_for_expert(
+            user=request.user,
+            collab_id=collab_id,
+            correlation_id=_get_correlation_id(request),
+            **serializer.validated_data,
+        )
+        return Response(
+            {"message": CollaborationMessageSerializer(msg).data},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class ExpertCollaborationSubmitResolutionView(APIView):
+    """Submit proposed root cause, remediation steps, and resolution summary."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Expert"],
+        summary="Submit expert resolution proposal",
+        request=ExpertResolutionSubmitSerializer,
+        responses={200: ExpertCollaborationSerializer()},
+    )
+    def post(self, request: Request, collab_id: uuid.UUID) -> Response:
+        serializer = ExpertResolutionSubmitSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        collab = submit_expert_resolution(
+            user=request.user,
+            collab_id=collab_id,
+            correlation_id=_get_correlation_id(request),
+            **serializer.validated_data,
+        )
+        return Response(
+            {"collaboration": ExpertCollaborationSerializer(collab).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Public Sanitized Knowledge Base Views (/api/v1/knowledge/...)
+# ---------------------------------------------------------------------------
+
+
+class PublicKnowledgeArticleListView(APIView):
+    """Read-only list of published PUBLIC sanitized knowledge articles for authenticated users."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Knowledge"],
+        summary="List published public knowledge articles",
+        parameters=[
+            OpenApiParameter(name="search", type=str, required=False),
+            OpenApiParameter(name="module", type=str, required=False),
+        ],
+        responses={200: PublicKnowledgeArticleSerializer(many=True)},
+    )
+    def get(self, request: Request) -> Response:
+        articles = list_public_knowledge_articles(
+            search=request.query_params.get("search"),
+            module=request.query_params.get("module"),
+        )
+        return Response(
+            {"results": PublicKnowledgeArticleSerializer(articles, many=True).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class PublicKnowledgeArticleDetailView(APIView):
+    """Read-only retrieval of a single published PUBLIC sanitized knowledge article."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Knowledge"],
+        summary="Get published public knowledge article",
+        responses={200: PublicKnowledgeArticleSerializer()},
+    )
+    def get(self, request: Request, article_id: uuid.UUID) -> Response:
+        article = get_public_knowledge_article(article_id=article_id)
+        return Response(
+            {"article": PublicKnowledgeArticleSerializer(article).data},
+            status=status.HTTP_200_OK,
+        )

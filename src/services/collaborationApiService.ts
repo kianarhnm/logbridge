@@ -1,0 +1,865 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import type { IncidentClientOptions } from './incidentApiService';
+import { fetchCsrfToken } from './incidentApiService';
+
+export type ExpertAvailabilityStatus = 'available' | 'busy' | 'unavailable';
+
+export type CollaborationRequestStatus =
+  | 'draft'
+  | 'requested'
+  | 'invited'
+  | 'accepted'
+  | 'active'
+  | 'rejected'
+  | 'cancelled'
+  | 'completed'
+  | 'expired';
+
+export type CollaborationResolutionStatus =
+  | 'none'
+  | 'submitted'
+  | 'changes_requested'
+  | 'approved';
+
+export type KnowledgeArticleVisibility = 'private_organization' | 'public';
+export type KnowledgeArticleStatus = 'draft' | 'approved' | 'published';
+
+export type EvidenceCategory =
+  | 'incident_summary'
+  | 'timeline_events'
+  | 'alerts'
+  | 'log_events'
+  | 'metric_series'
+  | 'service_health';
+
+export interface SkillDto {
+  id: string;
+  name: string;
+  slug: string;
+  description: string;
+}
+
+export interface ExpertDiscoveryDto {
+  id: string;
+  expert_handle: string;
+  headline: string;
+  professional_summary: string;
+  availability_status: ExpertAvailabilityStatus;
+  skills: SkillDto[];
+  is_collaboration_permitted: boolean;
+}
+
+export interface ExpertOwnProfileDto {
+  id: string;
+  email: string;
+  headline: string;
+  professional_summary: string;
+  availability_status: ExpertAvailabilityStatus;
+  skills: SkillDto[];
+  is_active: boolean;
+  is_collaboration_permitted: boolean;
+  is_eligible_for_collaboration: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CollaborationAccessGrantDto {
+  id: string;
+  expert_id?: string;
+  incident_id?: string;
+  approved_scope: Record<string, unknown>;
+  starts_at: string;
+  expires_at: string;
+  revoked_at: string | null;
+  revocation_reason?: string;
+  status: 'active' | 'revoked' | 'expired';
+  created_at?: string;
+}
+
+export interface EvidenceShareSummaryDto {
+  id: string;
+  version: number;
+  shared_scope: {
+    categories?: string[];
+  } & Record<string, unknown>;
+  redaction_summary?: {
+    redacted_key_count?: number;
+    redacted_keys?: string[];
+    triggered_rules?: string[];
+    categories?: string[];
+  };
+  content_digest: string;
+  approved_by_email?: string;
+  approved_at: string;
+  is_active?: boolean;
+}
+
+export interface EvidenceShareDetailDto extends EvidenceShareSummaryDto {
+  collaboration_request_id: string;
+  incident_id: string;
+  shared_payload: Record<string, unknown>;
+}
+
+export interface EvidencePreviewDto {
+  collaboration_request_id: string;
+  incident_id: string;
+  shared_scope: {
+    categories: EvidenceCategory[];
+  };
+  shared_payload: Record<string, unknown>;
+  redaction_summary: {
+    redacted_key_count: number;
+    redacted_keys: string[];
+    triggered_rules: string[];
+    categories: string[];
+  };
+  content_digest: string;
+}
+
+export interface CollaborationRequestOrgDto {
+  id: string;
+  organization_id: string;
+  incident_id: string;
+  incident_title: string;
+  incident_status: string;
+  incident_severity: string;
+  service_id: string;
+  service_name: string;
+  service_slug: string;
+  environment_id: string | null;
+  environment_name: string | null;
+  environment_slug: string | null;
+  title: string;
+  problem_description: string;
+  status: CollaborationRequestStatus;
+  required_skills: SkillDto[];
+  selected_expert: ExpertDiscoveryDto | null;
+  requested_by_email: string;
+  invited_at: string | null;
+  invitation_expires_at: string | null;
+  accepted_at: string | null;
+  activated_at: string | null;
+  rejected_at: string | null;
+  rejection_reason: string;
+  cancelled_at: string | null;
+  completed_at: string | null;
+  resolution_status: CollaborationResolutionStatus;
+  proposed_resolution_summary: string;
+  proposed_root_cause: string;
+  proposed_remediation_steps: string;
+  resolution_submitted_at: string | null;
+  resolution_reviewed_at: string | null;
+  resolution_review_comment: string;
+  active_grant: CollaborationAccessGrantDto | null;
+  active_evidence_share: EvidenceShareSummaryDto | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExpertCollaborationDto {
+  id: string;
+  organization_name: string;
+  incident_id: string;
+  incident_title: string;
+  incident_severity: string;
+  incident_status: string;
+  service_name: string;
+  environment_name: string | null;
+  environment_type: string | null;
+  title: string;
+  problem_description: string;
+  status: CollaborationRequestStatus;
+  required_skills: SkillDto[];
+  invited_at: string | null;
+  invitation_expires_at: string | null;
+  accepted_at: string | null;
+  activated_at: string | null;
+  completed_at: string | null;
+  resolution_status: CollaborationResolutionStatus;
+  proposed_resolution_summary: string;
+  proposed_root_cause: string;
+  proposed_remediation_steps: string;
+  resolution_submitted_at: string | null;
+  resolution_reviewed_at: string | null;
+  resolution_review_comment: string;
+  grant: CollaborationAccessGrantDto | null;
+  active_evidence_summary: EvidenceShareSummaryDto | null;
+  created_at: string;
+}
+
+export interface CollaborationMessageDto {
+  id: string;
+  collaboration_request_id: string;
+  sender_role: 'organization' | 'expert' | 'system';
+  sender_label: string;
+  message_type: 'note' | 'question' | 'finding' | 'system';
+  content: string;
+  created_at: string;
+}
+
+export interface KnowledgeArticleOrgDto {
+  id: string;
+  organization_id: string;
+  title: string;
+  problem_summary: string;
+  symptoms: string;
+  root_cause: string;
+  resolution_steps: string;
+  applicable_modules: string[];
+  source_incident_id: string | null;
+  source_collaboration_id: string | null;
+  visibility: KnowledgeArticleVisibility;
+  status: KnowledgeArticleStatus;
+  created_by_email: string;
+  approved_by_email: string | null;
+  approved_at: string | null;
+  published_by_email: string | null;
+  published_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PublicKnowledgeArticleDto {
+  id: string;
+  title: string;
+  problem_summary: string;
+  symptoms: string;
+  root_cause: string;
+  resolution_steps: string;
+  applicable_modules: string[];
+  published_at: string | null;
+}
+
+export class CollaborationApiError extends Error {
+  status: number;
+  payload: unknown;
+
+  constructor(status: number, message: string, payload?: unknown) {
+    super(message);
+    this.name = 'CollaborationApiError';
+    this.status = status;
+    this.payload = payload;
+  }
+}
+
+function normalizeBaseUrl(baseUrl?: string): string {
+  if (!baseUrl) return '';
+  return baseUrl.trim().replace(/\/+$/, '');
+}
+
+function readCookieValue(name: string): string {
+  if (typeof document === 'undefined' || !document.cookie) return '';
+  const prefix = `${name}=`;
+  for (const part of document.cookie.split(';')) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(prefix)) {
+      return decodeURIComponent(trimmed.slice(prefix.length));
+    }
+  }
+  return '';
+}
+
+function buildQuery(
+  params: Record<string, string | number | boolean | undefined | null>
+): string {
+  const sp = new URLSearchParams();
+  Object.entries(params).forEach(([key, value]) => {
+    if (value !== undefined && value !== null && value !== '') {
+      sp.set(key, String(value));
+    }
+  });
+  const encoded = sp.toString();
+  return encoded ? `?${encoded}` : '';
+}
+
+function extractErrorMessage(status: number, payload: unknown): string {
+  if (typeof payload === 'string' && payload.trim()) {
+    return payload.trim();
+  }
+  if (payload && typeof payload === 'object') {
+    const obj = payload as Record<string, unknown>;
+    if (typeof obj.detail === 'string' && obj.detail.trim()) {
+      return obj.detail.trim();
+    }
+    const messages: string[] = [];
+    for (const [key, val] of Object.entries(obj)) {
+      if (Array.isArray(val) && val.length > 0) {
+        messages.push(`${key}: ${val.map(String).join(', ')}`);
+      } else if (typeof val === 'string' && val.trim()) {
+        messages.push(`${key}: ${val.trim()}`);
+      }
+    }
+    if (messages.length > 0) {
+      return messages.join(' | ');
+    }
+  }
+  return `HTTP ${status}`;
+}
+
+async function requestJson<T>(
+  path: string,
+  options: IncidentClientOptions = {},
+  init: RequestInit = {}
+): Promise<T> {
+  const base = normalizeBaseUrl(options.apiBaseUrl);
+  const url = `${base}${path}`;
+  const method = (init.method || 'GET').toUpperCase();
+  const headers = new Headers(init.headers);
+  if (!headers.has('Accept')) {
+    headers.set('Accept', 'application/json');
+  }
+  if (init.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (options.bearerToken && options.bearerToken.trim()) {
+    headers.set('Authorization', `Bearer ${options.bearerToken.trim()}`);
+  } else if (method !== 'GET' && method !== 'HEAD' && !headers.has('X-CSRFToken')) {
+    let csrf = readCookieValue('csrftoken');
+    if (!csrf) {
+      try {
+        csrf = await fetchCsrfToken(options);
+      } catch {
+        csrf = '';
+      }
+    }
+    if (csrf) {
+      headers.set('X-CSRFToken', csrf);
+    }
+  }
+
+  const response = await fetch(url, {
+    credentials: 'include',
+    ...init,
+    headers,
+  });
+
+  const text = await response.text();
+  let parsed: unknown = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = text;
+    }
+  }
+
+  if (!response.ok) {
+    throw new CollaborationApiError(
+      response.status,
+      extractErrorMessage(response.status, parsed),
+      parsed
+    );
+  }
+
+  return parsed as T;
+}
+
+function extractResults<T>(payload: unknown): T[] {
+  if (Array.isArray(payload)) return payload as T[];
+  if (payload && typeof payload === 'object') {
+    const obj = payload as { results?: unknown };
+    if (Array.isArray(obj.results)) return obj.results as T[];
+  }
+  return [];
+}
+
+// ---------------------------------------------------------------------------
+// Organization-Scoped Collaboration Endpoints
+// ---------------------------------------------------------------------------
+
+export async function discoverOrganizationExperts(
+  orgSlug: string,
+  filters: {
+    skills?: string;
+    availability_status?: string;
+    incident_id?: string;
+    search?: string;
+  } = {},
+  options: IncidentClientOptions = {}
+): Promise<ExpertDiscoveryDto[]> {
+  const query = buildQuery(filters);
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/experts/${query}`,
+    options
+  );
+  return extractResults<ExpertDiscoveryDto>(data);
+}
+
+export async function listOrganizationCollaborations(
+  orgSlug: string,
+  filters: { incident_id?: string; status?: string } = {},
+  options: IncidentClientOptions = {}
+): Promise<CollaborationRequestOrgDto[]> {
+  const query = buildQuery(filters);
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/collaborations/${query}`,
+    options
+  );
+  return extractResults<CollaborationRequestOrgDto>(data);
+}
+
+export async function createOrganizationCollaboration(
+  orgSlug: string,
+  payload: {
+    incident_id: string;
+    title: string;
+    problem_description: string;
+    required_skill_slugs?: string[];
+    selected_expert_id?: string | null;
+    send_invite?: boolean;
+    invitation_expires_hours?: number;
+  },
+  options: IncidentClientOptions = {}
+): Promise<CollaborationRequestOrgDto> {
+  const data = await requestJson<{ collaboration: CollaborationRequestOrgDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/collaborations/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.collaboration;
+}
+
+export async function getOrganizationCollaboration(
+  orgSlug: string,
+  collabId: string,
+  options: IncidentClientOptions = {}
+): Promise<CollaborationRequestOrgDto> {
+  const data = await requestJson<{ collaboration: CollaborationRequestOrgDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/collaborations/${encodeURIComponent(collabId)}/`,
+    options
+  );
+  return data.collaboration;
+}
+
+export async function inviteExpertToCollaboration(
+  orgSlug: string,
+  collabId: string,
+  payload: { selected_expert_id: string; invitation_expires_hours?: number },
+  options: IncidentClientOptions = {}
+): Promise<CollaborationRequestOrgDto> {
+  const data = await requestJson<{ collaboration: CollaborationRequestOrgDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/collaborations/${encodeURIComponent(collabId)}/invite/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.collaboration;
+}
+
+export async function previewCollaborationEvidence(
+  orgSlug: string,
+  collabId: string,
+  categories: EvidenceCategory[],
+  options: IncidentClientOptions = {}
+): Promise<EvidencePreviewDto> {
+  const data = await requestJson<{ preview: EvidencePreviewDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/collaborations/${encodeURIComponent(collabId)}/evidence-preview/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify({ shared_scope: { categories } }),
+    }
+  );
+  return data.preview;
+}
+
+export async function listCollaborationEvidenceShares(
+  orgSlug: string,
+  collabId: string,
+  options: IncidentClientOptions = {}
+): Promise<EvidenceShareSummaryDto[]> {
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/collaborations/${encodeURIComponent(collabId)}/evidence-shares/`,
+    options
+  );
+  return extractResults<EvidenceShareSummaryDto>(data);
+}
+
+export async function approveCollaborationEvidenceShare(
+  orgSlug: string,
+  collabId: string,
+  categories: EvidenceCategory[],
+  options: IncidentClientOptions = {}
+): Promise<EvidenceShareDetailDto> {
+  const data = await requestJson<{ evidence_share: EvidenceShareDetailDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/collaborations/${encodeURIComponent(collabId)}/evidence-shares/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify({ shared_scope: { categories } }),
+    }
+  );
+  return data.evidence_share;
+}
+
+export async function listOrgCollaborationMessages(
+  orgSlug: string,
+  collabId: string,
+  options: IncidentClientOptions = {}
+): Promise<CollaborationMessageDto[]> {
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/collaborations/${encodeURIComponent(collabId)}/messages/`,
+    options
+  );
+  return extractResults<CollaborationMessageDto>(data);
+}
+
+export async function postOrgCollaborationMessage(
+  orgSlug: string,
+  collabId: string,
+  payload: { content: string; message_type?: 'note' | 'question' | 'finding' },
+  options: IncidentClientOptions = {}
+): Promise<CollaborationMessageDto> {
+  const data = await requestJson<{ message: CollaborationMessageDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/collaborations/${encodeURIComponent(collabId)}/messages/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.message;
+}
+
+export async function reviewCollaborationResolution(
+  orgSlug: string,
+  collabId: string,
+  payload: {
+    decision: 'approve' | 'request_changes';
+    comment?: string;
+    complete_collaboration?: boolean;
+  },
+  options: IncidentClientOptions = {}
+): Promise<CollaborationRequestOrgDto> {
+  const data = await requestJson<{ collaboration: CollaborationRequestOrgDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/collaborations/${encodeURIComponent(collabId)}/review-resolution/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.collaboration;
+}
+
+export async function revokeCollaborationAccess(
+  orgSlug: string,
+  collabId: string,
+  reason = '',
+  options: IncidentClientOptions = {}
+): Promise<CollaborationRequestOrgDto> {
+  const data = await requestJson<{ collaboration: CollaborationRequestOrgDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/collaborations/${encodeURIComponent(collabId)}/revoke-access/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }
+  );
+  return data.collaboration;
+}
+
+export async function cancelCollaborationRequest(
+  orgSlug: string,
+  collabId: string,
+  reason = '',
+  options: IncidentClientOptions = {}
+): Promise<CollaborationRequestOrgDto> {
+  const data = await requestJson<{ collaboration: CollaborationRequestOrgDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/collaborations/${encodeURIComponent(collabId)}/cancel/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }
+  );
+  return data.collaboration;
+}
+
+export async function completeCollaborationRequest(
+  orgSlug: string,
+  collabId: string,
+  note = '',
+  options: IncidentClientOptions = {}
+): Promise<CollaborationRequestOrgDto> {
+  const data = await requestJson<{ collaboration: CollaborationRequestOrgDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/collaborations/${encodeURIComponent(collabId)}/complete/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify({ note }),
+    }
+  );
+  return data.collaboration;
+}
+
+// ---------------------------------------------------------------------------
+// Knowledge Base Endpoints (Organization + Public Sanitized KB)
+// ---------------------------------------------------------------------------
+
+export async function listOrgKnowledgeArticles(
+  orgSlug: string,
+  filters: {
+    status?: string;
+    visibility?: string;
+    source_incident_id?: string;
+    search?: string;
+  } = {},
+  options: IncidentClientOptions = {}
+): Promise<KnowledgeArticleOrgDto[]> {
+  const query = buildQuery(filters);
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/knowledge-articles/${query}`,
+    options
+  );
+  return extractResults<KnowledgeArticleOrgDto>(data);
+}
+
+export async function createOrgKnowledgeArticle(
+  orgSlug: string,
+  payload: {
+    title: string;
+    problem_summary: string;
+    symptoms?: string;
+    root_cause: string;
+    resolution_steps: string;
+    applicable_modules?: string[];
+    source_incident_id?: string | null;
+    source_collaboration_id?: string | null;
+  },
+  options: IncidentClientOptions = {}
+): Promise<KnowledgeArticleOrgDto> {
+  const data = await requestJson<{ article: KnowledgeArticleOrgDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/knowledge-articles/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.article;
+}
+
+export async function approveOrgKnowledgeArticle(
+  orgSlug: string,
+  articleId: string,
+  options: IncidentClientOptions = {}
+): Promise<KnowledgeArticleOrgDto> {
+  const data = await requestJson<{ article: KnowledgeArticleOrgDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/knowledge-articles/${encodeURIComponent(articleId)}/approve/`,
+    options,
+    { method: 'POST', body: JSON.stringify({}) }
+  );
+  return data.article;
+}
+
+export async function publishOrgKnowledgeArticle(
+  orgSlug: string,
+  articleId: string,
+  visibility: KnowledgeArticleVisibility,
+  options: IncidentClientOptions = {}
+): Promise<KnowledgeArticleOrgDto> {
+  const data = await requestJson<{ article: KnowledgeArticleOrgDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/knowledge-articles/${encodeURIComponent(articleId)}/publish/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify({ visibility }),
+    }
+  );
+  return data.article;
+}
+
+export async function listPublicKnowledgeArticles(
+  filters: { search?: string; module?: string } = {},
+  options: IncidentClientOptions = {}
+): Promise<PublicKnowledgeArticleDto[]> {
+  const query = buildQuery(filters);
+  const data = await requestJson<unknown>(
+    `/api/v1/knowledge/public/${query}`,
+    options
+  );
+  return extractResults<PublicKnowledgeArticleDto>(data);
+}
+
+export async function getPublicKnowledgeArticle(
+  articleId: string,
+  options: IncidentClientOptions = {}
+): Promise<PublicKnowledgeArticleDto> {
+  const data = await requestJson<{ article: PublicKnowledgeArticleDto }>(
+    `/api/v1/knowledge/public/${encodeURIComponent(articleId)}/`,
+    options
+  );
+  return data.article;
+}
+
+// ---------------------------------------------------------------------------
+// External Expert Workspace Endpoints
+// ---------------------------------------------------------------------------
+
+export async function listExpertSkillCatalog(
+  search = '',
+  options: IncidentClientOptions = {}
+): Promise<SkillDto[]> {
+  const query = buildQuery({ search });
+  const data = await requestJson<unknown>(
+    `/api/v1/expert/skills/${query}`,
+    options
+  );
+  return extractResults<SkillDto>(data);
+}
+
+export async function getOwnExpertProfile(
+  options: IncidentClientOptions = {}
+): Promise<ExpertOwnProfileDto> {
+  const data = await requestJson<{ expert_profile: ExpertOwnProfileDto }>(
+    '/api/v1/expert/profile/',
+    options
+  );
+  return data.expert_profile;
+}
+
+export async function saveOwnExpertProfile(
+  payload: {
+    headline?: string;
+    professional_summary?: string;
+    availability_status?: ExpertAvailabilityStatus;
+    skill_slugs?: string[];
+  },
+  options: IncidentClientOptions = {},
+  method: 'POST' | 'PATCH' = 'POST'
+): Promise<ExpertOwnProfileDto> {
+  const data = await requestJson<{ expert_profile: ExpertOwnProfileDto }>(
+    '/api/v1/expert/profile/',
+    options,
+    {
+      method,
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.expert_profile;
+}
+
+export async function listExpertInvitations(
+  options: IncidentClientOptions = {}
+): Promise<ExpertCollaborationDto[]> {
+  const data = await requestJson<unknown>('/api/v1/expert/invitations/', options);
+  return extractResults<ExpertCollaborationDto>(data);
+}
+
+export async function listExpertCollaborations(
+  options: IncidentClientOptions = {}
+): Promise<ExpertCollaborationDto[]> {
+  const data = await requestJson<unknown>('/api/v1/expert/collaborations/', options);
+  return extractResults<ExpertCollaborationDto>(data);
+}
+
+export async function getExpertCollaborationDetail(
+  collabId: string,
+  options: IncidentClientOptions = {}
+): Promise<{
+  collaboration: ExpertCollaborationDto;
+  grant: CollaborationAccessGrantDto | null;
+}> {
+  return requestJson<{
+    collaboration: ExpertCollaborationDto;
+    grant: CollaborationAccessGrantDto | null;
+  }>(`/api/v1/expert/collaborations/${encodeURIComponent(collabId)}/`, options);
+}
+
+export async function acceptExpertInvitation(
+  collabId: string,
+  options: IncidentClientOptions = {}
+): Promise<{
+  collaboration: ExpertCollaborationDto;
+  grant: CollaborationAccessGrantDto;
+}> {
+  return requestJson<{
+    collaboration: ExpertCollaborationDto;
+    grant: CollaborationAccessGrantDto;
+  }>(
+    `/api/v1/expert/collaborations/${encodeURIComponent(collabId)}/accept/`,
+    options,
+    { method: 'POST', body: JSON.stringify({}) }
+  );
+}
+
+export async function rejectExpertInvitation(
+  collabId: string,
+  reason = '',
+  options: IncidentClientOptions = {}
+): Promise<ExpertCollaborationDto> {
+  const data = await requestJson<{ collaboration: ExpertCollaborationDto }>(
+    `/api/v1/expert/collaborations/${encodeURIComponent(collabId)}/reject/`,
+    options,
+    { method: 'POST', body: JSON.stringify({ reason }) }
+  );
+  return data.collaboration;
+}
+
+export async function getExpertApprovedEvidence(
+  collabId: string,
+  options: IncidentClientOptions = {}
+): Promise<EvidenceShareDetailDto | null> {
+  const data = await requestJson<{ evidence_share: EvidenceShareDetailDto | null }>(
+    `/api/v1/expert/collaborations/${encodeURIComponent(collabId)}/evidence/`,
+    options
+  );
+  return data.evidence_share;
+}
+
+export async function listExpertCollaborationMessages(
+  collabId: string,
+  options: IncidentClientOptions = {}
+): Promise<CollaborationMessageDto[]> {
+  const data = await requestJson<unknown>(
+    `/api/v1/expert/collaborations/${encodeURIComponent(collabId)}/messages/`,
+    options
+  );
+  return extractResults<CollaborationMessageDto>(data);
+}
+
+export async function postExpertCollaborationMessage(
+  collabId: string,
+  payload: { content: string; message_type?: 'note' | 'question' | 'finding' },
+  options: IncidentClientOptions = {}
+): Promise<CollaborationMessageDto> {
+  const data = await requestJson<{ message: CollaborationMessageDto }>(
+    `/api/v1/expert/collaborations/${encodeURIComponent(collabId)}/messages/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.message;
+}
+
+export async function submitExpertResolution(
+  collabId: string,
+  payload: {
+    proposed_resolution_summary: string;
+    proposed_root_cause: string;
+    proposed_remediation_steps: string;
+  },
+  options: IncidentClientOptions = {}
+): Promise<ExpertCollaborationDto> {
+  const data = await requestJson<{ collaboration: ExpertCollaborationDto }>(
+    `/api/v1/expert/collaborations/${encodeURIComponent(collabId)}/submit-resolution/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.collaboration;
+}

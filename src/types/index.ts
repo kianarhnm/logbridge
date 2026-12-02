@@ -5,170 +5,209 @@
 
 export type Language = 'fa' | 'en';
 export type Theme = 'light' | 'dark';
-export type MainSection = 'explanation' | 'workspace' | 'mvp';
-export type WorkspaceMode = 'organization' | 'expert';
+export type AppEnvironment = 'public' | 'organization' | 'expert' | 'admin';
 
-export type UserRole =
-  | 'org_admin'           // 1. Organization Administrator: Full organization access
-  | 'infra_operator'      // 2. Infrastructure / Server Operator: Linux, OS, servers, containers, CPU/RAM
-  | 'software_operator'   // 3. Software / Application Operator: Frontend, backend, APIs, exceptions
-  | 'network_operator'    // 4. Network / Security Operator: Connectivity, DNS, firewall, TLS, auth failures
-  | 'database_operator'   // 5. Database / Storage Operator: Databases, query performance, pool, disk/storage
-  | 'hardware_operator'   // 6. Hardware Operator: CPU temperature, RAM, disk health, fan speed, power
-  | 'expert'              // 7. Expert: Separate expert marketplace, sanitized cases, proposals
-  | 'technical_staff'     // legacy alias
-  | 'hardware_specialist' // legacy alias
-  | 'backend_engineer'    // legacy alias
-  | 'frontend_engineer'   // legacy alias
-  | 'infra_engineer'      // legacy alias
-  | 'dba'                 // legacy alias
-  | 'network_engineer'    // legacy alias
-  | 'security_engineer'   // legacy alias
-  | 'it_operator'         // legacy alias
-  | 'platform_admin';     // legacy alias
+export interface BilingualText {
+  fa: string;
+  en: string;
+}
+
+// Strict 6 Canonical Monitoring Modules (Hardware lives inside Infrastructure)
+export type MonitoringModuleId =
+  | 'software'
+  | 'infrastructure'
+  | 'database'
+  | 'network'
+  | 'security'
+  | 'storage_backup';
+
+// Legacy/sub-source support for documentation & telemetry payload tagging
+export type MonitoringSourceCategory =
+  | MonitoringModuleId
+  | 'frontend'
+  | 'backend'
+  | 'server'
+  | 'disk'
+  | 'cloud'
+  | 'hardware'
+  | 'storage'
+  | 'api';
 
 export type TechnicalCategory =
-  | 'infrastructure'
+  | MonitoringModuleId
   | 'linux'
-  | 'network'
-  | 'database'
   | 'backend'
   | 'frontend'
-  | 'software'
   | 'apis'
   | 'devops'
   | 'cloud'
-  | 'security'
   | 'architecture'
   | 'performance'
   | 'hardware'
   | 'storage'
   | 'other';
 
-// Five canonical monitoring domains per specification
-export type MainMonitoringDomain =
-  | 'application'       // 1. Application & Software: Frontend, Backend, APIs, Microservices, App Errors, Exceptions, Request Latency
-  | 'infrastructure'    // 2. Infrastructure & Runtime: Servers, Linux, Operating Systems, Containers, Virtualization, Cloud, CPU, Memory, Processes
-  | 'database_storage'  // 3. Database & Storage: Databases, Cache, Queues, Disk, File Systems, Storage Capacity, I/O, Backup Events
-  | 'network'           // 4. Network & Connectivity: Network Interfaces, DNS, Firewall, TLS, Internet Connectivity, Latency, Packet Loss
-  | 'hardware_security';// 5. Hardware & Security: Physical Devices, Hardware Health, Temperature, Power, Sensors, Authentication Events, Security Events
+// Backward-compatible alias used in older helpers/tests
+export type MainMonitoringDomain = MonitoringModuleId | 'application' | 'database_storage' | 'hardware_security';
 
-export type MonitoringSourceCategory =
-  | 'frontend'
-  | 'backend'
-  | 'database'
-  | 'server'
-  | 'disk'
-  | 'network'
-  | 'security'
-  | 'cloud'
-  | 'hardware'
-  | 'storage'
-  | 'api'
-  | MainMonitoringDomain;
+export type UserRole =
+  | 'org_owner'
+  | 'org_admin'
+  | 'it_operator'
+  | 'software_operator'
+  | 'infra_operator'
+  | 'database_operator'
+  | 'network_operator'
+  | 'security_operator'
+  | 'storage_operator'
+  | 'privacy_reviewer'
+  | 'viewer'
+  | 'expert'
+  | 'platform_admin';
 
 export type CategoryHealthStatus = 'healthy' | 'warning' | 'critical' | 'unknown' | 'no_data';
 
 export type IncidentSeverity = 'low' | 'medium' | 'high' | 'critical';
+export type IncidentPriority = 'P1' | 'P2' | 'P3' | 'P4';
 
-export type IncidentStatus =
-  | 'detected'
-  | 'investigating'
-  | 'diagnosed'
-  | 'awaiting_action'
-  | 'in_progress'
-  | 'resolved'
-  | 'reviewed'
-  | 'submitted'
-  | 'under_review'
-  | 'expert_requested';
+// Controlled Lifecycle States
+export type IncidentLifecycleStatus =
+  | 'OPEN'
+  | 'ACKNOWLEDGED'
+  | 'INVESTIGATING'
+  | 'AWAITING_APPROVAL'
+  | 'AWAITING_EXTERNAL'
+  | 'RESOLVED'
+  | 'CLOSED'
+  | 'REOPENED';
+
+// Backward-compatible alias
+export type IncidentStatus = IncidentLifecycleStatus;
+
+export const INCIDENT_TRANSITIONS: Record<IncidentLifecycleStatus, IncidentLifecycleStatus[]> = {
+  OPEN: ['ACKNOWLEDGED', 'INVESTIGATING', 'RESOLVED'],
+  ACKNOWLEDGED: ['INVESTIGATING', 'AWAITING_APPROVAL', 'RESOLVED'],
+  INVESTIGATING: ['AWAITING_APPROVAL', 'AWAITING_EXTERNAL', 'RESOLVED', 'CLOSED'],
+  AWAITING_APPROVAL: ['AWAITING_EXTERNAL', 'INVESTIGATING', 'RESOLVED'],
+  AWAITING_EXTERNAL: ['INVESTIGATING', 'RESOLVED'],
+  RESOLVED: ['CLOSED', 'REOPENED'],
+  CLOSED: ['REOPENED'],
+  REOPENED: ['ACKNOWLEDGED', 'INVESTIGATING', 'AWAITING_APPROVAL', 'RESOLVED'],
+};
 
 export interface IncidentTimelineEvent {
+  id?: string;
   time: string;
-  title: string;
-  detail?: string;
-  type: 'ingest' | 'policy_tripped' | 'alert_generated' | 'incident_created' | 'expert_dispatched' | 'remediation_applied' | 'resolved';
+  actor: string;
+  title: BilingualText;
+  detail?: BilingualText;
+  type:
+    | 'ingest'
+    | 'policy_tripped'
+    | 'alert_generated'
+    | 'incident_created'
+    | 'status_changed'
+    | 'assigned'
+    | 'sanitized'
+    | 'approved'
+    | 'expert_dispatched'
+    | 'remediation_applied'
+    | 'resolved';
 }
 
 export interface Incident {
   id: string;
   ticketNumber: string;
   title: string;
+  organizationId: string;
+  serviceId: string;
+  serviceName: string;
+  environment: 'production' | 'staging' | 'development' | 'qa';
+  moduleId: MonitoringModuleId;
   category: TechnicalCategory;
-  domain?: MainMonitoringDomain;
-  sourceCategory?: MonitoringSourceCategory;
   severity: IncidentSeverity;
+  priority: IncidentPriority;
+  status: IncidentLifecycleStatus;
+  assigneeId?: string;
+  assigneeName?: string;
+  teamId?: string;
   affectedSystem: string;
   description: string;
   stepsTaken?: string;
   rawLogs?: string;
   sanitizedLogs?: string;
   createdAt: string;
-  status: IncidentStatus;
+  updatedAt: string;
   isSample?: boolean;
   expertRequestId?: string;
-  organizationId?: string;
-  timeline?: IncidentTimelineEvent[];
+  correlatedEventIds?: string[];
+  timeline: IncidentTimelineEvent[];
 }
 
-export interface StructuredLog {
+export interface TelemetryEvent {
   id: string;
   timestamp: string;
   severity: 'INFO' | 'WARNING' | 'ERROR' | 'CRITICAL' | 'DEBUG';
-  domain: MainMonitoringDomain;
-  source: MonitoringSourceCategory | string;
-  service: string;
-  host?: string;
+  organizationId: string;
+  serviceId: string;
+  environment: 'production' | 'staging' | 'development' | 'qa';
+  moduleId: MonitoringModuleId;
+  subComponent: string;
+  host: string;
+  sourceTool: string;
   message: string;
   eventId: string;
-  correlationId?: string;
+  correlationId: string;
   relatedIncidentId?: string;
   processingStatus: 'parsed' | 'evaluated' | 'redacted' | 'alert_generated';
-  organizationId: string;
-  clientContext?: {
-    browser?: string;
-    traceId?: string;
-    latencyMs?: number;
-    host?: string;
-  };
-  payload?: Record<string, any>;
-  highlight?: boolean;
+  payload?: Record<string, unknown>;
 }
 
-export type LiveLog = StructuredLog;
+export type StructuredLog = TelemetryEvent;
+export type LiveLog = TelemetryEvent;
 
 export interface CategoryMetric {
   id: string;
-  label: { fa: string; en: string };
+  moduleId: MonitoringModuleId;
+  label: BilingualText;
   value: string | number;
   unit?: string;
   change?: string;
   isWarning?: boolean;
   isCritical?: boolean;
   sparkline?: number[];
-  note?: { fa: string; en: string };
+  note?: BilingualText;
+}
+
+export interface PolicyExecutionRecord {
+  id: string;
+  timestamp: string;
+  status: 'passed' | 'tripped' | 'suppressed' | 'disabled';
+  metricValue: string;
+  actionResult: string;
 }
 
 export interface CategoryPolicy {
   id: string;
-  name: { fa: string; en: string };
-  description: { fa: string; en: string };
-  domain?: MainMonitoringDomain;
-  category: MonitoringSourceCategory;
+  organizationId: string;
+  serviceId?: string;
+  moduleId: MonitoringModuleId;
+  name: BilingualText;
+  description: BilingualText;
   targetComponent: string;
   triggerCondition: string;
   configuredThreshold: string;
   evaluationInterval: string;
-  action: { fa: string; en: string };
+  action: BilingualText;
   notificationDestination: string;
   severity: IncidentSeverity;
   enabled: boolean;
   lastExecutionTime?: string;
-  lastExecutionResult?: 'success' | 'failed' | 'tripped';
+  lastExecutionResult?: 'success' | 'failed' | 'tripped' | 'passed' | 'suppressed';
+  executionHistory?: PolicyExecutionRecord[];
   executionCount: number;
-  whyExists: { fa: string; en: string };
-  whatItMonitors: { fa: string; en: string };
-  samplePayload?: Record<string, any>;
+  whyExists: BilingualText;
+  whatItMonitors: BilingualText;
 }
 
 export type PolicyRule = CategoryPolicy;
@@ -178,61 +217,142 @@ export type AlertStatus = 'new' | 'acknowledged' | 'in_progress' | 'resolved' | 
 export interface AlertNotification {
   id: string;
   timestamp: string;
-  title: { fa: string; en: string };
-  message: { fa: string; en: string };
+  title: BilingualText;
+  message: BilingualText;
   severity: IncidentSeverity;
-  domain?: MainMonitoringDomain;
-  sourceCategory: MonitoringSourceCategory;
+  organizationId: string;
+  serviceId: string;
+  environment: 'production' | 'staging' | 'development' | 'qa';
+  moduleId: MonitoringModuleId;
   service: string;
   incidentId?: string;
   policyId?: string;
-  organizationId: string;
   acknowledged: boolean;
-  status?: AlertStatus;
-  suggestedAction: { fa: string; en: string };
+  status: AlertStatus;
+  suggestedAction: BilingualText;
 }
 
-export interface DemoOrganization {
+export interface Department {
   id: string;
-  name: { fa: string; en: string };
-  industry: { fa: string; en: string };
-  health: CategoryHealthStatus;
-  connectedSources: number;
-  sources: MonitoringSourceCategory[];
-  metricsSummary: {
-    warnings: number;
-    critical: number;
-    activeIncidents: number;
-    activePolicies: number;
-    pendingRequests: number;
-  };
+  organizationId: string;
+  name: BilingualText;
+  leadName: string;
+  description: BilingualText;
 }
 
-export interface Expert {
+export interface Team {
   id: string;
+  organizationId: string;
+  departmentId: string;
+  name: BilingualText;
+  allowedModules: MonitoringModuleId[];
+  memberIds: string[];
+  onCallSchedule: string;
+}
+
+export interface ServiceEntity {
+  id: string;
+  organizationId: string;
   name: string;
-  title: { fa: string; en: string };
+  slug: string;
+  ownerTeamId: string;
+  description: BilingualText;
+  environments: ('production' | 'staging' | 'development' | 'qa')[];
+  enabledModules: MonitoringModuleId[];
+  health: CategoryHealthStatus;
+  tier: 'tier_1_critical' | 'tier_2_core' | 'tier_3_supporting';
+}
+
+export interface Organization {
+  id: string;
+  slug: string;
+  name: BilingualText;
+  industry: BilingualText;
+  planTier: 'starter' | 'growth' | 'enterprise';
+  health: CategoryHealthStatus;
+  onboardingCompleted: boolean;
+  onboardingStep: number;
+  retentionDays: number;
+  defaultSanitizationMode: 'strict_redaction' | 'balanced_masking';
+  requireDualApprovalForSharing: boolean;
+  status: 'active' | 'suspended';
+  createdAt: string;
+}
+
+export interface OrgAccessMember {
+  id: string;
+  organizationId: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  departmentId?: string;
+  teamIds: string[];
+  allowedModules: MonitoringModuleId[];
+  allowedServiceIds: string[];
+  status: 'active' | 'invited' | 'suspended';
+  lastActive: string;
   avatar: string;
-  rating: number;
-  reviewCount: number;
-  hourlyRate: string;
-  domains: TechnicalCategory[];
-  skills: string[];
-  bio: { fa: string; en: string };
-  certifications: string[];
-  completedCases: number;
-  availability: { fa: string; en: string };
-  verified: boolean;
+}
+
+export interface OrgInvitation {
+  id: string;
+  organizationId: string;
+  email: string;
+  role: UserRole;
+  teamId?: string;
+  invitedBy: string;
+  invitedAt: string;
+  status: 'pending' | 'accepted' | 'revoked';
+}
+
+export interface IntegrationConnector {
+  id: string;
+  organizationId: string;
+  name: string;
+  provider: 'Sentry' | 'Prometheus' | 'Zabbix' | 'Datadog' | 'Slack' | 'Webhook' | 'PagerDuty' | 'Kubernetes' | 'PostgreSQL';
+  moduleId: MonitoringModuleId;
+  category: 'Telemetry Ingestion' | 'Alerting' | 'Incident Sync';
+  status: 'connected_demo' | 'degraded_demo' | 'disconnected';
+  eventsPerMin: number;
+  lastSync: string;
+  endpointMasked: string;
+  notes: BilingualText;
+}
+
+export interface DetectedSensitiveEntity {
+  id?: string;
+  type: string;
+  matchedText: string;
+  maskedWith: string;
+  reason: BilingualText;
+}
+
+export interface SanitizedArtifact {
+  id: string;
+  incidentId: string;
+  organizationId: string;
+  version: number;
+  contentDigest: string;
+  rawSnapshot: string;
+  sanitizedText: string;
+  detectedEntities: DetectedSensitiveEntity[];
+  approvalStatus: 'draft' | 'approved' | 'invalidated';
+  dirtySinceApproval: boolean;
+  approvedBy?: string;
+  approvedAt?: string;
+  sharingScope: 'matched_experts' | 'single_expert' | 'internal_only';
+  expiresAt: string;
+  updatedAt: string;
 }
 
 export type ExpertRequestSharingStatus =
   | 'draft'
-  | 'under_sanitization'
+  | 'pending_sanitization_approval'
   | 'approved_for_sharing'
   | 'proposals_received'
   | 'in_collaboration'
   | 'resolved'
-  | 'case_approved';
+  | 'closed';
 
 export interface ExpertRequest {
   id: string;
@@ -240,22 +360,29 @@ export interface ExpertRequest {
   incidentId: string;
   incidentTicket: string;
   incidentTitle: string;
-  organizationId?: string;
+  organizationId: string;
   organizationName: string;
-  organizationIndustry?: string;
+  organizationIndustry: string;
+  moduleId: MonitoringModuleId;
   technicalDomain: TechnicalCategory;
   requiredSkills: string[];
   severity: IncidentSeverity;
+  priority: IncidentPriority;
   problemDescription: string;
+  sanitizedArtifactId: string;
   sanitizedEvidence: string;
+  sanitizedVersion: number;
   actionsTaken: string;
   expectedOutcome: string;
   budgetPreference: string;
   status: ExpertRequestSharingStatus;
-  matchedExpert?: Expert;
   createdAt: string;
-  proposalsCount?: number;
+  proposalsCount: number;
   selectedProposalId?: string;
+  sanitizationApproved: boolean;
+  approvedBy?: string;
+  approvedAt?: string;
+  expiresAt: string;
 }
 
 export interface ExpertProposal {
@@ -266,12 +393,12 @@ export interface ExpertProposal {
   expertId: string;
   expertName: string;
   expertAvatar: string;
-  expertTitle: { fa: string; en: string };
+  expertTitle: BilingualText;
   proposedRate: string;
   estimatedHours: string;
-  coverNote: { fa: string; en: string };
-  proposedApproach: { fa: string; en: string };
-  status: 'submitted' | 'accepted' | 'declined';
+  coverNote: BilingualText;
+  proposedApproach: BilingualText;
+  status: 'submitted' | 'accepted' | 'declined' | 'withdrawn';
   submittedAt: string;
 }
 
@@ -279,16 +406,37 @@ export interface CollaborationMessage {
   id: string;
   projectId: string;
   senderRole: 'organization' | 'expert' | 'system';
+  senderId: string;
   senderName: string;
   timestamp: string;
   text: string;
   codeSnippet?: string;
-  isSanitized?: boolean;
+  attachmentName?: string;
+  isSanitized: boolean;
+}
+
+export interface ResolutionReport {
+  id: string;
+  projectId: string;
+  incidentId: string;
+  submittedByExpertId: string;
+  submittedByExpertName: string;
+  submittedAt: string;
+  rootCauseSummary: string;
+  remediationSteps: string;
+  verificationEvidence: string;
+  preventionRecommendations: string;
+  status: 'submitted' | 'approved' | 'changes_requested';
+  reviewedBy?: string;
+  reviewedAt?: string;
+  reviewComment?: string;
+  knowledgeArticleId?: string;
 }
 
 export interface CollaborationProject {
   id: string;
   requestId: string;
+  incidentId: string;
   incidentTicket: string;
   title: string;
   organizationId: string;
@@ -297,88 +445,255 @@ export interface CollaborationProject {
   expertId: string;
   expertName: string;
   expertAvatar: string;
-  status: 'in_collaboration' | 'pending_verification' | 'resolved';
+  status: 'in_collaboration' | 'report_submitted' | 'pending_verification' | 'resolved';
   agreedRate: string;
-  milestones: { id: string; title: string; completed: boolean }[];
-  deliverables?: { id: string; title: string; completed: boolean }[];
+  milestones: { id: string; title: BilingualText; completed: boolean }[];
   messages: CollaborationMessage[];
+  attachments: { id: string; name: string; uploadedBy: string; size: string; sanitizedVerified: boolean; uploadedAt: string }[];
   startedAt: string;
   resolvedAt?: string;
-  resolutionNotes?: string;
+  resolutionReportId?: string;
 }
 
-export interface IntegrationConnector {
+export interface KnowledgeArticle {
+  id: string;
+  organizationId: string;
+  incidentId?: string;
+  incidentTicket?: string;
+  moduleId: MonitoringModuleId;
+  title: BilingualText;
+  summary: BilingualText;
+  rootCause: string;
+  resolutionPlaybook: string;
+  preventionChecklist: string[];
+  tags: string[];
+  authorName: string;
+  sourceType: 'expert_resolution' | 'internal_postmortem';
+  createdAt: string;
+  updatedAt: string;
+  visibility: 'organization' | 'team';
+}
+
+export type ExpertVerificationStatus = 'pending' | 'verified' | 'rejected' | 'suspended';
+
+export interface ExpertSkillEntry {
   id: string;
   name: string;
-  type: 'webhook' | 'slack' | 'pagerduty' | 'prometheus' | 'sentry_agent' | 'zabbix_proxy';
-  category: 'Alerting' | 'Telemetry Ingestion' | 'Incident Sync';
-  status: 'active' | 'degraded' | 'configured' | 'disconnected';
-  lastSync: string;
-  configSummary: string;
-  iconName: string;
+  moduleId: MonitoringModuleId;
+  years: number;
+  level: 'advanced' | 'principal' | 'architect';
 }
 
-export interface OrgAccessMember {
+export interface ExpertEmploymentEntry {
+  id: string;
+  company: string;
+  role: string;
+  period: string;
+  highlights: string;
+}
+
+export interface ExpertCredential {
+  id: string;
+  title: string;
+  issuer: string;
+  year: string;
+  credentialCode: string;
+  status: ExpertVerificationStatus;
+}
+
+export interface Expert {
+  id: string;
+  accountId: string;
+  name: string;
+  title: BilingualText;
+  avatar: string;
+  rating: number;
+  reviewCount: number;
+  hourlyRate: string;
+  modules: MonitoringModuleId[];
+  domains: TechnicalCategory[];
+  skills: string[];
+  skillEntries: ExpertSkillEntry[];
+  employmentHistory: ExpertEmploymentEntry[];
+  credentialEntries: ExpertCredential[];
+  bio: BilingualText;
+  certifications: string[];
+  completedCases: number;
+  availability: BilingualText;
+  availableNow: boolean;
+  verificationStatus: ExpertVerificationStatus;
+  verified: boolean;
+  ndaAccepted: boolean;
+  joinedAt: string;
+}
+
+export interface ExpertReview {
+  id: string;
+  expertId: string;
+  organizationName: string;
+  incidentTicket: string;
+  rating: number;
+  comment: BilingualText;
+  createdAt: string;
+}
+
+export interface ExpertEarningRecord {
+  id: string;
+  expertId: string;
+  projectId: string;
+  incidentTicket: string;
+  organizationName: string;
+  amountLabel: string;
+  hoursLogged: number;
+  status: 'settled_demo' | 'pending_approval_demo' | 'in_escrow_demo';
+  date: string;
+}
+
+export interface NotificationItem {
+  id: string;
+  recipientScope: 'organization' | 'expert' | 'admin';
+  organizationId?: string;
+  expertId?: string;
+  title: BilingualText;
+  body: BilingualText;
+  severity: 'info' | 'warning' | 'critical' | 'success';
+  linkTo: string;
+  read: boolean;
+  createdAt: string;
+}
+
+export interface PlatformDispute {
+  id: string;
+  projectId: string;
+  incidentTicket: string;
+  organizationId: string;
+  organizationName: string;
+  expertId: string;
+  expertName: string;
+  reason: BilingualText;
+  status: 'open' | 'under_investigation' | 'resolved';
+  openedBy: 'organization' | 'expert';
+  openedAt: string;
+  resolutionDecision?: string;
+}
+
+export interface PlatformAuditEvent {
+  id: string;
+  timestamp: string;
+  actorName: string;
+  actorRole: string;
+  environment: AppEnvironment;
+  organizationId?: string;
+  action: string;
+  target: string;
+  severity: 'info' | 'warning' | 'security';
+  detail: string;
+}
+
+export interface SupportAccessSession {
+  id: string;
+  adminName: string;
+  targetOrganizationId: string;
+  targetOrganizationName: string;
+  reason: string;
+  consentedByOrgAdmin: string;
+  grantedAt: string;
+  expiresAt: string;
+  active: boolean;
+}
+
+export interface PlatformConfig {
+  requireManualExpertVerification: boolean;
+  maxArtifactExpiryHours: number;
+  defaultCommissionPercent: number;
+  maintenanceBannerEnabled: boolean;
+  maintenanceBannerText: BilingualText;
+  strictSanitizationMandatory: boolean;
+}
+
+export interface SubscriptionInvoice {
+  id: string;
+  organizationId: string;
+  period: string;
+  planName: string;
+  amount: string;
+  status: 'paid_demo' | 'upcoming_demo';
+  issuedAt: string;
+}
+
+export interface OrgMembership {
+  organizationId: string;
+  organizationSlug: string;
+  organizationName: BilingualText;
+  role: UserRole;
+  allowedModules: MonitoringModuleId[];
+  allowedServiceIds: string[];
+}
+
+export interface DemoAccount {
   id: string;
   name: string;
   email: string;
-  role: UserRole;
-  lastActive: string;
-  accessScope: string;
   avatar: string;
+  tagline: BilingualText;
+  environments: AppEnvironment[];
+  orgMemberships: OrgMembership[];
+  expertProfileId?: string;
+  isPlatformAdmin?: boolean;
 }
 
+// Public Documentation Interfaces (preserved cleanly from Phase 1 / Phase 2 docs)
 export interface QuestionEvaluation {
   id: number;
-  question: { fa: string; en: string };
-  shortAnswer: { fa: string; en: string };
-  detailedExplanation: { fa: string; en: string };
-  reasoning: { fa: string; en: string };
-  currentAssumptions: { fa: string; en: string };
-  neededEvidence: { fa: string; en: string };
+  question: BilingualText;
+  shortAnswer: BilingualText;
+  detailedExplanation: BilingualText;
+  reasoning: BilingualText;
+  currentAssumptions: BilingualText;
+  neededEvidence: BilingualText;
   statusLabel: 'hypothesis' | 'requires_validation' | 'proposed' | 'evidence_needed';
 }
 
 export interface ArchitectureComponent {
   id: string;
   number: number;
-  name: { fa: string; en: string };
-  role: { fa: string; en: string };
+  name: BilingualText;
+  role: BilingualText;
   responsibilities: { fa: string[]; en: string[] };
   inputs: { fa: string[]; en: string[] };
   outputs: { fa: string[]; en: string[] };
-  relationships: { fa: string; en: string };
-  failureBehavior?: { fa: string; en: string };
+  relationships: BilingualText;
+  failureBehavior?: BilingualText;
   status: 'implemented_phase1' | 'conceptual_phase1' | 'future_phase';
 }
 
 export interface DetailedDocumentationItem {
   id: string;
-  title: { fa: string; en: string };
-  subtitle?: { fa: string; en: string };
+  title: BilingualText;
+  subtitle?: BilingualText;
   badge?: { fa: string; en: string; type: 'implemented' | 'conceptual' | 'validation' | 'hypothesis' | 'deferred' };
-  definition: { fa: string; en: string };
-  purpose: { fa: string; en: string };
-  problemAddressed: { fa: string; en: string };
+  definition: BilingualText;
+  purpose: BilingualText;
+  problemAddressed: BilingualText;
   components: { fa: string[]; en: string[] };
   workflow: { fa: string[]; en: string[] };
   inputs: { fa: string[]; en: string[] };
   processing: { fa: string[]; en: string[] };
   outputs: { fa: string[]; en: string[] };
-  implementationApproach: { fa: string; en: string };
-  executionProcess: { fa: string; en: string };
-  relationships: { fa: string; en: string };
+  implementationApproach: BilingualText;
+  executionProcess: BilingualText;
+  relationships: BilingualText;
   requirements: { fa: string[]; en: string[] };
-  validation: { fa: string; en: string };
-  currentStatus: { fa: string; en: string };
+  validation: BilingualText;
+  currentStatus: BilingualText;
 }
 
 export interface WorkflowNode {
   id: string;
   order: number;
-  name: { fa: string; en: string };
-  shortRole: { fa: string; en: string };
-  detailedDesc: { fa: string; en: string };
+  name: BilingualText;
+  shortRole: BilingualText;
+  detailedDesc: BilingualText;
   privacyLevel: 'private' | 'sanitized_sharable' | 'internal_system';
   privateItems?: { fa: string[]; en: string[] };
   sharableItems?: { fa: string[]; en: string[] };
@@ -388,36 +703,33 @@ export interface DocumentationDetailItem {
   id: string;
   groupId: 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'H' | 'I' | 'J';
   itemNumber: number;
-  title: { fa: string; en: string };
-  summary: { fa: string; en: string };
+  title: BilingualText;
+  summary: BilingualText;
   available: boolean;
-
-  // Detailed page sections
-  introduction: { fa: string; en: string };
-  definition: { fa: string; en: string };
-  whyExists: { fa: string; en: string };
-  problemAddressed: { fa: string; en: string };
+  introduction: BilingualText;
+  definition: BilingualText;
+  whyExists: BilingualText;
+  problemAddressed: BilingualText;
   mainComponents: { fa: string[]; en: string[] };
-  howItWorks: { fa: string; en: string };
+  howItWorks: BilingualText;
   stepByStepProcess: { fa: string[]; en: string[] };
   inputs: { fa: string[]; en: string[] };
   processingLogic: { fa: string[]; en: string[] };
   outputs: { fa: string[]; en: string[] };
-  relationships: { fa: string; en: string };
-  realisticExample: { fa: string; en: string };
-  implementationApproach: { fa: string; en: string };
-  evaluationMethod: { fa: string; en: string };
-
-  whatHappensBefore?: { fa: string; en: string };
-  whatHappensAfter?: { fa: string; en: string };
+  relationships: BilingualText;
+  realisticExample: BilingualText;
+  implementationApproach: BilingualText;
+  evaluationMethod: BilingualText;
+  whatHappensBefore?: BilingualText;
+  whatHappensAfter?: BilingualText;
 }
 
 export interface PageHelpContent {
   pageKey: string;
-  title: { fa: string; en: string };
-  purpose: { fa: string; en: string };
-  targetUsers: { fa: string; en: string };
+  title: BilingualText;
+  purpose: BilingualText;
+  targetUsers: BilingualText;
   displayedInformation: { fa: string[]; en: string[] };
   allowedActions: { fa: string[]; en: string[] };
-  relationshipToLogBridge: { fa: string; en: string };
+  relationshipToLogBridge: BilingualText;
 }

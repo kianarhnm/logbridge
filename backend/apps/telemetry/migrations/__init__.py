@@ -1,0 +1,1 @@
+"""Telemetry app migrations package."""

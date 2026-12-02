@@ -1,0 +1,145 @@
+# LogBridge — Secure IT Operations & Expert Collaboration Platform
+
+LogBridge is a specialized, privacy-preserving IT operations and expert collaboration platform built for organizations that need rigorous operational monitoring, automated incident policy evaluation, and secure escalation to external technical specialists.
+
+---
+
+## 1. Project Overview & Problem Statement
+
+Modern enterprise IT systems span multi-cloud environments, distributed microservices, databases, networking equipment, physical servers, and edge hardware. When critical incidents occur:
+- **Internal telemetry can overwhelm operations teams**, leading to alert fatigue and delayed mean-time-to-resolution (MTTR).
+- **Internal teams often lack niche domain expertise** for complex, deep-layer issues (e.g., PostgreSQL query planner regression, hardware microcode anomalies, kernel race conditions).
+- **Escalating to external specialists poses massive data security and compliance risks**: raw logs and diagnostics frequently contain database credentials, JWT auth tokens, private API keys, customer PII, and internal RFC-1918 network topologies.
+
+**LogBridge bridges this gap** by combining:
+1. An **Organization Operations Console** (inspired by Sentry and Zabbix) for domain-specific telemetry and deterministic policy enforcement.
+2. An **Automated Privacy & Data Sanitization Engine** that strips credentials and PII before sharing technical evidence with outside consultants.
+3. An **Expert Marketplace** offering transparent matching algorithms, milestone-based proposals, and isolated collaboration rooms.
+
+---
+
+## 2. Technical Stack
+
+- **Frontend Core**: React 19, TypeScript 5.8+, Vite 8
+- **Styling**: Tailwind CSS v4 (with semantic CSS custom properties and light/dark theme tokens)
+- **Visuals & 3D**: Three.js, Lucide React, Motion
+- **Persistence**: Modular `storageService` with versioned localStorage (`logbridge_v2_*`), fallback migrations, and corrupted JSON recovery
+- **Engines & Services**:
+  - `sanitizationService.ts`: 9+ heuristic regex patterns detecting sensitive tokens, connection URIs, private IPs, credentials, and customer IDs.
+  - `policyService.ts`: Deterministic evaluation engine with threshold breach calculation, alert storm suppression, and execution audit history.
+  - `expertService.ts`: 4-factor explainable recommendation scoring (Domain 40%, Skills 30%, Rating 15%, Availability 15%).
+  - `storageService.ts`: Tenant-scoped state persistence and safe reset utilities.
+
+---
+
+## 3. Supported Technical Domains
+
+1. **Application & Software**: Frontend, Backend, API latency, 5xx error rates, unhandled exceptions, and service health.
+2. **Infrastructure & Runtime**: Linux hosts, containers, processes, CPU/Memory load, systemd services, and disk partitions.
+3. **Database & Storage**: Connection pool saturation, query wait times, disk I/O, cache hit ratios, and storage volume capacity.
+4. **Network & Connectivity**: Packet loss, interface bandwidth, DNS resolution times, TLS certificate expiration, and firewall drops.
+5. **Hardware & Sensors**: CPU die temperatures, fan RPMs, power supply voltages, and SMART drive status.
+6. **Security & Compliance**: Failed authentication spikes, privilege escalation alerts, CVE vulnerabilities, and suspicious port scans.
+
+---
+
+## 4. User Roles & Access Control Matrix (RBAC)
+
+The platform supports 10 canonical roles persisted safely across browser refreshes:
+
+| Role Identifier | Role Name | Authorized Telemetry Scope |
+|---|---|---|
+| `org_admin` | Organization Administrator | Full access across all 6 telemetry domains, policies, and expert sharing approvals |
+| `it_operator` | IT Operations Lead | Assigned organization domains and general incident dispatching |
+| `software_operator` | Software Operator | Application and Software domain (Frontend, Backend, APIs, microservices) |
+| `infra_operator` | Infrastructure Operator | Infrastructure and Runtime domain (Linux servers, containers, VM metrics) |
+| `database_operator` | Database Operator | Database and Storage domain (DB metrics, storage disks, connection pools) |
+| `network_operator` | Network Operator | Network and Connectivity domain (Firewall, DNS, packet loss, interfaces) |
+| `hardware_operator` | Hardware Operator | Hardware and Sensors domain (Physical chassis, fans, temperatures, PSU) |
+| `security_operator` | Security Operator | Security domain (Auth failures, firewall rules, vulnerability compliance) |
+| `expert` | Technical Specialist | Sandboxed to the Expert Marketplace; views **only** sanitized, approved cases |
+| `platform_admin` | Platform Administrator | Global platform governance and system-wide monitoring metrics |
+
+> **Security Notice**: In this frontend MVP/prototype, RBAC and tenant isolation are enforced client-side via validated contexts. In production, these boundaries must be verified server-side on every API gateway call and database query.
+
+---
+
+## 5. Multi-Tenant Organization Isolation
+
+LogBridge supports multi-organization tenancies (`org-ecom`, `org-infra`, `org-api`, `org-digilog`).
+- The active organization is selected via the header organization switcher and persisted in storage.
+- Incidents, alerts, live logs, policies, and expert escalations are partitioned strictly by `organizationId`.
+- Newly generated incidents and expert requests automatically inherit the active tenant's context.
+
+---
+
+## 6. Verification & Automated Testing
+
+LogBridge includes an automated test runner validating 15 critical engineering checkpoints:
+
+```bash
+# Run the automated test suite
+npm test
+```
+
+### Verified Checkpoints:
+1. **Checkpoint 1 & 1b**: All 10 canonical roles validated in `VALID_ROLES`; invalid roles fall back safely.
+2. **Checkpoint 2**: Incidents are strictly isolated by `organizationId`.
+3. **Checkpoint 3**: Alerts are partitioned per tenant organization.
+4. **Checkpoint 4**: Expert Requests preserve tenant isolation with explicit `organizationId`.
+5. **Checkpoint 6**: New records explicitly inherit the active `organizationId`.
+6. **Checkpoint 7**: Disabled policy guardrail prevents action triggering even when thresholds are breached.
+7. **Checkpoint 8**: Enabled policies deterministically evaluate metrics and generate alerts.
+8. **Checkpoint 9**: Alert storm suppression suppresses duplicate alerts when unacknowledged alerts are active.
+9. **Checkpoint 10**: Critical policy breaches generate both an `AlertNotification` and an `Incident` ticket.
+10. **Checkpoint 11**: JWT tokens are masked with safe placeholders (`[REDACTED_JWT_TOKEN]`).
+11. **Checkpoint 12**: Database connection URIs and passwords are redacted (`[REDACTED_DB_CONNECTION]`).
+12. **Checkpoint 13**: Internal RFC-1918 private IPs (`10.x`, `192.168.x`, `172.16.x`) are masked.
+13. **Checkpoint 14**: Original evidence strings are non-destructively preserved with structured entity audit trails.
+14. **Checkpoint 15**: Expert matching deterministically computes 4-factor scores with human-readable rationale.
+
+---
+
+## 7. Development & Build Commands
+
+```bash
+# Install dependencies
+npm install
+
+# Start local development server (port 3000)
+npm run dev
+
+# Run TypeScript typecheck / linter
+npm run lint
+
+# Run the 15-checkpoint automated test suite
+npm test
+
+# Build production bundle
+npm run build
+```
+
+---
+
+## 8. Implementation Status & Production Requirements
+
+### Implemented vs. Simulated Features:
+- **Implemented (Real)**:
+  - Client-side deterministic policy evaluation engine.
+  - Multi-pattern heuristic sensitive data sanitization engine.
+  - 4-factor explainable expert ranking calculation.
+  - Multi-tenant client-side state partitioning.
+  - Bilingual localization (Persian/English) with RTL/LTR layout transitions.
+  - Semantic theme engine (Light and Charcoal Dark modes).
+  - 3D WebGL log stream animation using Three.js.
+- **Simulated (Demo)**:
+  - Telemetry streaming (simulated continuous log and metric generation).
+  - External notifications (Slack, PagerDuty, Webhooks - displayed with simulated delivery status).
+  - Financial transactions and contract signing (represented via milestone escrow models).
+
+### Production Backend Requirements:
+1. **Server-Side Authorization**: Implement JWT validation with claims-based RBAC on an API gateway.
+2. **Database Tenant Multi-tenancy**: PostgreSQL with Row-Level Security (RLS) enforcing `organization_id = current_setting('app.current_org_id')`.
+3. **Persistent Telemetry Pipeline**: OpenTelemetry Collector / Vector agent forwarding to ClickHouse or OpenSearch.
+4. **Real-Time Notification Worker**: Redis/RabbitMQ background workers delivering alerts to email/SMS/Slack with exponential backoff.
+5. **Secure Enclave / Sandbox**: Ephemeral Docker containers for expert remote diagnostics with audited terminal sessions.

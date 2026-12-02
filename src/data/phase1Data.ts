@@ -7,7 +7,6 @@ import {
   QuestionEvaluation,
   ArchitectureComponent,
   WorkflowNode,
-  Incident,
 } from '../types';
 
 export const PROJECT_INTRO_DATA = {
@@ -843,34 +842,5 @@ export const WORKFLOW_NODES_DATA: WorkflowNode[] = [
       fa: ['دستورالعمل استاندارد پیشگیری از تکرار حادثه', 'روش بهینه‌سازی کدهای آسیب‌پذیر در پایگاه دانش'],
       en: ['Standard operating procedure preventing recurrence', 'Sanitized playbook archived in organizational runbooks'],
     },
-  },
-];
-
-export const INITIAL_SEED_INCIDENTS: Incident[] = [
-  {
-    id: 'inc-sample-1',
-    ticketNumber: 'INC-2026-0104',
-    title: 'افت کارایی و اشباع صف اتصالات پایگاه داده PostgreSQL',
-    category: 'database',
-    severity: 'critical',
-    affectedSystem: 'کلاستر اصلی پایگاه داده سفارشات (orders-db-cluster)',
-    description: 'در زمان شروع کمپین تخفیف، تعداد اتصالات فعال به مرز حداکثری (۵۰۰ اتصال) رسیده و درخواست‌های تسویه حساب مشتریان با خطای Timeout رد می‌شوند.',
-    stepsTaken: 'افزایش موقت max_connections به ۷۵۰ در pgpool و ریستارت وب‌سرورهای بک‌اند که منجر به افت مجدد بعد از ۱۰ دقیقه شد.',
-    createdAt: '۱۴۰۵/۰۱/۱۵ ۱۰:۳۰',
-    status: 'submitted',
-    isSample: true,
-  },
-  {
-    id: 'inc-sample-2',
-    ticketNumber: 'INC-2026-0108',
-    title: 'انقضای پیش‌بینی‌نشده گواهی SSL و قطعی ارتباط وب‌سرویس پرداخت',
-    category: 'infrastructure',
-    severity: 'high',
-    affectedSystem: 'پروکسی لبه و متعادل‌کننده بار (HAProxy Edge Ingress)',
-    description: 'به دلیل خطای کران‌جاب Certbot در چالش HTTP-01، گواهی دامین درگاه بانکی تمدید نشده و مرورگرها اخطار امنیتی صادر می‌کنند.',
-    stepsTaken: 'اجرای دستی دستور certbot renew که به دلیل تداخل پورت ۸۰ با سرویس Nginx با خطا متوقف شد.',
-    createdAt: '۱۴۰۵/۰۱/۱۶ ۰۱:۱۵',
-    status: 'submitted',
-    isSample: true,
   },
 ];

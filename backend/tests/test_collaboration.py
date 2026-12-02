@@ -1,0 +1,926 @@
+"""Phase 2.2 comprehensive PostgreSQL tests for Secure Expert Collaboration & Knowledge Base.
+
+Covers:
+1. Full vertical slice: Northstar Commerce -> order-api -> Staging incident -> Expert discovery ->
+   Sanitized Evidence preview & approval -> Expert accept & CollaborationAccessGrant ->
+   Immutable snapshot isolation vs newly ingested telemetry -> Sanitized messaging & resolution ->
+   Review, completion, revocation -> Controlled private/public KnowledgeArticle lifecycle.
+2. Evidence & message security: deterministic redaction, RawTelemetryRecord exclusion, restricted
+   Production exclusion, secret injection blocked in messages/resolutions/KB, immutability.
+3. RBAC & authorization isolation: zero org roles for experts, Org Admin restricted-env exclusion,
+   evidence.approve & knowledge.publish gating, anti-enumeration (404/403), grant expiry/revocation.
+4. PostgreSQL concurrency safety (Barrier + ThreadPoolExecutor):
+   - Concurrent expert invitation acceptance race on same incident
+   - Concurrent cancel vs accept race (never leaves dangling active grant)
+   - Concurrent evidence snapshot approval versioning race
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from threading import Barrier
+
+import pytest
+from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import close_old_connections
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from apps.accounts.models import User as AccountUser
+from apps.accounts.tokens import issue_token_pair_for_user
+from apps.collaboration.models import (
+    CollaborationAccessGrant,
+    CollaborationMessage,
+    CollaborationRequest,
+    EvidenceShare,
+)
+from apps.incidents.services import create_incident
+from apps.monitoring.services import activate_organization_module, assign_service_monitoring_module
+from apps.organizations.models import Organization, OrganizationMembership
+from apps.rbac.catalog import CanonicalModule, ScopeType
+from apps.rbac.models import AuthorizationAuditLog
+from apps.rbac.services import (
+    assign_role_to_membership,
+    create_custom_role,
+    sync_permission_catalog,
+)
+from apps.services.models import Environment
+from apps.services.services import create_environment, create_service
+from apps.telemetry.models import LogEvent, MetricPoint, MetricSeries, RawTelemetryRecord
+from apps.telemetry.services import create_ingestion_credential
+
+User = get_user_model()
+
+
+def _create_verified_user(*, email: str, password: str = "StrongCollabPass!2026") -> AccountUser:
+    return User.objects.create_user(
+        email=email,
+        password=password,
+        account_status=AccountUser.AccountStatus.ACTIVE,
+        is_email_verified=True,
+        email_verified_at=timezone.now(),
+    )
+
+
+def _auth_client(user: AccountUser) -> APIClient:
+    access_token, _, _ = issue_token_pair_for_user(user)
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {access_token}")
+    return client
+
+
+def _create_org_via_api(client: APIClient, *, name: str, slug: str) -> Organization:
+    resp = client.post("/api/v1/organizations/", {"name": name, "slug": slug}, format="json")
+    assert resp.status_code == 201
+    return Organization.objects.get(slug=slug)
+
+
+def _add_member(org: Organization, user: AccountUser) -> OrganizationMembership:
+    return OrganizationMembership.objects.create(
+        organization=org,
+        user=user,
+        status=OrganizationMembership.Status.ACTIVE,
+        is_owner=False,
+        joined_at=timezone.now(),
+    )
+
+
+def _setup_northstar_stack(*, prefix: str = "ns"):
+    sync_permission_catalog()
+    owner = _create_verified_user(email=f"{prefix}.owner@northstar.dev")
+    owner_client = _auth_client(owner)
+    org = _create_org_via_api(
+        owner_client,
+        name="Northstar Commerce",
+        slug=f"{prefix}-northstar-commerce",
+    )
+    activate_organization_module(
+        organization=org,
+        actor=owner,
+        module_code=CanonicalModule.SOFTWARE,
+    )
+    svc = create_service(
+        organization=org,
+        actor=owner,
+        name="Order API",
+        slug="order-api",
+    )
+    assign_service_monitoring_module(
+        organization=org,
+        service_id=svc.id,
+        actor=owner,
+        module_code=CanonicalModule.SOFTWARE,
+    )
+    staging = create_environment(
+        organization=org,
+        actor=owner,
+        service_id=svc.id,
+        name="Staging",
+        slug="staging",
+        environment_type=Environment.EnvironmentType.STAGING,
+    )
+    prod = create_environment(
+        organization=org,
+        actor=owner,
+        service_id=svc.id,
+        name="Production",
+        slug="production",
+        environment_type=Environment.EnvironmentType.PRODUCTION,
+        is_restricted=True,
+    )
+    cred, _ = create_ingestion_credential(
+        organization=org,
+        actor=owner,
+        service_id=svc.id,
+        environment_id=staging.id,
+        name=f"{prefix}-ingestor",
+    )
+    prod_cred, _ = create_ingestion_credential(
+        organization=org,
+        actor=owner,
+        service_id=svc.id,
+        environment_id=prod.id,
+        name=f"{prefix}-prod-ingestor",
+    )
+    now = timezone.now()
+    import hashlib
+
+    raw_rec = RawTelemetryRecord.objects.create(
+        organization=org,
+        service=svc,
+        environment=staging,
+        credential=cred,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        payload={"raw_secret": "RAW_TELEMETRY_SECRET_DO_NOT_EXPOSE"},
+        payload_bytes=64,
+        payload_hash="d" * 64,
+        received_at=now,
+    )
+    raw_prod_rec = RawTelemetryRecord.objects.create(
+        organization=org,
+        service=svc,
+        environment=prod,
+        credential=prod_cred,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        payload={"raw_prod": "PROD_RAW_DO_NOT_EXPOSE"},
+        payload_bytes=64,
+        payload_hash="e" * 64,
+        received_at=now,
+    )
+    staging_log = LogEvent.objects.create(
+        organization=org,
+        service=svc,
+        environment=staging,
+        raw_record=raw_rec,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        event_type="ORDER_PROCESSING_FAILURE",
+        occurred_at=now - timedelta(minutes=2),
+        received_at=now - timedelta(minutes=2),
+        severity=LogEvent.Severity.ERROR,
+        message=(
+            "ORDER_PROCESSING_FAILURE calling postgres://svc:SuperSecret123@db.internal:5432/orders "
+            "from 10.24.8.15 with Bearer abc123secrettoken owner admin@northstar.internal"
+        ),
+        attributes={
+            "error_code": "ORDER_PROCESSING_FAILURE",
+            "api_key": "sk_live_should_never_leak_9999",
+            "payload": {"secret_blob": "MUST_BE_STRIPPED"},
+            "upstream": "payments.northstar.internal",
+        },
+        fingerprint=hashlib.sha256(f"{prefix}-fp-stg-1".encode()).hexdigest(),
+    )
+    # Restricted production log that must NEVER bleed into staging collaboration shares
+    prod_log = LogEvent.objects.create(
+        organization=org,
+        service=svc,
+        environment=prod,
+        raw_record=raw_prod_rec,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        event_type="PROD_ONLY_CONFIDENTIAL_EVENT",
+        occurred_at=now - timedelta(minutes=1),
+        received_at=now - timedelta(minutes=1),
+        severity=LogEvent.Severity.CRITICAL,
+        message="PROD_ONLY_CONFIDENTIAL_EVENT vault-prod-token-98765",
+        fingerprint=hashlib.sha256(f"{prefix}-fp-prod-1".encode()).hexdigest(),
+    )
+    series = MetricSeries.objects.create(
+        organization=org,
+        service=svc,
+        environment=staging,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        name="order_failure_rate",
+        metric_type=MetricSeries.MetricType.GAUGE,
+        unit="ratio",
+        series_fingerprint=hashlib.sha256(f"{prefix}-series-1".encode()).hexdigest(),
+        last_point_at=now,
+        last_value=0.42,
+    )
+    MetricPoint.objects.create(
+        organization=org,
+        service=svc,
+        environment=staging,
+        series=series,
+        raw_record=raw_rec,
+        timestamp=now - timedelta(minutes=1),
+        value=0.42,
+        point_fingerprint=hashlib.sha256(f"{prefix}-pt-1".encode()).hexdigest(),
+    )
+    staging_incident = create_incident(
+        organization=org,
+        actor=owner,
+        service_id=svc.id,
+        environment_id=staging.id,
+        title="ORDER_PROCESSING_FAILURE on order-api staging",
+        description="Spike in order checkout HTTP 500 responses after connection pool exhaustion.",
+        severity=LogEvent.Severity.CRITICAL,
+    )
+    prod_incident = create_incident(
+        organization=org,
+        actor=owner,
+        service_id=svc.id,
+        environment_id=prod.id,
+        title="PROD_ORDER_DB_TIMEOUT on order-api production",
+        description="Production restricted outage.",
+        severity=LogEvent.Severity.CRITICAL,
+    )
+    return {
+        "owner": owner,
+        "owner_client": owner_client,
+        "org": org,
+        "service": svc,
+        "staging": staging,
+        "prod": prod,
+        "staging_log": staging_log,
+        "prod_log": prod_log,
+        "raw_rec": raw_rec,
+        "series": series,
+        "staging_incident": staging_incident,
+        "prod_incident": prod_incident,
+    }
+
+
+@pytest.mark.django_db
+def test_end_to_end_collaboration_sanitization_and_knowledge_lifecycle() -> None:
+    """Verify full incident-to-collaboration-to-KB workflow and snapshot immutability."""
+    ctx = _setup_northstar_stack(prefix="e2e")
+    org = ctx["org"]
+    owner_client = ctx["owner_client"]
+    staging_inc = ctx["staging_incident"]
+
+    # Register verified external expert via /api/v1/expert/profile/
+    expert_user = _create_verified_user(email="e2e.expert@external-consult.dev")
+    expert_client = _auth_client(expert_user)
+    prof_resp = expert_client.post(
+        "/api/v1/expert/profile/",
+        {
+            "headline": "Principal PostgreSQL & Distributed Systems SRE",
+            "professional_summary": "12 years debugging checkout lock contention and JVM/Python connection pools.",
+            "availability_status": "available",
+            "skill_slugs": ["postgresql", "opentelemetry", "python-asyncio"],
+        },
+        format="json",
+    )
+    assert prof_resp.status_code == 201
+    expert_id = prof_resp.data["expert_profile"]["id"]
+
+    # Expert has ZERO org permissions
+    assert expert_client.get(f"/api/v1/organizations/{org.slug}/").status_code == 404
+    assert expert_client.get(f"/api/v1/organizations/{org.slug}/incidents/").status_code == 404
+
+    # Org discovers eligible expert by normalized skill
+    disc_resp = owner_client.get(
+        f"/api/v1/organizations/{org.slug}/experts/?skill=postgresql&incident_id={staging_inc.id}"
+    )
+    assert disc_resp.status_code == 200
+    assert len(disc_resp.data["results"]) == 1
+    found_expert = disc_resp.data["results"][0]
+    assert found_expert["id"] == expert_id
+    # Personal email must never be leaked on discovery
+    assert "email" not in found_expert
+
+    # Create CollaborationRequest (draft) -> invite -> preview sanitized evidence -> approve share v1
+    create_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/",
+        {
+            "incident_id": str(staging_inc.id),
+            "title": "Investigate order-api DB pool deadlock in staging",
+            "problem_description": "Checkout failure rate jumped to 42% on order-api staging.",
+            "required_skill_slugs": ["postgresql"],
+            "selected_expert_id": expert_id,
+            "send_invite": False,
+        },
+        format="json",
+    )
+    assert create_resp.status_code == 201
+    collab_id = create_resp.data["collaboration"]["id"]
+    assert create_resp.data["collaboration"]["status"] == "draft"
+
+    invite_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/invite/",
+        {"selected_expert_id": expert_id, "invitation_expires_hours": 24},
+        format="json",
+    )
+    assert invite_resp.status_code == 200
+    assert invite_resp.data["collaboration"]["status"] == "requested"
+
+    # Expert sees invitation, CANNOT access evidence/messages BEFORE acceptance
+    inv_list = expert_client.get("/api/v1/expert/invitations/")
+    assert inv_list.status_code == 200
+    assert [row["id"] for row in inv_list.data["results"]] == [collab_id]
+    assert expert_client.get(f"/api/v1/expert/collaborations/{collab_id}/evidence/").status_code == 403
+    assert expert_client.get(f"/api/v1/expert/collaborations/{collab_id}/messages/").status_code == 403
+
+    # Org previews evidence & approves immutable snapshot v1
+    preview_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/evidence-preview/",
+        {"shared_scope": {"categories": ["incident_summary", "log_events", "metric_series", "service_health"]}},
+        format="json",
+    )
+    assert preview_resp.status_code == 200
+    preview_str = str(preview_resp.data["preview"])
+    assert "SuperSecret123" not in preview_str
+    assert "sk_live_should_never_leak_9999" not in preview_str
+    assert "abc123secrettoken" not in preview_str
+    assert "RAW_TELEMETRY_SECRET_DO_NOT_EXPOSE" not in preview_str
+    assert "PROD_ONLY_CONFIDENTIAL_EVENT" not in preview_str
+    assert "db.internal" not in preview_str
+    assert "10.24.8.15" not in preview_str
+    assert "[REDACTED" in preview_str
+
+    approve_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/evidence-shares/",
+        {"shared_scope": {"categories": ["incident_summary", "log_events", "metric_series", "service_health"]}},
+        format="json",
+    )
+    assert approve_resp.status_code == 201
+    share_v1 = approve_resp.data["evidence_share"]
+    assert share_v1["version"] == 1
+    assert share_v1["is_active"] is True
+
+    # Expert accepts invitation -> grant created & active
+    accept_resp = expert_client.post(f"/api/v1/expert/collaborations/{collab_id}/accept/", {}, format="json")
+    assert accept_resp.status_code == 200
+    assert accept_resp.data["collaboration"]["status"] == "active"
+    assert accept_resp.data["grant"]["status"] == "active"
+
+    # Expert reads ONLY approved EvidenceShare v1
+    ev_resp = expert_client.get(f"/api/v1/expert/collaborations/{collab_id}/evidence/")
+    assert ev_resp.status_code == 200
+    assert ev_resp.data["evidence_share"]["version"] == 1
+    assert len(ev_resp.data["evidence_share"]["shared_payload"]["log_events"]) == 1
+
+    # New log arriving AFTER approval must NEVER silently expand the expert's frozen snapshot
+    import hashlib
+
+    LogEvent.objects.create(
+        organization=org,
+        service=ctx["service"],
+        environment=ctx["staging"],
+        raw_record=ctx["raw_rec"],
+        monitoring_module=CanonicalModule.SOFTWARE,
+        event_type="POST_APPROVAL_EVENT",
+        occurred_at=timezone.now(),
+        received_at=timezone.now(),
+        severity=LogEvent.Severity.ERROR,
+        message="NEW_UNAPPROVED_LOG_POST_SHARE",
+        fingerprint=hashlib.sha256(b"e2e-fp-after-share").hexdigest(),
+    )
+    ev_after = expert_client.get(f"/api/v1/expert/collaborations/{collab_id}/evidence/")
+    assert ev_after.status_code == 200
+    assert "NEW_UNAPPROVED_LOG_POST_SHARE" not in str(ev_after.data)
+    assert ev_after.data["evidence_share"]["content_digest"] == share_v1["content_digest"]
+
+    # Room messaging (append-only, secret patterns rejected)
+    bad_msg = expert_client.post(
+        f"/api/v1/expert/collaborations/{collab_id}/messages/",
+        {"content": "Try token sk_live_secretvalue99999", "message_type": "finding"},
+        format="json",
+    )
+    assert bad_msg.status_code == 400
+
+    expert_msg = expert_client.post(
+        f"/api/v1/expert/collaborations/{collab_id}/messages/",
+        {"content": "Detected PgBouncer max_client_conn saturation at 50 connections.", "message_type": "finding"},
+        format="json",
+    )
+    assert expert_msg.status_code == 201
+
+    org_msg = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/messages/",
+        {"content": "Confirmed staging PgBouncer pool limit is set to 50.", "message_type": "note"},
+        format="json",
+    )
+    assert org_msg.status_code == 201
+
+    # Expert submits resolution proposal -> Org approves & completes -> Grant terminated
+    res_resp = expert_client.post(
+        f"/api/v1/expert/collaborations/{collab_id}/submit-resolution/",
+        {
+            "proposed_resolution_summary": "Increase PgBouncer pool size and enforce statement_timeout.",
+            "proposed_root_cause": "Unindexed checkout query exhausted staging worker connections.",
+            "proposed_remediation_steps": "1. Add composite index on orders(status, created_at).\n2. Cap idle transaction timeout.",
+        },
+        format="json",
+    )
+    assert res_resp.status_code == 200
+    assert res_resp.data["collaboration"]["resolution_status"] == "submitted"
+
+    review_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/review-resolution/",
+        {
+            "decision": "approve",
+            "comment": "Fix verified on staging.",
+            "complete_collaboration": True,
+        },
+        format="json",
+    )
+    assert review_resp.status_code == 200
+    assert review_resp.data["collaboration"]["status"] == "completed"
+    assert review_resp.data["collaboration"]["resolution_status"] == "approved"
+
+    # Once completed/revoked, expert access is IMMEDIATELY blocked (403)
+    assert expert_client.get(f"/api/v1/expert/collaborations/{collab_id}/evidence/").status_code == 403
+    assert (
+        expert_client.post(
+            f"/api/v1/expert/collaborations/{collab_id}/messages/",
+            {"content": "Post-completion attempt"},
+            format="json",
+        ).status_code
+        == 403
+    )
+
+    # Knowledge Article workflow: draft -> approve -> publish private -> publish public
+    kb_create = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/knowledge-articles/",
+        {
+            "title": "Resolving Checkout Connection Pool Exhaustion",
+            "problem_summary": "Checkout service latency spikes when transaction pool saturates.",
+            "symptoms": "HTTP 500 error bursts and slow query lock waits.",
+            "root_cause": "Missing composite index caused full table scans under load.",
+            "resolution_steps": "Add index and enforce idle_in_transaction_session_timeout.",
+            "source_incident_id": str(staging_inc.id),
+            "source_collaboration_id": collab_id,
+        },
+        format="json",
+    )
+    assert kb_create.status_code == 201
+    kb_id = kb_create.data["article"]["id"]
+
+    # Draft cannot be published before approval
+    assert (
+        owner_client.post(
+            f"/api/v1/organizations/{org.slug}/knowledge-articles/{kb_id}/publish/",
+            {"visibility": "private_organization"},
+            format="json",
+        ).status_code
+        == 409
+    )
+
+    assert (
+        owner_client.post(
+            f"/api/v1/organizations/{org.slug}/knowledge-articles/{kb_id}/approve/",
+            {},
+            format="json",
+        ).status_code
+        == 200
+    )
+
+    pub_priv = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/knowledge-articles/{kb_id}/publish/",
+        {"visibility": "private_organization"},
+        format="json",
+    )
+    assert pub_priv.status_code == 200
+    assert pub_priv.data["article"]["status"] == "published"
+    # Private article is NOT readable on public KB endpoint
+    assert expert_client.get(f"/api/v1/knowledge/public/{kb_id}/").status_code == 404
+
+    pub_public = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/knowledge-articles/{kb_id}/publish/",
+        {"visibility": "public"},
+        format="json",
+    )
+    assert pub_public.status_code == 200
+    assert pub_public.data["article"]["visibility"] == "public"
+
+    public_view = expert_client.get(f"/api/v1/knowledge/public/{kb_id}/")
+    assert public_view.status_code == 200
+    assert "organization_id" not in public_view.data["article"]
+    assert "source_incident_id" not in public_view.data["article"]
+    assert "Northstar" not in str(public_view.data["article"])
+
+
+@pytest.mark.django_db
+def test_authorization_boundaries_revocation_expiry_and_immutability() -> None:
+    """Verify RBAC boundaries, restricted Production denial, immediate revocation, expiry & immutability."""
+    ctx = _setup_northstar_stack(prefix="sec")
+    org = ctx["org"]
+    owner = ctx["owner"]
+    owner_client = ctx["owner_client"]
+    staging_inc = ctx["staging_incident"]
+    prod_inc = ctx["prod_incident"]
+
+    # 1. Org Admin WITHOUT restricted Production grant cannot manage collaborations or preview Production incident
+    org_admin = _create_verified_user(email="sec.admin@northstar.dev")
+    admin_membership = _add_member(org, org_admin)
+    org_admin_role = org.roles.get(slug="organization-admin")
+    assign_role_to_membership(
+        organization=org,
+        membership_id=admin_membership.id,
+        role_id=org_admin_role.id,
+        actor=owner,
+    )
+    admin_client = _auth_client(org_admin)
+
+    assert (
+        admin_client.post(
+            f"/api/v1/organizations/{org.slug}/collaborations/",
+            {
+                "incident_id": str(prod_inc.id),
+                "title": "Unauthorized prod collab",
+                "problem_description": "Should fail restricted env check.",
+            },
+            format="json",
+        ).status_code
+        == 403
+    )
+
+    # 2. Restricted member WITHOUT knowledge.publish cannot publish PUBLIC KB article
+    kb_editor = _create_verified_user(email="sec.editor@northstar.dev")
+    editor_membership = _add_member(org, kb_editor)
+    kb_editor_role = create_custom_role(
+        organization=org,
+        name="KB Editor Without Publish",
+        scope_type=ScopeType.ORGANIZATION,
+        permission_codes=["knowledge.view", "knowledge.manage"],
+        actor=owner,
+    )
+    assign_role_to_membership(
+        organization=org,
+        membership_id=editor_membership.id,
+        role_id=kb_editor_role.id,
+        actor=owner,
+    )
+    editor_client = _auth_client(kb_editor)
+    draft_resp = editor_client.post(
+        f"/api/v1/organizations/{org.slug}/knowledge-articles/",
+        {
+            "title": "Public leak check for Northstar Commerce",
+            "problem_summary": "Summary with no secrets yet",
+            "root_cause": "Root cause",
+            "resolution_steps": "Fix steps",
+        },
+        format="json",
+    )
+    assert draft_resp.status_code == 201
+    art_id = draft_resp.data["article"]["id"]
+    assert (
+        editor_client.post(
+            f"/api/v1/organizations/{org.slug}/knowledge-articles/{art_id}/approve/",
+            {},
+            format="json",
+        ).status_code
+        == 200
+    )
+    assert (
+        editor_client.post(
+            f"/api/v1/organizations/{org.slug}/knowledge-articles/{art_id}/publish/",
+            {"visibility": "public"},
+            format="json",
+        ).status_code
+        == 403
+    )
+
+    # Owner WITH knowledge.publish is STILL blocked if tenant identifier ("Northstar Commerce") appears in PUBLIC fields
+    leak_block = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/knowledge-articles/{art_id}/publish/",
+        {"visibility": "public"},
+        format="json",
+    )
+    assert leak_block.status_code == 400
+
+    # 3. Anti-enumeration + Immediate Revoke + Grant Expiry checks
+    expert_a = _create_verified_user(email="sec.expa@external.dev")
+    expert_b = _create_verified_user(email="sec.expb@external.dev")
+    exp_a_client = _auth_client(expert_a)
+    exp_b_client = _auth_client(expert_b)
+    prof_a = exp_a_client.post(
+        "/api/v1/expert/profile/",
+        {"headline": "Expert A", "skill_slugs": ["kubernetes"]},
+        format="json",
+    ).data["expert_profile"]["id"]
+    exp_b_client.post(
+        "/api/v1/expert/profile/",
+        {"headline": "Expert B", "skill_slugs": ["kubernetes"]},
+        format="json",
+    )
+
+    collab_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/",
+        {
+            "incident_id": str(staging_inc.id),
+            "title": "Staging pod crashloop",
+            "problem_description": "Pods restart every 90s.",
+            "required_skill_slugs": ["kubernetes"],
+            "selected_expert_id": prof_a,
+            "send_invite": True,
+        },
+        format="json",
+    )
+    assert collab_resp.status_code == 201
+    collab_id = collab_resp.data["collaboration"]["id"]
+
+    # Uninvited Expert B gets 404 (anti-enumeration)
+    assert exp_b_client.get(f"/api/v1/expert/collaborations/{collab_id}/").status_code == 404
+    assert exp_b_client.post(f"/api/v1/expert/collaborations/{collab_id}/accept/", {}, format="json").status_code == 404
+
+    assert exp_a_client.post(f"/api/v1/expert/collaborations/{collab_id}/accept/", {}, format="json").status_code == 200
+    assert exp_a_client.post(
+        f"/api/v1/expert/collaborations/{collab_id}/messages/",
+        {"content": "Initial greeting"},
+        format="json",
+    ).status_code == 201
+
+    # Immediate revoke by Org
+    revoke_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/revoke-access/",
+        {"reason": "Scope changed"},
+        format="json",
+    )
+    assert revoke_resp.status_code == 200
+    assert exp_a_client.get(f"/api/v1/expert/collaborations/{collab_id}/").status_code == 403
+    assert exp_a_client.get(f"/api/v1/expert/collaborations/{collab_id}/evidence/").status_code == 403
+    assert AuthorizationAuditLog.objects.filter(
+        organization=org,
+        action="collaboration.access_denied",
+    ).exists()
+
+    # Grant expiry simulation
+    grant = CollaborationAccessGrant.objects.get(collaboration_request_id=collab_id)
+    now_ts = timezone.now()
+    CollaborationAccessGrant.objects.filter(pk=grant.pk).update(
+        status=CollaborationAccessGrant.Status.ACTIVE,
+        revoked_at=None,
+        starts_at=now_ts - timedelta(hours=2),
+        expires_at=now_ts - timedelta(minutes=5),
+    )
+    assert exp_a_client.get(f"/api/v1/expert/collaborations/{collab_id}/evidence/").status_code == 403
+    grant.refresh_from_db()
+    assert grant.status == CollaborationAccessGrant.Status.EXPIRED
+
+    # Append-only & snapshot immutability checks
+    msg = CollaborationMessage.objects.filter(collaboration_request_id=collab_id).first()
+    assert msg is not None
+    with pytest.raises(DjangoValidationError):
+        msg.content = "Tampered content"
+        msg.save()
+    with pytest.raises(DjangoValidationError):
+        CollaborationMessage.objects.filter(pk=msg.pk).delete()
+
+    share_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/evidence-shares/",
+        {"shared_scope": {"categories": ["incident_summary"]}},
+        format="json",
+    )
+    assert share_resp.status_code == 201
+    share = EvidenceShare.objects.get(pk=share_resp.data["evidence_share"]["id"])
+    with pytest.raises(DjangoValidationError):
+        share.shared_payload = {"tampered": True}
+        share.save()
+    with pytest.raises(DjangoValidationError):
+        share.delete()
+
+    # Cross-tenant isolation: Org 2 owner cannot access Org 1 collaboration or link Org 1 incident
+    org2_owner = _create_verified_user(email="sec.org2owner@other.dev")
+    org2_client = _auth_client(org2_owner)
+    org2 = _create_org_via_api(org2_client, name="Other Corp", slug="sec-other-corp")
+    assert (
+        org2_client.get(f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/").status_code
+        == 404
+    )
+    assert (
+        org2_client.post(
+            f"/api/v1/organizations/{org2.slug}/collaborations/",
+            {
+                "incident_id": str(staging_inc.id),
+                "title": "Cross tenant hijack",
+                "problem_description": "Should fail 404.",
+            },
+            format="json",
+        ).status_code
+        == 404
+    )
+
+    # Member without evidence.approve cannot approve evidence share
+    assert (
+        editor_client.post(
+            f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/evidence-shares/",
+            {"shared_scope": {"categories": ["incident_summary"]}},
+            format="json",
+        ).status_code
+        == 403
+    )
+
+    # Unauthenticated & suspended users blocked from expert endpoints
+    anon_client = APIClient()
+    assert anon_client.get("/api/v1/expert/invitations/").status_code == 401
+    assert anon_client.get("/api/v1/knowledge/public/").status_code == 401
+
+    unverified = User.objects.create_user(
+        email="sec.unverified@external.dev",
+        password="StrongCollabPass!2026",
+        account_status=AccountUser.AccountStatus.PENDING_VERIFICATION,
+        is_email_verified=False,
+    )
+    assert (
+        _auth_client(unverified)
+        .post(
+            "/api/v1/expert/profile/",
+            {"headline": "Unverified expert"},
+            format="json",
+        )
+        .status_code
+        == 403
+    )
+
+    # Model-level check: KnowledgeArticle cannot silently delete CollaborationRequest
+    with pytest.raises(DjangoValidationError):
+        CollaborationRequest.objects.filter(pk=collab_id).delete()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrency_races_accept_cancel_and_evidence_versioning() -> None:
+    """Verify PostgreSQL transaction locking & unique constraints under real concurrent threads."""
+    ctx = _setup_northstar_stack(prefix="conc")
+    org = ctx["org"]
+    owner_client = ctx["owner_client"]
+    staging_inc = ctx["staging_incident"]
+
+    exp1 = _create_verified_user(email="conc.exp1@external.dev")
+    exp2 = _create_verified_user(email="conc.exp2@external.dev")
+    c1 = _auth_client(exp1)
+    c2 = _auth_client(exp2)
+    p1 = c1.post(
+        "/api/v1/expert/profile/",
+        {"headline": "Conc Expert 1", "skill_slugs": ["postgres"]},
+        format="json",
+    ).data["expert_profile"]["id"]
+    p2 = c2.post(
+        "/api/v1/expert/profile/",
+        {"headline": "Conc Expert 2", "skill_slugs": ["postgres"]},
+        format="json",
+    ).data["expert_profile"]["id"]
+
+    # Create TWO separate invitations on the SAME staging incident
+    r1 = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/",
+        {
+            "incident_id": str(staging_inc.id),
+            "title": "Race Invite 1",
+            "problem_description": "Race check",
+            "selected_expert_id": p1,
+            "send_invite": True,
+        },
+        format="json",
+    ).data["collaboration"]["id"]
+    r2 = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/",
+        {
+            "incident_id": str(staging_inc.id),
+            "title": "Race Invite 2",
+            "problem_description": "Race check",
+            "selected_expert_id": p2,
+            "send_invite": True,
+        },
+        format="json",
+    ).data["collaboration"]["id"]
+
+    # Race 1: Concurrent acceptance on same incident -> strictly 1 succeeds, 1 conflicts
+    barrier1 = Barrier(2)
+
+    def _accept_worker(user: AccountUser, collab_uuid: str) -> int:
+        close_old_connections()
+        try:
+            client = _auth_client(user)
+            barrier1.wait()
+            resp = client.post(f"/api/v1/expert/collaborations/{collab_uuid}/accept/", {}, format="json")
+            return resp.status_code
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_accept_worker, exp1, r1)
+        f2 = pool.submit(_accept_worker, exp2, r2)
+        codes = sorted([f1.result(), f2.result()])
+
+    assert codes == [200, 409]
+    active_collabs = CollaborationRequest.objects.filter(
+        incident=staging_inc,
+        status__in=[CollaborationRequest.Status.ACCEPTED, CollaborationRequest.Status.ACTIVE],
+    )
+    assert active_collabs.count() == 1
+    winner_id = str(active_collabs.first().id)
+
+    # Race 3: Concurrent evidence approvals on winner -> monotonic v1, v2 and strictly 1 active share
+    barrier_ev = Barrier(2)
+
+    def _approve_ev_worker(user: AccountUser) -> int:
+        close_old_connections()
+        try:
+            client = _auth_client(user)
+            barrier_ev.wait()
+            resp = client.post(
+                f"/api/v1/organizations/{org.slug}/collaborations/{winner_id}/evidence-shares/",
+                {"shared_scope": {"categories": ["incident_summary", "alerts"]}},
+                format="json",
+            )
+            return resp.status_code
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ef1 = pool.submit(_approve_ev_worker, ctx["owner"])
+        ef2 = pool.submit(_approve_ev_worker, ctx["owner"])
+        assert [ef1.result(), ef2.result()] == [201, 201]
+
+    shares = list(
+        EvidenceShare.objects.filter(collaboration_request_id=winner_id).order_by("version")
+    )
+    assert [s.version for s in shares] == [1, 2]
+    assert [s.is_active for s in shares] == [False, True]
+
+    # Cancel active winner first so we can test Race 2 on a fresh pending invitation
+    assert (
+        owner_client.post(
+            f"/api/v1/organizations/{org.slug}/collaborations/{winner_id}/cancel/",
+            {"reason": "Reset for cancel/accept race"},
+            format="json",
+        ).status_code
+        == 200
+    )
+
+    exp3 = _create_verified_user(email="conc.exp3@external.dev")
+    c3 = _auth_client(exp3)
+    p3 = c3.post(
+        "/api/v1/expert/profile/",
+        {"headline": "Conc Expert 3", "skill_slugs": ["postgres"]},
+        format="json",
+    ).data["expert_profile"]["id"]
+    r3 = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/",
+        {
+            "incident_id": str(staging_inc.id),
+            "title": "Cancel vs Accept Race",
+            "problem_description": "Verify no dangling active grant.",
+            "selected_expert_id": p3,
+            "send_invite": True,
+        },
+        format="json",
+    ).data["collaboration"]["id"]
+
+    # Race 2: Concurrent Org cancel vs Expert accept
+    barrier2 = Barrier(2)
+
+    def _cancel_worker() -> int:
+        close_old_connections()
+        try:
+            client = _auth_client(ctx["owner"])
+            barrier2.wait()
+            return client.post(
+                f"/api/v1/organizations/{org.slug}/collaborations/{r3}/cancel/",
+                {"reason": "Concurrent cancel"},
+                format="json",
+            ).status_code
+        finally:
+            close_old_connections()
+
+    def _accept_r3_worker() -> int:
+        close_old_connections()
+        try:
+            client = _auth_client(exp3)
+            barrier2.wait()
+            return client.post(
+                f"/api/v1/expert/collaborations/{r3}/accept/",
+                {},
+                format="json",
+            ).status_code
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        cf = pool.submit(_cancel_worker)
+        af = pool.submit(_accept_r3_worker)
+        cancel_code = cf.result()
+        accept_code = af.result()
+
+    # Cancel MUST always succeed (either before accept or right after accept), never leaving an active grant
+    assert cancel_code == 200
+    assert accept_code in {200, 409}
+    req3 = CollaborationRequest.objects.get(pk=r3)
+    assert req3.status == CollaborationRequest.Status.CANCELLED
+    assert not CollaborationAccessGrant.objects.filter(
+        collaboration_request=req3,
+        status=CollaborationAccessGrant.Status.ACTIVE,
+    ).exists()

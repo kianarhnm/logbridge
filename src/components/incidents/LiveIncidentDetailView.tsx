@@ -1,0 +1,1244 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  Edit3,
+  KeyRound,
+  Lock,
+  MessageSquarePlus,
+  RefreshCw,
+  ShieldAlert,
+} from 'lucide-react';
+import { useUiPreferences } from '../../context/UiPreferencesContext';
+import { useAuthSession } from '../../context/AuthSessionContext';
+import {
+  AuthorizationMeDto,
+  IncidentAlertDto,
+  IncidentApiError,
+  IncidentDto,
+  IncidentEvidenceResponseDto,
+  IncidentSeverity,
+  IncidentTimelineEventDto,
+  IntegrationHealthState,
+  OrgMemberSummaryDto,
+  acknowledgeIncident,
+  addIncidentNote,
+  assignIncident,
+  changeIncidentSeverity,
+  closeIncident,
+  getAuthorizationMe,
+  getIncident,
+  getIncidentEvidence,
+  investigateIncident,
+  listIncidentAlerts,
+  listIncidentTimeline,
+  listOrganizationMembers,
+  resolveIncident,
+  updateIncident,
+} from '../../services/incidentApiService';
+import { PageHeader } from '../ui/PageHeader';
+import { Modal } from '../ui/Modal';
+import { LiveIncidentCollaborationTab } from '../collaboration/LiveIncidentCollaborationTab';
+
+interface LiveIncidentDetailViewProps {
+  orgSlug: string;
+  incidentId: string;
+}
+
+type DetailTab = 'overview' | 'alerts' | 'evidence' | 'timeline' | 'collaboration';
+
+const SEVERITY_CHOICES: IncidentSeverity[] = [
+  'critical',
+  'error',
+  'warning',
+  'info',
+  'debug',
+];
+
+function formatTimestamp(iso?: string | null): string {
+  if (!iso) return '—';
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  return parsed.toISOString().replace('T', ' ').slice(0, 19) + 'Z';
+}
+
+function severityToneClass(severity: string): string {
+  switch (severity.toLowerCase()) {
+    case 'critical':
+    case 'error':
+      return 'text-rose-700 dark:text-rose-300 font-bold';
+    case 'warning':
+      return 'text-amber-700 dark:text-amber-300 font-bold';
+    case 'info':
+      return 'text-sky-700 dark:text-sky-300 font-semibold';
+    default:
+      return 'text-[var(--text-secondary)] font-semibold';
+  }
+}
+
+function statusToneClass(status: string): string {
+  switch (status.toLowerCase()) {
+    case 'open':
+      return 'text-rose-700 dark:text-rose-300 font-bold';
+    case 'acknowledged':
+    case 'investigating':
+      return 'text-sky-700 dark:text-sky-300 font-bold';
+    case 'resolved':
+      return 'text-emerald-700 dark:text-emerald-300 font-bold';
+    case 'closed':
+      return 'text-[var(--text-muted)] font-bold';
+    default:
+      return 'text-[var(--text-secondary)] font-semibold';
+  }
+}
+
+function resolveIntegrationHealthState(
+  it: IncidentEvidenceResponseDto['service_health']['integrations'][number]
+): IntegrationHealthState {
+  if (it.health_state) return it.health_state;
+  const st = (it.status || '').toLowerCase();
+  if (st === 'disabled') return 'disabled';
+  if (st === 'error') return 'failing';
+  if (
+    it.last_failure_at &&
+    (!it.last_success_at || it.last_failure_at >= it.last_success_at)
+  ) {
+    return 'failing';
+  }
+  if (it.last_success_at) return 'healthy';
+  return 'configured_no_telemetry';
+}
+
+function integrationHealthToneClass(state: IntegrationHealthState): string {
+  switch (state) {
+    case 'healthy':
+      return 'text-emerald-700 dark:text-emerald-300 font-bold';
+    case 'configured_no_telemetry':
+      return 'text-sky-700 dark:text-sky-300 font-bold';
+    case 'failing':
+      return 'text-rose-700 dark:text-rose-300 font-bold';
+    case 'disabled':
+    default:
+      return 'text-[var(--text-muted)] font-bold';
+  }
+}
+
+function integrationHealthLabel(
+  state: IntegrationHealthState,
+  t: (fa: string, en: string) => string
+): string {
+  switch (state) {
+    case 'healthy':
+      return t('سالم (healthy)', 'HEALTHY');
+    case 'configured_no_telemetry':
+      return t('پیکربندی‌شده / بدون تله‌متری', 'CONFIGURED_NO_TELEMETRY');
+    case 'failing':
+      return t('دارای خطا (failing)', 'FAILING');
+    case 'disabled':
+    default:
+      return t('غیرفعال (disabled)', 'DISABLED');
+  }
+}
+
+export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
+  orgSlug,
+  incidentId,
+}) => {
+  const { t, pushToast } = useUiPreferences();
+  const { apiBearerToken, setApiBearerToken } = useAuthSession();
+  const navigate = useNavigate();
+
+  const clientOptions = useMemo(
+    () => ({ bearerToken: apiBearerToken.trim() || undefined }),
+    [apiBearerToken]
+  );
+
+  const [incident, setIncident] = useState<IncidentDto | null>(null);
+  const [timeline, setTimeline] = useState<IncidentTimelineEventDto[]>([]);
+  const [alerts, setAlerts] = useState<IncidentAlertDto[]>([]);
+  const [evidence, setEvidence] = useState<IncidentEvidenceResponseDto | null>(null);
+  const [members, setMembers] = useState<OrgMemberSummaryDto[]>([]);
+  const [authMe, setAuthMe] = useState<AuthorizationMeDto | null>(null);
+
+  const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadErrorStatus, setLoadErrorStatus] = useState<number | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionBusy, setActionBusy] = useState<boolean>(false);
+
+  const [activeTab, setActiveTab] = useState<DetailTab>('overview');
+  const [showTokenBar, setShowTokenBar] = useState<boolean>(false);
+
+  // Metadata edit form
+  const [editingMetadata, setEditingMetadata] = useState<boolean>(false);
+  const [editTitle, setEditTitle] = useState<string>('');
+  const [editDescription, setEditDescription] = useState<string>('');
+
+  // Resolve modal
+  const [resolveOpen, setResolveOpen] = useState<boolean>(false);
+  const [resolutionSummary, setResolutionSummary] = useState<string>('');
+
+  // Transition optional note & severity selector
+  const [transitionNote, setTransitionNote] = useState<string>('');
+  const [selectedSeverity, setSelectedSeverity] = useState<IncidentSeverity>('error');
+  const [severityReason, setSeverityReason] = useState<string>('');
+
+  // Investigation note form
+  const [noteInput, setNoteInput] = useState<string>('');
+
+  const hasPerm = useCallback(
+    (code: string) => {
+      if (!authMe) return true;
+      return (
+        authMe.is_owner ||
+        (Array.isArray(authMe.effective_permissions) &&
+          authMe.effective_permissions.includes(code))
+      );
+    },
+    [authMe]
+  );
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    setLoadErrorStatus(null);
+    try {
+      const inc = await getIncident(orgSlug, incidentId, clientOptions);
+      setIncident(inc);
+      setEditTitle(inc.title);
+      setEditDescription(inc.description || '');
+      setSelectedSeverity(inc.severity);
+
+      const [tlRes, alertsRes, evRes, memRes, meRes] = await Promise.allSettled([
+        listIncidentTimeline(orgSlug, incidentId, clientOptions),
+        listIncidentAlerts(orgSlug, incidentId, clientOptions),
+        getIncidentEvidence(orgSlug, incidentId, clientOptions),
+        listOrganizationMembers(orgSlug, clientOptions),
+        getAuthorizationMe(orgSlug, clientOptions),
+      ]);
+
+      setTimeline(tlRes.status === 'fulfilled' ? tlRes.value : []);
+      setAlerts(alertsRes.status === 'fulfilled' ? alertsRes.value : []);
+      setEvidence(evRes.status === 'fulfilled' ? evRes.value : null);
+      setMembers(
+        memRes.status === 'fulfilled'
+          ? memRes.value.filter((m) => m.status === 'active')
+          : []
+      );
+      setAuthMe(meRes.status === 'fulfilled' ? meRes.value : null);
+    } catch (err) {
+      setIncident(null);
+      if (err instanceof IncidentApiError) {
+        setLoadErrorStatus(err.status);
+        setLoadError(err.message);
+      } else {
+        setLoadError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [orgSlug, incidentId, clientOptions]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const refreshTimelineAndEvidence = useCallback(async () => {
+    const [tlRes, evRes, alertsRes] = await Promise.allSettled([
+      listIncidentTimeline(orgSlug, incidentId, clientOptions),
+      getIncidentEvidence(orgSlug, incidentId, clientOptions),
+      listIncidentAlerts(orgSlug, incidentId, clientOptions),
+    ]);
+    if (tlRes.status === 'fulfilled') setTimeline(tlRes.value);
+    if (evRes.status === 'fulfilled') setEvidence(evRes.value);
+    if (alertsRes.status === 'fulfilled') setAlerts(alertsRes.value);
+  }, [orgSlug, incidentId, clientOptions]);
+
+  const runAction = async (fn: () => Promise<void>, successMessage: string) => {
+    setActionError(null);
+    setActionBusy(true);
+    try {
+      await fn();
+      pushToast(successMessage, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setActionError(msg);
+      pushToast(msg, 'error');
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleSaveMetadata = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!incident) return;
+    await runAction(async () => {
+      const updated = await updateIncident(
+        orgSlug,
+        incident.id,
+        { title: editTitle.trim(), description: editDescription },
+        clientOptions
+      );
+      setIncident(updated);
+      setEditingMetadata(false);
+      await refreshTimelineAndEvidence();
+    }, t('اطلاعات رخداد به‌روزرسانی شد.', 'Incident metadata updated.'));
+  };
+
+  const handleAcknowledge = async () => {
+    if (!incident) return;
+    await runAction(async () => {
+      const updated = await acknowledgeIncident(orgSlug, incident.id, transitionNote, clientOptions);
+      setIncident(updated);
+      setTransitionNote('');
+      await refreshTimelineAndEvidence();
+    }, t('رخداد تایید (Acknowledge) شد.', 'Incident acknowledged.'));
+  };
+
+  const handleInvestigate = async () => {
+    if (!incident) return;
+    await runAction(async () => {
+      const updated = await investigateIncident(orgSlug, incident.id, transitionNote, clientOptions);
+      setIncident(updated);
+      setTransitionNote('');
+      await refreshTimelineAndEvidence();
+    }, t('بررسی تخصصی (Investigating) آغاز شد.', 'Investigation started.'));
+  };
+
+  const handleResolveSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!incident) return;
+    if (resolutionSummary.trim().length < 3) {
+      setActionError(t('خلاصه رفع رخداد باید حداقل ۳ کاراکتر باشد.', 'Resolution summary must be at least 3 characters.'));
+      return;
+    }
+    await runAction(async () => {
+      const updated = await resolveIncident(
+        orgSlug,
+        incident.id,
+        resolutionSummary.trim(),
+        clientOptions
+      );
+      setIncident(updated);
+      setResolveOpen(false);
+      setResolutionSummary('');
+      await refreshTimelineAndEvidence();
+    }, t('رخداد به وضعیت حل‌شده (Resolved) تغییر یافت.', 'Incident marked resolved.'));
+  };
+
+  const handleCloseIncident = async () => {
+    if (!incident) return;
+    await runAction(async () => {
+      const updated = await closeIncident(orgSlug, incident.id, transitionNote, clientOptions);
+      setIncident(updated);
+      setTransitionNote('');
+      await refreshTimelineAndEvidence();
+    }, t('رخداد به‌صورت نهایی بسته (Closed) شد.', 'Incident closed permanently.'));
+  };
+
+  const handleAssignChange = async (membershipId: string) => {
+    if (!incident) return;
+    const targetId = membershipId.trim() ? membershipId.trim() : null;
+    await runAction(async () => {
+      const updated = await assignIncident(orgSlug, incident.id, targetId, clientOptions);
+      setIncident(updated);
+      await refreshTimelineAndEvidence();
+    }, t('مسئول رخداد به‌روزرسانی شد.', 'Incident assignment updated.'));
+  };
+
+  const handleSeverityChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!incident) return;
+    await runAction(async () => {
+      const updated = await changeIncidentSeverity(
+        orgSlug,
+        incident.id,
+        selectedSeverity,
+        severityReason,
+        clientOptions
+      );
+      setIncident(updated);
+      setSeverityReason('');
+      await refreshTimelineAndEvidence();
+    }, t('شدت رخداد تغییر یافت.', 'Incident severity updated.'));
+  };
+
+  const handleAddNote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!incident) return;
+    if (!noteInput.trim()) {
+      setActionError(t('متن یادداشت نمی‌تواند خالی باشد.', 'Investigation note cannot be blank.'));
+      return;
+    }
+    await runAction(async () => {
+      const ev = await addIncidentNote(orgSlug, incident.id, noteInput.trim(), clientOptions);
+      setTimeline((prev) => [...prev, ev]);
+      setNoteInput('');
+    }, t('یادداشت بررسی به خط زمانی اضافه شد.', 'Investigation note recorded on timeline.'));
+  };
+
+  if (loading) {
+    return (
+      <div className="space-y-4" aria-label={t('در حال بارگذاری جزئیات رخداد', 'Loading incident details')}>
+        <div className="h-24 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] animate-pulse" />
+        <div className="h-48 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] animate-pulse" />
+      </div>
+    );
+  }
+
+  if (loadError || !incident) {
+    return (
+      <div className="space-y-4">
+        <div
+          role="alert"
+          className="p-5 rounded-xl border border-rose-500/40 bg-rose-500/10 space-y-3 text-xs"
+        >
+          <div className="flex items-start gap-2.5">
+            <ShieldAlert className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0" />
+            <div className="space-y-1">
+              <p className="font-bold text-sm text-rose-700 dark:text-rose-300">
+                {loadErrorStatus === 403
+                  ? t('دسترسی به این رخداد یا محیط محدودشده مجاز نیست', 'Access denied to this incident scope')
+                  : loadErrorStatus === 404
+                  ? t('رخداد در این سازمان یافت نشد', 'Incident not found in this organization')
+                  : t('خطا در بارگذاری رخداد', 'Failed to load incident details')}
+              </p>
+              <p className="font-mono text-[var(--text-secondary)]">{loadError}</p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => void loadAll()}
+              className="px-3 py-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] font-bold cursor-pointer"
+            >
+              {t('تلاش مجدد', 'Retry')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowTokenBar((v) => !v)}
+              className="px-3 py-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] font-semibold cursor-pointer"
+            >
+              {t('تنظیم توکن Bearer', 'Set API Bearer Token')}
+            </button>
+            <Link
+              to={`/org/${orgSlug}/incidents`}
+              className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold"
+            >
+              {t('بازگشت به فهرست رخدادها', 'Back to Incidents')}
+            </Link>
+          </div>
+        </div>
+
+        {showTokenBar && (
+          <div className="p-4 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex gap-2 text-xs">
+            <input
+              type="password"
+              value={apiBearerToken}
+              onChange={(e) => setApiBearerToken(e.target.value)}
+              placeholder="Bearer JWT token"
+              className="flex-1 px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono"
+            />
+            <button
+              type="button"
+              onClick={() => void loadAll()}
+              className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold cursor-pointer"
+            >
+              {t('اعمال', 'Apply')}
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const isClosed = incident.status === 'closed';
+  const isActive =
+    incident.status === 'open' ||
+    incident.status === 'acknowledged' ||
+    incident.status === 'investigating';
+
+  const canAcknowledge =
+    incident.status === 'open' && hasPerm('incident.acknowledge');
+  const canInvestigate =
+    (incident.status === 'open' || incident.status === 'acknowledged') &&
+    hasPerm('incident.investigate');
+  const canResolve = isActive && hasPerm('incident.resolve');
+  const canClose = incident.status === 'resolved' && hasPerm('incident.close');
+  const canUpdate = !isClosed && hasPerm('incident.update');
+  const canAssign = isActive && hasPerm('incident.assign');
+  const canAddNote = !isClosed && hasPerm('incident.timeline.create');
+
+  const tabs: Array<{ id: DetailTab; label: string }> = [
+    { id: 'overview', label: t('نمای کلی و عملیات', 'Overview & Lifecycle') },
+    { id: 'alerts', label: `${t('هشدارهای همبسته', 'Correlated Alerts')} (${alerts.length})` },
+    { id: 'evidence', label: t('شواهد و سلامت سرویس', 'Evidence & Service Health') },
+    { id: 'timeline', label: `${t('خط زمانی و یادداشت‌ها', 'Timeline & Notes')} (${timeline.length})` },
+    { id: 'collaboration', label: t('همکاری امن با متخصص', 'Expert Collaboration') },
+  ];
+
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        eyebrow={t('پرونده رخداد عملیاتی', 'Incident Record')}
+        title={incident.title}
+        subtitle={`${incident.service_name} (${incident.service_slug}) · ${
+          incident.environment_name
+            ? `${incident.environment_name} (${incident.environment_slug})`
+            : t('سراسر سرویس', 'Service-wide')
+        } · ${incident.monitoring_module}`}
+        breadcrumbs={[
+          { label: t('رخدادها', 'Incidents'), onClick: () => navigate(`/org/${orgSlug}/incidents`) },
+          { label: incident.id.slice(0, 8) },
+        ]}
+        actions={
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setShowTokenBar((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs font-semibold cursor-pointer"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span>{t('توکن API', 'API Token')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void loadAll()}
+              disabled={actionBusy}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs font-semibold cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>{t('بازخوانی', 'Reload')}</span>
+            </button>
+          </div>
+        }
+      />
+
+      {showTokenBar && (
+        <div className="p-3.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex flex-col sm:flex-row gap-2 text-xs">
+          <input
+            type="password"
+            value={apiBearerToken}
+            onChange={(e) => setApiBearerToken(e.target.value)}
+            placeholder={t('توکن JWT در حافظه موقت', 'Bearer JWT token (memory only)')}
+            className="flex-1 px-3 py-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] font-mono"
+          />
+          <button
+            type="button"
+            onClick={() => void loadAll()}
+            className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold cursor-pointer whitespace-nowrap"
+          >
+            {t('اعمال و بازخوانی', 'Apply & Reload')}
+          </button>
+        </div>
+      )}
+
+      {/* Unboxed summary telemetry strip */}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 px-4 py-3 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] text-xs">
+        <div className="flex items-center gap-1.5">
+          <span className="text-[var(--text-muted)]">{t('شدت:', 'Severity:')}</span>
+          <span className={severityToneClass(incident.severity)}>{incident.severity.toUpperCase()}</span>
+        </div>
+        <span aria-hidden="true" className="text-[var(--text-muted)]">·</span>
+        <div className="flex items-center gap-1.5">
+          <span className="text-[var(--text-muted)]">{t('وضعیت:', 'Status:')}</span>
+          <span className={statusToneClass(incident.status)}>{incident.status.toUpperCase()}</span>
+        </div>
+        <span aria-hidden="true" className="text-[var(--text-muted)]">·</span>
+        <div className="font-mono tabular-nums text-[var(--text-secondary)]">
+          {incident.occurrence_count} {t('رخداد مرتبط', 'occurrences')} · {incident.linked_alert_count}{' '}
+          {t('هشدار', 'alerts')}
+        </div>
+        <span aria-hidden="true" className="text-[var(--text-muted)]">·</span>
+        <div className="font-mono tabular-nums text-[var(--text-muted)]">
+          {t('اولین تشخیص:', 'First detected:')} {formatTimestamp(incident.first_detected_at)}
+        </div>
+        <span aria-hidden="true" className="text-[var(--text-muted)]">·</span>
+        <div className="text-[var(--text-secondary)]">
+          {t('مسئول:', 'Assignee:')} {incident.assigned_to_email || t('تخصیص‌نیافته', 'Unassigned')}
+        </div>
+      </div>
+
+      {actionError && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-xl border border-rose-500/40 bg-rose-500/10 flex items-center justify-between gap-3 text-xs text-rose-700 dark:text-rose-300"
+        >
+          <span className="font-semibold">{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="text-[11px] font-bold underline cursor-pointer shrink-0"
+          >
+            {t('بستن', 'Dismiss')}
+          </button>
+        </div>
+      )}
+
+      {/* Tab Bar */}
+      <div className="flex flex-wrap gap-1.5 border-b border-[var(--border-subtle)] pb-3">
+        {tabs.map((tb) => (
+          <button
+            key={tb.id}
+            type="button"
+            onClick={() => setActiveTab(tb.id)}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition whitespace-nowrap shrink-0 cursor-pointer ${
+              activeTab === tb.id
+                ? 'bg-emerald-600 text-white'
+                : 'bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            {tb.label}
+          </button>
+        ))}
+      </div>
+
+      {/* TAB 1: Overview & Lifecycle */}
+      {activeTab === 'overview' && (
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+          <div className="lg:col-span-2 space-y-5">
+            <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-extrabold">{t('شرح رخداد و زمینه فنی', 'Incident Description & Context')}</h2>
+                {canUpdate && !editingMetadata && (
+                  <button
+                    type="button"
+                    onClick={() => setEditingMetadata(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs font-semibold cursor-pointer"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    <span>{t('ویرایش', 'Edit')}</span>
+                  </button>
+                )}
+              </div>
+
+              {editingMetadata ? (
+                <form onSubmit={handleSaveMetadata} className="space-y-3 text-xs">
+                  <label className="space-y-1 block">
+                    <span className="font-bold">{t('عنوان', 'Title')}</span>
+                    <input
+                      value={editTitle}
+                      onChange={(e) => setEditTitle(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
+                    />
+                  </label>
+                  <label className="space-y-1 block">
+                    <span className="font-bold">{t('توضیحات', 'Description')}</span>
+                    <textarea
+                      rows={4}
+                      value={editDescription}
+                      onChange={(e) => setEditDescription(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
+                    />
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="submit"
+                      disabled={actionBusy}
+                      className="px-3.5 py-1.5 rounded-lg bg-emerald-600 text-white font-bold cursor-pointer"
+                    >
+                      {t('ذخیره تغییرات', 'Save Metadata')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingMetadata(false);
+                        setEditTitle(incident.title);
+                        setEditDescription(incident.description || '');
+                      }}
+                      className="px-3.5 py-1.5 rounded-lg border border-[var(--border-subtle)] font-semibold cursor-pointer"
+                    >
+                      {t('انصراف', 'Cancel')}
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <p className="text-xs text-[var(--text-secondary)] leading-relaxed whitespace-pre-wrap">
+                  {incident.description || t('توضیحاتی ثبت نشده است.', 'No description provided.')}
+                </p>
+              )}
+
+              {(incident.status === 'resolved' || incident.status === 'closed') && (
+                <div className="pt-3 border-t border-[var(--border-subtle)] space-y-1.5 text-xs">
+                  <div className="flex items-center gap-1.5 font-bold text-emerald-700 dark:text-emerald-300">
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>{t('خلاصه رفع رخداد', 'Resolution Summary')}</span>
+                  </div>
+                  <p className="text-[var(--text-primary)] whitespace-pre-wrap">
+                    {incident.resolution_summary || '—'}
+                  </p>
+                  <p className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                    {t('زمان رفع:', 'Resolved at:')} {formatTimestamp(incident.resolved_at)}
+                    {incident.closed_at ? ` · ${t('بسته‌شده:', 'Closed at:')} ${formatTimestamp(incident.closed_at)}` : ''}
+                  </p>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-[var(--border-subtle)] text-xs">
+                <div>
+                  <span className="text-[var(--text-muted)] block">{t('قانون منشاء', 'Source Rule')}</span>
+                  <span className="font-semibold">{incident.source_rule_name || t('ایجاد دستی', 'Manual incident')}</span>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)] block">{t('کلید همبستگی', 'Correlation Key')}</span>
+                  <span className="font-mono text-[11px] break-all">{incident.correlation_key || '—'}</span>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)] block">{t('آخرین هشدار', 'Last Alert At')}</span>
+                  <span className="font-mono tabular-nums">{formatTimestamp(incident.last_alert_at)}</span>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)] block">{t('وضعیت اتصال‌دهنده پایش', 'Integration Health')}</span>
+                  {evidence && evidence.service_health.integrations.length > 0 ? (
+                    <div className="space-y-0.5">
+                      {evidence.service_health.integrations.map((it) => {
+                        const state = resolveIntegrationHealthState(it);
+                        return (
+                          <span
+                            key={it.id}
+                            className={`block font-mono text-[11px] ${integrationHealthToneClass(state)}`}
+                          >
+                            {it.definition_code}: {integrationHealthLabel(state, t)}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <span className="text-[var(--text-muted)]">—</span>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-4">
+            {/* Lifecycle Actions */}
+            <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3 text-xs">
+              <h3 className="font-extrabold">{t('مدیریت چرخه عمر رخداد', 'Lifecycle Actions')}</h3>
+
+              {isClosed ? (
+                <div className="flex items-center gap-2 text-[var(--text-muted)]">
+                  <Lock className="w-4 h-4 shrink-0" />
+                  <span>
+                    {t(
+                      'این رخداد در وضعیت نهایی CLOSED قرار دارد و تغییرناپذیر است.',
+                      'This incident is permanently CLOSED and immutable.'
+                    )}
+                  </span>
+                </div>
+              ) : (
+                <>
+                  <input
+                    aria-label={t('یادداشت تغییر وضعیت', 'Transition note')}
+                    value={transitionNote}
+                    onChange={(e) => setTransitionNote(e.target.value)}
+                    placeholder={t('یادداشت اختیاری برای تغییر وضعیت...', 'Optional note for lifecycle action...')}
+                    className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
+                  />
+
+                  <div className="flex flex-wrap gap-2">
+                    {canAcknowledge && (
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => void handleAcknowledge()}
+                        className="px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {t('تایید دریافت (Acknowledge)', 'Acknowledge')}
+                      </button>
+                    )}
+                    {canInvestigate && (
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => void handleInvestigate()}
+                        className="px-3.5 py-2 rounded-lg bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {t('شروع بررسی (Investigate)', 'Start Investigation')}
+                      </button>
+                    )}
+                    {canResolve && (
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => setResolveOpen(true)}
+                        className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {t('ثبت حل رخداد (Resolve)', 'Resolve Incident')}
+                      </button>
+                    )}
+                    {canClose && (
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => void handleCloseIncident()}
+                        className="px-3.5 py-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {t('بستن نهایی (Close)', 'Close Incident')}
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* Assignee Selector */}
+            <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-2.5 text-xs">
+              <h3 className="font-extrabold">{t('تخصیص مسئول پیگیری', 'Assignee')}</h3>
+              <select
+                aria-label={t('انتخاب مسئول رخداد', 'Select incident assignee')}
+                value={incident.assigned_membership || ''}
+                disabled={!canAssign || actionBusy}
+                onChange={(e) => void handleAssignChange(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-semibold disabled:opacity-50"
+              >
+                <option value="">{t('تخصیص‌نیافته (Unassigned)', 'Unassigned')}</option>
+                {members.map((mem) => (
+                  <option key={mem.id} value={mem.id}>
+                    {mem.email} {mem.is_owner ? '(Owner)' : ''}
+                  </option>
+                ))}
+              </select>
+              {members.length === 0 && (
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  {t(
+                    'فهرست اعضا در دسترس نیست (نیازمند مجوز organization.members.view).',
+                    'Member directory unavailable (requires organization.members.view).'
+                  )}
+                </p>
+              )}
+            </div>
+
+            {/* Severity Updater */}
+            {isActive && (
+              <form
+                onSubmit={handleSeverityChange}
+                className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-2.5 text-xs"
+              >
+                <h3 className="font-extrabold">{t('تغییر شدت رخداد', 'Update Severity')}</h3>
+                <select
+                  aria-label={t('شدت جدید', 'Incident severity selector')}
+                  value={selectedSeverity}
+                  disabled={!canUpdate || actionBusy}
+                  onChange={(e) => setSelectedSeverity(e.target.value as IncidentSeverity)}
+                  className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-semibold disabled:opacity-50"
+                >
+                  {SEVERITY_CHOICES.map((sev) => (
+                    <option key={sev} value={sev}>
+                      {sev}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  value={severityReason}
+                  disabled={!canUpdate || actionBusy}
+                  onChange={(e) => setSeverityReason(e.target.value)}
+                  placeholder={t('دلیل تغییر شدت (اختیاری)', 'Reason (optional)')}
+                  className="w-full px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] disabled:opacity-50"
+                />
+                <button
+                  type="submit"
+                  disabled={!canUpdate || actionBusy}
+                  className="w-full py-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-emerald-500 font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {t('ذخیره شدت', 'Apply Severity')}
+                </button>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: Correlated Alerts */}
+      {activeTab === 'alerts' && (
+        <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3 text-xs">
+          <h3 className="text-sm font-extrabold">
+            {t('هشدارهای همبسته‌شده به این رخداد', 'Correlated Alerts')} ({alerts.length})
+          </h3>
+          {alerts.length === 0 ? (
+            <p className="text-[var(--text-muted)]">
+              {t('هشداری به این رخداد متصل نشده است.', 'No alerts correlated to this incident.')}
+            </p>
+          ) : (
+            <div className="divide-y divide-[var(--border-subtle)]">
+              {alerts.map((alert) => (
+                <div key={alert.id} className="py-3.5 first:pt-0 last:pb-0 space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-[var(--text-primary)]">{alert.title}</span>
+                    <div className="flex items-center gap-2 font-mono text-[11px]">
+                      <span className={severityToneClass(alert.severity)}>{alert.severity.toUpperCase()}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{alert.status.toUpperCase()}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="tabular-nums">{alert.occurrence_count} hits</span>
+                    </div>
+                  </div>
+                  <p className="text-[var(--text-secondary)]">
+                    {alert.rule_name} ({alert.rule_type})
+                    {alert.description ? ` — ${alert.description}` : ''}
+                  </p>
+                  {alert.last_metric_point_summary && (
+                    <p className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                      Metric: {alert.last_metric_point_summary.metric_name} ={' '}
+                      {alert.last_metric_point_summary.value} {alert.last_metric_point_summary.unit} @{' '}
+                      {formatTimestamp(alert.last_metric_point_summary.timestamp)}
+                    </p>
+                  )}
+                  {alert.last_log_event_summary && (
+                    <p className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                      Log Trigger: {alert.last_log_event_summary.source} · {alert.last_log_event_summary.severity} ·{' '}
+                      {formatTimestamp(alert.last_log_event_summary.occurred_at)}
+                    </p>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 3: Evidence & Service Health Context */}
+      {activeTab === 'evidence' && (
+        <div className="space-y-5 text-xs">
+          {evidence ? (
+            <>
+              {/* Service Health Summary */}
+              <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-4">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h3 className="text-sm font-extrabold flex items-center gap-2">
+                    <Activity className="w-4 h-4 text-emerald-600" />
+                    <span>{t('سلامت سرویس و وابستگی‌ها', 'Service Health & Dependency Context')}</span>
+                  </h3>
+                  <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                    {evidence.service_health.active_alerts_count} {t('هشدار فعال', 'active alerts')} ·{' '}
+                    {evidence.service_health.active_incidents_count} {t('رخداد فعال', 'active incidents')}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  <div>
+                    <span className="text-[var(--text-muted)] block">{t('سرویس', 'Service')}</span>
+                    <span className="font-bold">
+                      {evidence.service_health.service_name} ({evidence.service_health.service_type})
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[var(--text-muted)] block">{t('حساسیت / وضعیت', 'Criticality / Lifecycle')}</span>
+                    <span className="font-mono">
+                      {evidence.service_health.criticality} · {evidence.service_health.lifecycle_status}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[var(--text-muted)] block">{t('تیم مالک', 'Owner Team')}</span>
+                    <span className="font-semibold">{evidence.service_health.owner_team_name || '—'}</span>
+                  </div>
+                  <div>
+                    <span className="text-[var(--text-muted)] block">{t('محیط', 'Environment')}</span>
+                    <span className="font-semibold">
+                      {evidence.service_health.environment
+                        ? `${evidence.service_health.environment.name} (${evidence.service_health.environment.environment_type})${
+                            evidence.service_health.environment.is_restricted ? ' · Restricted' : ''
+                          }`
+                        : t('سراسر سرویس', 'Service-wide')}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-[var(--border-subtle)]">
+                  <div>
+                    <span className="font-bold block mb-1.5">
+                      {t('اتصال‌دهنده‌های پایش سرویس', 'Service Integrations')} ({evidence.service_health.integrations.length})
+                    </span>
+                    {evidence.service_health.integrations.length === 0 ? (
+                      <p className="text-[var(--text-muted)]">{t('اتصال‌دهنده‌ای ثبت نشده است.', 'No configured integrations.')}</p>
+                    ) : (
+                      <ul className="space-y-2">
+                        {evidence.service_health.integrations.map((it) => {
+                          const healthState = resolveIntegrationHealthState(it);
+                          return (
+                            <li
+                              key={it.id}
+                              className="p-2.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-1 font-mono text-[11px]"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-bold text-[var(--text-primary)]">
+                                  {it.name} ({it.definition_code}) · {it.environment_slug}
+                                </span>
+                                <span className={integrationHealthToneClass(healthState)}>
+                                  {integrationHealthLabel(healthState, t)}
+                                </span>
+                              </div>
+                              <div className="text-[var(--text-muted)] tabular-nums flex flex-wrap gap-x-3 gap-y-0.5">
+                                <span>config={it.status.toUpperCase()}</span>
+                                {it.last_success_at && (
+                                  <span>last_ok={formatTimestamp(it.last_success_at)}</span>
+                                )}
+                                {it.last_failure_at && (
+                                  <span className="text-rose-600 dark:text-rose-400">
+                                    last_fail={formatTimestamp(it.last_failure_at)}
+                                  </span>
+                                )}
+                                {it.last_error_code && (
+                                  <span className="text-rose-600 dark:text-rose-400">
+                                    err={it.last_error_code}
+                                  </span>
+                                )}
+                              </div>
+                              {it.last_error_summary && (
+                                <p className="text-rose-700 dark:text-rose-300 font-sans text-[11px]">
+                                  {it.last_error_summary}
+                                </p>
+                              )}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </div>
+
+                  <div className="space-y-2">
+                    <span className="font-bold block">{t('وابستگی‌های سرویس', 'Service Dependencies')}</span>
+                    <p className="text-[11px] text-[var(--text-secondary)]">
+                      {t('وابسته به:', 'Depends on:')}{' '}
+                      {evidence.service_health.dependencies.depends_on.length > 0
+                        ? evidence.service_health.dependencies.depends_on
+                            .map((d) => `${d.service_name} (${d.dependency_type})`)
+                            .join(', ')
+                        : '—'}
+                    </p>
+                    <p className="text-[11px] text-[var(--text-secondary)]">
+                      {t('مصرف‌کنندگان:', 'Depended on by:')}{' '}
+                      {evidence.service_health.dependencies.depended_on_by.length > 0
+                        ? evidence.service_health.dependencies.depended_on_by
+                            .map((d) => `${d.service_name} (${d.dependency_type})`)
+                            .join(', ')
+                        : '—'}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {/* Safe Normalized Log Events */}
+              <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h3 className="text-sm font-extrabold">
+                    {t('رویدادهای لاگ نرمال‌شده (بدون محرمانه‌های خام)', 'Normalized Log Events (Sanitized Telemetry)')} (
+                    {evidence.log_events.length})
+                  </h3>
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    {t('مقادیر خام و توکن‌ها در این نما حذف شده‌اند', 'Raw payloads & credentials excluded')}
+                  </span>
+                </div>
+                {evidence.log_events.length === 0 ? (
+                  <p className="text-[var(--text-muted)]">
+                    {t('رویداد لاگ نرمال‌شده‌ای یافت نشد.', 'No normalized log events found for this scope.')}
+                  </p>
+                ) : (
+                  <div className="divide-y divide-[var(--border-subtle)]">
+                    {evidence.log_events.map((ev) => (
+                      <div key={ev.id} className="py-2.5 first:pt-0 last:pb-0 space-y-1">
+                        <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                          <span className={severityToneClass(ev.severity)}>
+                            {ev.severity.toUpperCase()} · {ev.source} · {ev.environment_slug}
+                          </span>
+                          <span className="text-[var(--text-muted)] tabular-nums">
+                            {formatTimestamp(ev.occurred_at)}
+                          </span>
+                        </div>
+                        <p className="font-mono text-[11px] text-[var(--text-primary)] break-words">
+                          {ev.message}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Metric Series & Recent Points */}
+              <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
+                <h3 className="text-sm font-extrabold">
+                  {t('متریک‌های کاربردی اخیر', 'Recent Application Metric Series')} ({evidence.metric_series.length})
+                </h3>
+                {evidence.metric_series.length === 0 ? (
+                  <p className="text-[var(--text-muted)]">
+                    {t('سری متریکی ثبت نشده است.', 'No metric series recorded for this scope.')}
+                  </p>
+                ) : (
+                  <div className="divide-y divide-[var(--border-subtle)]">
+                    {evidence.metric_series.map((entry) => (
+                      <div key={entry.series.id} className="py-3 first:pt-0 last:pb-0 space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-mono font-bold text-[var(--text-primary)]">
+                            {entry.series.name} ({entry.series.metric_type}
+                            {entry.series.unit ? `, ${entry.series.unit}` : ''})
+                          </span>
+                          <span className="font-mono tabular-nums text-[var(--text-secondary)]">
+                            {t('آخرین مقدار:', 'Latest:')} {entry.series.last_value ?? '—'} @{' '}
+                            {formatTimestamp(entry.series.last_point_at)}
+                          </span>
+                        </div>
+                        {entry.recent_points.length > 0 && (
+                          <div className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums flex flex-wrap gap-x-3 gap-y-1">
+                            {entry.recent_points.map((pt) => (
+                              <span key={pt.id}>
+                                {formatTimestamp(pt.timestamp)}: {pt.value}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[var(--text-muted)]">
+              {t('داده‌های شواهد در دسترس نیست.', 'Evidence context is unavailable.')}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 4: Audit Timeline & Investigation Notes */}
+      {activeTab === 'timeline' && (
+        <div className="space-y-5 text-xs">
+          {canAddNote ? (
+            <form
+              onSubmit={handleAddNote}
+              className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3"
+            >
+              <label className="space-y-1.5 block">
+                <span className="font-extrabold flex items-center gap-1.5">
+                  <MessageSquarePlus className="w-4 h-4 text-emerald-600" />
+                  <span>{t('افزودن یادداشت بررسی عملیاتی', 'Add Investigation Note')}</span>
+                </span>
+                <textarea
+                  rows={2}
+                  maxLength={500}
+                  value={noteInput}
+                  onChange={(e) => setNoteInput(e.target.value)}
+                  placeholder={t(
+                    'یافته‌های تریاژ، تغییرات انجام‌شده یا فرضیه علت ریشه‌ای را ثبت کنید...',
+                    'Record triage findings, mitigation steps, or root-cause hypothesis...'
+                  )}
+                  className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
+                />
+              </label>
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={actionBusy}
+                  className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {t('ثبت یادداشت در خط زمانی', 'Post Note')}
+                </button>
+              </div>
+            </form>
+          ) : (
+            isClosed && (
+              <div className="p-4 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[var(--text-muted)] flex items-center gap-2">
+                <Lock className="w-4 h-4 shrink-0" />
+                <span>{t('امکان افزودن یادداشت به رخدادهای بسته‌شده وجود ندارد.', 'Notes are locked for closed incidents.')}</span>
+              </div>
+            )
+          )}
+
+          <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
+            <h3 className="text-sm font-extrabold">{t('خط زمانی ممیزی رخداد', 'Incident Audit Timeline')}</h3>
+            {timeline.length === 0 ? (
+              <p className="text-[var(--text-muted)]">{t('رویدادی ثبت نشده است.', 'No timeline events recorded.')}</p>
+            ) : (
+              <div className="space-y-3">
+                {timeline.map((ev) => (
+                  <div
+                    key={ev.id}
+                    className="p-3.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-1"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono font-bold text-emerald-700 dark:text-emerald-300">
+                        {ev.event_type}
+                      </span>
+                      <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums flex items-center gap-1">
+                        <Clock className="w-3 h-3" />
+                        {formatTimestamp(ev.occurred_at)}
+                      </span>
+                    </div>
+                    <p className="text-[var(--text-primary)]">{ev.summary}</p>
+                    {ev.actor_email && (
+                      <span className="font-mono text-[11px] text-[var(--text-muted)] block">
+                        {ev.actor_email}
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 5: Secure Expert Collaboration */}
+      {activeTab === 'collaboration' && (
+        <LiveIncidentCollaborationTab
+          orgSlug={orgSlug}
+          incident={incident}
+          hasPerm={hasPerm}
+          onIncidentOrTimelineUpdated={refreshTimelineAndEvidence}
+        />
+      )}
+
+      {/* Resolve Incident Modal */}
+      <Modal
+        open={resolveOpen}
+        onClose={() => setResolveOpen(false)}
+        title={t('ثبت حل رخداد (Resolve Incident)', 'Resolve Incident')}
+        maxWidth="md"
+      >
+        <form onSubmit={handleResolveSubmit} className="space-y-3 text-xs">
+          <p className="text-[var(--text-secondary)]">
+            {t(
+              'برای ثبت وضعیت RESOLVED، خلاصه اقدامات انجام‌شده و علت رفع مشکل را وارد کنید.',
+              'Provide a clear resolution summary describing what mitigated the incident.'
+            )}
+          </p>
+          <label className="space-y-1 block">
+            <span className="font-bold">{t('خلاصه رفع رخداد *', 'Resolution Summary *')}</span>
+            <textarea
+              rows={4}
+              value={resolutionSummary}
+              onChange={(e) => setResolutionSummary(e.target.value)}
+              placeholder={t('مثلاً: استخر اتصال PostgreSQL به ۱۲۰ افزایش یافت و خطاهای ۵۰۴ برطرف شدند.', 'e.g., Rolled back faulty timeout config and restored healthy latency.')}
+              className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
+            />
+          </label>
+          <div className="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setResolveOpen(false)}
+              className="px-4 py-2 rounded-lg border border-[var(--border-subtle)] font-bold cursor-pointer"
+            >
+              {t('انصراف', 'Cancel')}
+            </button>
+            <button
+              type="submit"
+              disabled={actionBusy}
+              className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer disabled:opacity-50"
+            >
+              {t('تایید و ثبت حل رخداد', 'Confirm Resolve')}
+            </button>
+          </div>
+        </form>
+      </Modal>
+    </div>
+  );
+};

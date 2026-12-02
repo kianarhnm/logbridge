@@ -1,0 +1,123 @@
+"""Organization-scoped RBAC URL patterns included under /api/v1/organizations/<slug>/."""
+
+from django.urls import path
+
+from apps.rbac.views import (
+    AuthorizationAuditLogListView,
+    AuthorizationMeView,
+    EnvironmentAccessGrantDetailView,
+    EnvironmentAccessGrantListCreateView,
+    EnvironmentAccessGrantRevokeView,
+    EnvironmentAccessGrantRoleCreateView,
+    EnvironmentAccessGrantRoleDeleteView,
+    MembershipEffectivePermissionsView,
+    MembershipRemoveView,
+    MembershipRoleDeleteView,
+    MembershipRoleListCreateView,
+    MembershipSuspendView,
+    OwnershipTransferView,
+    PermissionCatalogListView,
+    RoleDetailView,
+    RoleListCreateView,
+    ServiceAccessGrantDetailView,
+    ServiceAccessGrantListCreateView,
+    ServiceAccessGrantRevokeView,
+    ServiceAccessGrantRoleCreateView,
+    ServiceAccessGrantRoleDeleteView,
+)
+
+urlpatterns = [
+    path("roles/", RoleListCreateView.as_view(), name="rbac-role-list-create"),
+    path("roles/<uuid:role_id>/", RoleDetailView.as_view(), name="rbac-role-detail"),
+    path("permissions/", PermissionCatalogListView.as_view(), name="rbac-permission-list"),
+    path(
+        "members/<uuid:membership_id>/roles/",
+        MembershipRoleListCreateView.as_view(),
+        name="rbac-membership-role-list-create",
+    ),
+    path(
+        "members/<uuid:membership_id>/roles/<uuid:role_id>/",
+        MembershipRoleDeleteView.as_view(),
+        name="rbac-membership-role-delete",
+    ),
+    path(
+        "members/<uuid:membership_id>/effective-permissions/",
+        MembershipEffectivePermissionsView.as_view(),
+        name="rbac-membership-effective-permissions",
+    ),
+    path(
+        "members/<uuid:membership_id>/suspend/",
+        MembershipSuspendView.as_view(),
+        name="rbac-membership-suspend",
+    ),
+    path(
+        "members/<uuid:membership_id>/remove/",
+        MembershipRemoveView.as_view(),
+        name="rbac-membership-remove",
+    ),
+    path(
+        "ownership/transfer/",
+        OwnershipTransferView.as_view(),
+        name="rbac-ownership-transfer",
+    ),
+    path(
+        "authorization/me/",
+        AuthorizationMeView.as_view(),
+        name="rbac-authorization-me",
+    ),
+    path(
+        "audit-logs/",
+        AuthorizationAuditLogListView.as_view(),
+        name="rbac-audit-log-list",
+    ),
+    path(
+        "services/<uuid:service_id>/access-grants/",
+        ServiceAccessGrantListCreateView.as_view(),
+        name="rbac-service-access-grant-list-create",
+    ),
+    path(
+        "services/<uuid:service_id>/access-grants/<uuid:grant_id>/",
+        ServiceAccessGrantDetailView.as_view(),
+        name="rbac-service-access-grant-detail",
+    ),
+    path(
+        "services/<uuid:service_id>/access-grants/<uuid:grant_id>/revoke/",
+        ServiceAccessGrantRevokeView.as_view(),
+        name="rbac-service-access-grant-revoke",
+    ),
+    path(
+        "services/<uuid:service_id>/access-grants/<uuid:grant_id>/roles/",
+        ServiceAccessGrantRoleCreateView.as_view(),
+        name="rbac-service-access-grant-role-create",
+    ),
+    path(
+        "services/<uuid:service_id>/access-grants/<uuid:grant_id>/roles/<uuid:role_id>/",
+        ServiceAccessGrantRoleDeleteView.as_view(),
+        name="rbac-service-access-grant-role-delete",
+    ),
+    path(
+        "environments/<uuid:environment_id>/access-grants/",
+        EnvironmentAccessGrantListCreateView.as_view(),
+        name="rbac-environment-access-grant-list-create",
+    ),
+    path(
+        "environments/<uuid:environment_id>/access-grants/<uuid:grant_id>/",
+        EnvironmentAccessGrantDetailView.as_view(),
+        name="rbac-environment-access-grant-detail",
+    ),
+    path(
+        "environments/<uuid:environment_id>/access-grants/<uuid:grant_id>/revoke/",
+        EnvironmentAccessGrantRevokeView.as_view(),
+        name="rbac-environment-access-grant-revoke",
+    ),
+    path(
+        "environments/<uuid:environment_id>/access-grants/<uuid:grant_id>/roles/",
+        EnvironmentAccessGrantRoleCreateView.as_view(),
+        name="rbac-environment-access-grant-role-create",
+    ),
+    path(
+        "environments/<uuid:environment_id>/access-grants/<uuid:grant_id>/roles/<uuid:role_id>/",
+        EnvironmentAccessGrantRoleDeleteView.as_view(),
+        name="rbac-environment-access-grant-role-delete",
+    ),
+]
