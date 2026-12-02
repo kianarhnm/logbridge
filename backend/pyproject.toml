@@ -3,6 +3,20 @@ name = "logbridge-backend"
 version = "0.1.0"
 description = "LogBridge modular monolith backend (Django + DRF + PostgreSQL)"
 requires-python = ">=3.11"
+# Vercel installs dependencies from THIS list (it prefers pyproject.toml over requirements.txt).
+# Keep in sync with requirements/base.txt and requirements/prod.txt.
+dependencies = [
+  "Django>=5.1,<5.2",
+  "djangorestframework>=3.15,<3.16",
+  "djangorestframework-simplejwt>=5.4,<5.6",
+  "psycopg[binary]>=3.2,<3.3",
+  "django-cors-headers>=4.4,<5.0",
+  "drf-spectacular>=0.27,<0.29",
+  "whitenoise>=6.8,<7.0",
+  "protobuf>=4.25,<6.0",
+  "opentelemetry-proto>=1.25,<2.0",
+  "redis>=5.0,<6.0",
+]
 
 [tool.ruff]
 target-version = "py311"
