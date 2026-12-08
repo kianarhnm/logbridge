@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from rest_framework import serializers
 
-from apps.services.models import Environment, Service, ServiceDependency
+from apps.services.models import (
+    Environment,
+    Service,
+    ServiceDependency,
+    ServiceDependencyHistory,
+)
 
 
 class ServiceSerializer(serializers.ModelSerializer):
@@ -141,7 +146,9 @@ class EnvironmentUpdateSerializer(serializers.Serializer):
 class ServiceDependencySerializer(serializers.ModelSerializer):
     """Read serializer for directed ServiceDependency edges (source depends on target)."""
 
+    source_service_name = serializers.CharField(source="source_service.name", read_only=True)
     source_service_slug = serializers.CharField(source="source_service.slug", read_only=True)
+    target_service_name = serializers.CharField(source="target_service.name", read_only=True)
     target_service_slug = serializers.CharField(source="target_service.slug", read_only=True)
 
     class Meta:
@@ -149,12 +156,24 @@ class ServiceDependencySerializer(serializers.ModelSerializer):
         fields = [
             "id",
             "source_service",
+            "source_service_name",
             "source_service_slug",
             "target_service",
+            "target_service_name",
             "target_service_slug",
             "dependency_type",
+            "protocol",
+            "status",
+            "source_mode",
             "description",
+            "metadata",
+            "evidence_summary",
+            "observed_confidence",
+            "last_observed_at",
             "created_by",
+            "updated_by",
+            "archived_at",
+            "archived_by",
             "created_at",
             "updated_at",
         ]
@@ -162,7 +181,7 @@ class ServiceDependencySerializer(serializers.ModelSerializer):
 
 
 class ServiceDependencyCreateSerializer(serializers.Serializer):
-    """Validated input payload for creating a directed ServiceDependency."""
+    """Validated input payload for creating a directed ServiceDependency under a source service."""
 
     target_service_id = serializers.UUIDField()
     dependency_type = serializers.ChoiceField(
@@ -170,4 +189,110 @@ class ServiceDependencyCreateSerializer(serializers.Serializer):
         required=False,
         default=ServiceDependency.DependencyType.HARD,
     )
+    protocol = serializers.ChoiceField(
+        choices=ServiceDependency.Protocol.choices,
+        required=False,
+        default=ServiceDependency.Protocol.UNSPECIFIED,
+    )
+    status = serializers.ChoiceField(
+        choices=[
+            ServiceDependency.Status.ACTIVE,
+            ServiceDependency.Status.INACTIVE,
+        ],
+        required=False,
+        default=ServiceDependency.Status.ACTIVE,
+    )
     description = serializers.CharField(required=False, allow_blank=True, default="")
+    metadata = serializers.JSONField(required=False, default=dict)
+
+
+class OrgDependencyCreateSerializer(serializers.Serializer):
+    """Validated input payload for organization-level ServiceDependency creation."""
+
+    source_service_id = serializers.UUIDField()
+    target_service_id = serializers.UUIDField()
+    dependency_type = serializers.ChoiceField(
+        choices=ServiceDependency.DependencyType.choices,
+        required=False,
+        default=ServiceDependency.DependencyType.HARD,
+    )
+    protocol = serializers.ChoiceField(
+        choices=ServiceDependency.Protocol.choices,
+        required=False,
+        default=ServiceDependency.Protocol.UNSPECIFIED,
+    )
+    status = serializers.ChoiceField(
+        choices=[
+            ServiceDependency.Status.ACTIVE,
+            ServiceDependency.Status.INACTIVE,
+        ],
+        required=False,
+        default=ServiceDependency.Status.ACTIVE,
+    )
+    description = serializers.CharField(required=False, allow_blank=True, default="")
+    metadata = serializers.JSONField(required=False, default=dict)
+
+
+class OrgDependencyUpdateSerializer(serializers.Serializer):
+    """Validated partial update payload for a non-archived ServiceDependency."""
+
+    dependency_type = serializers.ChoiceField(
+        choices=ServiceDependency.DependencyType.choices,
+        required=False,
+    )
+    protocol = serializers.ChoiceField(
+        choices=ServiceDependency.Protocol.choices,
+        required=False,
+    )
+    status = serializers.ChoiceField(
+        choices=[
+            ServiceDependency.Status.ACTIVE,
+            ServiceDependency.Status.INACTIVE,
+        ],
+        required=False,
+    )
+    description = serializers.CharField(required=False, allow_blank=True)
+    metadata = serializers.JSONField(required=False)
+
+
+class ObservedPairSerializer(serializers.Serializer):
+    source_service_id = serializers.UUIDField()
+    target_service_id = serializers.UUIDField()
+
+
+class ObservedSyncRequestSerializer(serializers.Serializer):
+    lookback_days = serializers.IntegerField(min_value=1, max_value=30, required=False, default=7)
+    min_evidence_count = serializers.IntegerField(min_value=1, max_value=100, required=False, default=3)
+    pairs = ObservedPairSerializer(many=True, required=False, allow_null=True, default=None)
+
+
+class ServiceDependencyHistorySerializer(serializers.ModelSerializer):
+    actor_email = serializers.EmailField(source="actor.email", read_only=True, default=None)
+    source_service_name = serializers.CharField(source="source_service.name", read_only=True)
+    source_service_slug = serializers.CharField(source="source_service.slug", read_only=True)
+    target_service_name = serializers.CharField(source="target_service.name", read_only=True)
+    target_service_slug = serializers.CharField(source="target_service.slug", read_only=True)
+
+    class Meta:
+        model = ServiceDependencyHistory
+        fields = [
+            "id",
+            "organization",
+            "dependency",
+            "dependency_uuid",
+            "source_service",
+            "source_service_name",
+            "source_service_slug",
+            "target_service",
+            "target_service_name",
+            "target_service_slug",
+            "action",
+            "actor",
+            "actor_email",
+            "summary",
+            "previous_state",
+            "new_state",
+            "created_at",
+        ]
+        read_only_fields = fields
+

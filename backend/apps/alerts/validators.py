@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import re
+import uuid
 from typing import Any
 
 from django.core.exceptions import ValidationError
@@ -42,6 +43,9 @@ ERROR_RATE_ALLOWED_KEYS: frozenset[str] = frozenset(
 )
 METRIC_THRESHOLD_ALLOWED_KEYS: frozenset[str] = frozenset(
     {"metric_name", "metric_type", "operator", "threshold", "min_samples", "attribute_match"}
+)
+SLO_BURN_RATE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"slo_id", "burn_rate_threshold", "short_window_seconds", "long_window_seconds", "min_events"}
 )
 
 METRIC_GAUGE_OPERATORS: frozenset[str] = frozenset({"gt", "gte", "lt", "lte"})
@@ -406,6 +410,70 @@ def validate_rule_condition_config(rule_type: str, raw_config: Any) -> dict[str,
         }
         if "attribute_match" in raw_config and raw_config["attribute_match"] is not None:
             normalized["attribute_match"] = _validate_attribute_match(raw_config["attribute_match"])
+        return normalized
+
+    if rule_type == "slo_burn_rate":
+        unknown = sorted(set(raw_config.keys()) - SLO_BURN_RATE_ALLOWED_KEYS)
+        if unknown:
+            raise ValidationError(
+                {
+                    "condition_config": (
+                        f"Unsupported key(s) for slo_burn_rate: {', '.join(unknown)}."
+                    )
+                }
+            )
+        raw_burn = raw_config.get("burn_rate_threshold", 2.0)
+        if isinstance(raw_burn, bool) or not isinstance(raw_burn, int | float):
+            raise ValidationError(
+                {"condition_config": "'burn_rate_threshold' must be numeric."}
+            )
+        burn_rate = float(raw_burn)
+        if not math.isfinite(burn_rate) or burn_rate <= 0.0 or burn_rate > 1000.0:
+            raise ValidationError(
+                {"condition_config": "'burn_rate_threshold' must be > 0 and <= 1000."}
+            )
+        short_window_seconds = _validate_strict_int(
+            raw_config.get("short_window_seconds", 3600)
+            if raw_config.get("short_window_seconds") is not None
+            else 3600,
+            field_name="short_window_seconds",
+            minimum=60,
+            maximum=86400,
+        )
+        long_window_seconds = _validate_strict_int(
+            raw_config.get("long_window_seconds", 30 * 86400)
+            if raw_config.get("long_window_seconds") is not None
+            else 30 * 86400,
+            field_name="long_window_seconds",
+            minimum=300,
+            maximum=90 * 86400,
+        )
+        min_events = _validate_strict_int(
+            raw_config.get("min_events", 20)
+            if raw_config.get("min_events") is not None
+            else 20,
+            field_name="min_events",
+            minimum=1,
+            maximum=MAX_THRESHOLD_COUNT,
+        )
+        normalized = {
+            "burn_rate_threshold": burn_rate,
+            "short_window_seconds": short_window_seconds,
+            "long_window_seconds": long_window_seconds,
+            "min_events": min_events,
+        }
+        if "slo_id" in raw_config and raw_config["slo_id"] is not None:
+            raw_slo_id = _validate_non_empty_str(
+                raw_config["slo_id"],
+                field_name="slo_id",
+                max_length=64,
+            )
+            try:
+                normalized["slo_id"] = str(uuid.UUID(raw_slo_id))
+            except ValueError as exc:
+                raise ValidationError(
+                    {"condition_config": "'slo_id' must be a valid UUID string."}
+                ) from exc
         return normalized
 
     raise ValidationError({"rule_type": f"Unsupported rule_type '{rule_type}'."})

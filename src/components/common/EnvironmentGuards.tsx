@@ -5,7 +5,7 @@
 
 import React from 'react';
 import { Navigate, useNavigate, useParams } from 'react-router-dom';
-import { ShieldAlert, Lock, Compass, ArrowLeft } from 'lucide-react';
+import { Lock, Compass, ArrowLeft, Loader2 } from 'lucide-react';
 import { useAuthSession } from '../../context/AuthSessionContext';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
 import { usePlatformStore } from '../../context/PlatformStoreContext';
@@ -14,7 +14,7 @@ import { LogBridgeLogo } from './LogBridgeLogo';
 
 export const UnauthorizedView: React.FC<{ reason?: string }> = ({ reason }) => {
   const { t } = useUiPreferences();
-  const { currentAccount, logout } = useAuthSession();
+  const { currentAccount, backendUser, backendOrgs, isBackendAuthenticated, logout } = useAuthSession();
   const navigate = useNavigate();
 
   const homePath = currentAccount
@@ -25,6 +25,12 @@ export const UnauthorizedView: React.FC<{ reason?: string }> = ({ reason }) => {
       : currentAccount.expertProfileId
       ? '/expert'
       : '/'
+    : isBackendAuthenticated && backendUser?.is_platform_admin
+    ? '/admin'
+    : backendOrgs.length > 0
+    ? `/org/${backendOrgs[0].organization.slug}/overview`
+    : isBackendAuthenticated
+    ? '/expert'
     : '/';
 
   return (
@@ -99,14 +105,42 @@ export const NotFoundView: React.FC = () => {
   );
 };
 
+const SessionLoadingView: React.FC = () => {
+  const { t } = useUiPreferences();
+  return (
+    <div className="min-h-screen bg-[var(--bg-app)] text-[var(--text-primary)] flex items-center justify-center p-6">
+      <div className="max-w-sm w-full rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] p-6 text-center space-y-3">
+        <Loader2 className="w-6 h-6 animate-spin text-emerald-600 mx-auto" />
+        <p className="text-xs font-bold text-[var(--text-secondary)]">
+          {t('در حال بازیابی نشست بکند...', 'Restoring backend workspace session...')}
+        </p>
+      </div>
+    </div>
+  );
+};
+
 export const RequireOrgGuard: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { orgSlug } = useParams<{ orgSlug: string }>();
   const { organizations } = usePlatformStore();
-  const { currentAccount, canEnterOrganization, activeOrgSlug, setActiveOrgSlug } = useAuthSession();
+  const {
+    currentAccount,
+    backendOrgs,
+    isAuthenticated,
+    isBackendAuthenticated,
+    backendRefreshing,
+    canEnterOrganization,
+    activeOrgSlug,
+    setActiveOrgSlug,
+  } = useAuthSession();
   const { t } = useUiPreferences();
 
-  const targetOrg = organizations.find((o) => o.slug === orgSlug);
-  const permitted = !!(currentAccount && targetOrg && canEnterOrganization(targetOrg.id));
+  const backendEntry = backendOrgs.find((e) => e.organization.slug === orgSlug);
+  const demoOrg = organizations.find((o) => o.slug === orgSlug);
+
+  const permitted = Boolean(
+    (isBackendAuthenticated && backendEntry) ||
+      (currentAccount && demoOrg && canEnterOrganization(demoOrg.id))
+  );
 
   React.useEffect(() => {
     if (permitted && orgSlug && activeOrgSlug !== orgSlug) {
@@ -114,11 +148,30 @@ export const RequireOrgGuard: React.FC<{ children: React.ReactNode }> = ({ child
     }
   }, [permitted, orgSlug, activeOrgSlug, setActiveOrgSlug]);
 
-  if (!currentAccount) {
+  if (backendRefreshing && !currentAccount && !backendEntry) {
+    return <SessionLoadingView />;
+  }
+
+  if (!isAuthenticated) {
     return <Navigate to="/login" replace />;
   }
 
-  if (!targetOrg) {
+  // Pure backend authenticated user (not using demo persona): enforce strict tenant membership check
+  if (!currentAccount && isBackendAuthenticated) {
+    if (!backendEntry) {
+      return (
+        <UnauthorizedView
+          reason={t(
+            'حساب بکند شما عضویت فعالی در این سازمان ندارد و دسترسی مستاجر مسدود است.',
+            'Your backend account does not hold an active membership in this organization.'
+          )}
+        />
+      );
+    }
+    return <>{children}</>;
+  }
+
+  if (!demoOrg && !backendEntry) {
     return <NotFoundView />;
   }
 
@@ -137,14 +190,32 @@ export const RequireOrgGuard: React.FC<{ children: React.ReactNode }> = ({ child
 };
 
 export const RequireExpertGuard: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { currentAccount } = useAuthSession();
+  const {
+    currentAccount,
+    isAuthenticated,
+    isBackendAuthenticated,
+    backendRefreshing,
+  } = useAuthSession();
   const { t } = useUiPreferences();
 
-  if (!currentAccount) {
+  if (backendRefreshing && !isAuthenticated) {
+    return <SessionLoadingView />;
+  }
+
+  if (!isAuthenticated) {
     return <Navigate to="/login" replace />;
   }
 
-  if (!currentAccount.environments.includes('expert') || !currentAccount.expertProfileId) {
+  // Verified backend users can enter /expert to create or manage their Live Backend Expert Profile
+  if (!currentAccount && isBackendAuthenticated) {
+    return <>{children}</>;
+  }
+
+  if (
+    currentAccount &&
+    (!currentAccount.environments.includes('expert') || !currentAccount.expertProfileId) &&
+    !isBackendAuthenticated
+  ) {
     return (
       <UnauthorizedView
         reason={t(
@@ -159,14 +230,26 @@ export const RequireExpertGuard: React.FC<{ children: React.ReactNode }> = ({ ch
 };
 
 export const RequireAdminGuard: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { currentAccount } = useAuthSession();
+  const {
+    currentAccount,
+    backendUser,
+    isAuthenticated,
+    isBackendAuthenticated,
+    backendRefreshing,
+  } = useAuthSession();
   const { t } = useUiPreferences();
 
-  if (!currentAccount) {
+  const isBackendPlatformAdmin = Boolean(isBackendAuthenticated && backendUser?.is_platform_admin);
+
+  if (backendRefreshing && !currentAccount && !isBackendPlatformAdmin) {
+    return <SessionLoadingView />;
+  }
+
+  if (!isAuthenticated) {
     return <Navigate to="/login" replace />;
   }
 
-  if (!currentAccount.isPlatformAdmin) {
+  if (!currentAccount?.isPlatformAdmin && !isBackendPlatformAdmin) {
     return (
       <UnauthorizedView
         reason={t(

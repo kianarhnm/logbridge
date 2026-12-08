@@ -2,7 +2,12 @@
 
 from django.contrib import admin
 
-from apps.services.models import Environment, Service, ServiceDependency
+from apps.services.models import (
+    Environment,
+    Service,
+    ServiceDependency,
+    ServiceDependencyHistory,
+)
 
 
 @admin.register(Service)
@@ -38,7 +43,31 @@ class EnvironmentAdmin(admin.ModelAdmin):
 
 @admin.register(ServiceDependency)
 class ServiceDependencyAdmin(admin.ModelAdmin):
-    list_display = ("source_service", "target_service", "dependency_type", "created_by", "created_at")
-    list_filter = ("dependency_type",)
+    list_display = (
+        "source_service",
+        "target_service",
+        "dependency_type",
+        "protocol",
+        "status",
+        "source_mode",
+        "created_by",
+        "created_at",
+    )
+    list_filter = ("dependency_type", "protocol", "status", "source_mode")
     search_fields = ("source_service__slug", "target_service__slug")
+    readonly_fields = ("id", "created_at", "updated_at")
+
+
+@admin.register(ServiceDependencyHistory)
+class ServiceDependencyHistoryAdmin(admin.ModelAdmin):
+    list_display = (
+        "organization",
+        "source_service",
+        "target_service",
+        "action",
+        "actor",
+        "created_at",
+    )
+    list_filter = ("action",)
+    search_fields = ("source_service__slug", "target_service__slug", "summary")
     readonly_fields = ("id", "created_at", "updated_at")

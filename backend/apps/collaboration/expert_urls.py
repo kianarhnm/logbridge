@@ -13,6 +13,11 @@ from apps.collaboration.views import (
     ExpertCollaborationRejectView,
     ExpertCollaborationSubmitResolutionView,
     ExpertInvitationListView,
+    ExpertMarketplaceOpportunityDetailView,
+    ExpertMarketplaceOpportunityListView,
+    ExpertOpportunityProposalSubmitView,
+    ExpertOwnProposalListView,
+    ExpertOwnProposalWithdrawView,
     ExpertProfileView,
     SkillCatalogListView,
 )
@@ -21,6 +26,27 @@ urlpatterns = [
     path("skills/", SkillCatalogListView.as_view(), name="expert-skill-list"),
     path("profile/", ExpertProfileView.as_view(), name="expert-profile"),
     path("invitations/", ExpertInvitationListView.as_view(), name="expert-invitation-list"),
+    path(
+        "opportunities/",
+        ExpertMarketplaceOpportunityListView.as_view(),
+        name="expert-opportunity-list",
+    ),
+    path(
+        "opportunities/<uuid:collab_id>/",
+        ExpertMarketplaceOpportunityDetailView.as_view(),
+        name="expert-opportunity-detail",
+    ),
+    path(
+        "opportunities/<uuid:collab_id>/proposals/",
+        ExpertOpportunityProposalSubmitView.as_view(),
+        name="expert-opportunity-proposal-submit",
+    ),
+    path("proposals/", ExpertOwnProposalListView.as_view(), name="expert-proposal-list"),
+    path(
+        "proposals/<uuid:proposal_id>/withdraw/",
+        ExpertOwnProposalWithdrawView.as_view(),
+        name="expert-proposal-withdraw",
+    ),
     path("collaborations/", ExpertCollaborationListView.as_view(), name="expert-collab-list"),
     path(
         "collaborations/<uuid:collab_id>/",

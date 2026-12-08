@@ -84,6 +84,9 @@ class IncidentSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
     def get_linked_alert_count(self, obj: Incident) -> int:
+        annotated = getattr(obj, "_linked_alert_count", None)
+        if annotated is not None:
+            return int(annotated)
         return obj.alert_links.count()
 
 
@@ -125,6 +128,17 @@ class IncidentResolveSerializer(serializers.Serializer):
     """Required resolution summary payload for resolving an Incident."""
 
     resolution_summary = serializers.CharField(min_length=3, max_length=4000)
+
+
+class IncidentReopenSerializer(serializers.Serializer):
+    """Validated payload for reopening a resolved or closed Incident on regression."""
+
+    reason = serializers.CharField(min_length=3, max_length=500)
+    target_status = serializers.ChoiceField(
+        choices=[Incident.Status.OPEN, Incident.Status.INVESTIGATING],
+        required=False,
+        default=Incident.Status.OPEN,
+    )
 
 
 class IncidentAssignSerializer(serializers.Serializer):
@@ -171,3 +185,40 @@ class IncidentTimelineEventSerializer(serializers.ModelSerializer):
             "created_at",
         ]
         read_only_fields = fields
+
+
+class IncidentCorrelationReevaluateSerializer(serializers.Serializer):
+    """Validated payload for manually re-running incident correlation & RCA."""
+
+    window_minutes = serializers.IntegerField(
+        min_value=5,
+        max_value=240,
+        required=False,
+        allow_null=True,
+        default=None,
+    )
+
+
+class IncidentCorrelationDecisionSerializer(serializers.Serializer):
+    """Validated payload for recording an append-only operator correlation/RCA decision."""
+
+    target_type = serializers.ChoiceField(
+        choices=[
+            "root_cause_candidate",
+            "correlation_link",
+            "duplicate_incident",
+        ]
+    )
+    decision = serializers.ChoiceField(
+        choices=[
+            "confirmed",
+            "rejected",
+            "accepted",
+            "dismissed",
+        ]
+    )
+    candidate_service_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    correlation_link_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    related_incident_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    reason = serializers.CharField(max_length=500, required=False, allow_blank=True, default="")
+

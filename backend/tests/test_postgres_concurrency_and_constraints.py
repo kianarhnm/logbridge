@@ -237,7 +237,7 @@ def _build_otlp_gauge_protobuf(
 def test_postgres_unique_partial_unique_and_check_constraints_enforced_at_db_layer() -> None:
     """Bypass model .clean() via bulk_create to prove PostgreSQL enforces constraints natively."""
     _require_postgresql()
-    owner, org, owner_membership, service, env = _bootstrap_org_service_env(
+    owner, org, _, service, env = _bootstrap_org_service_env(
         email="pg-constraints@logbridge.dev",
         org_slug="pg-constraints",
     )
@@ -456,7 +456,7 @@ def test_postgres_transaction_rollback_and_protect_fk_and_tenant_isolation() -> 
         org_slug="pg-iso-a",
         service_name="Alpha API",
     )
-    owner_b, org_b, _, svc_b, env_b = _bootstrap_org_service_env(
+    _, org_b, _, svc_b, env_b = _bootstrap_org_service_env(
         email="pg-iso-b@logbridge.dev",
         org_slug="pg-iso-b",
         service_name="Beta API",

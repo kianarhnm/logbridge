@@ -9,7 +9,7 @@ import { LogBridgeLogo } from '../components/common/LogBridgeLogo';
 import { ThemeLangControls } from '../components/common/ThemeLangControls';
 import { useUiPreferences } from '../context/UiPreferencesContext';
 import { useAuthSession } from '../context/AuthSessionContext';
-import { usePlatformStore } from '../context/PlatformStoreContext';
+import { useResolvedExpert } from '../hooks/useResolvedWorkspace';
 import { StatusBadge, toneFromSeverity } from '../components/ui/StatusBadge';
 import {
   Activity,
@@ -34,20 +34,19 @@ import {
 
 export const ExpertLayout: React.FC = () => {
   const { t } = useUiPreferences();
-  const { currentAccount, logout } = useAuthSession();
-  const { experts } = usePlatformStore();
+  const { currentAccount, backendOrgs, workspaceMode, logout } = useAuthSession();
   const navigate = useNavigate();
   const location = useLocation();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [secondaryOpen, setSecondaryOpen] = useState(false);
 
-  const currentExpert = experts.find((e) => e.id === currentAccount?.expertProfileId) || experts[0];
+  const { expert: currentExpert, isDemoExpert } = useResolvedExpert();
 
   // 5 Focused Primary Expert Workspace Destinations
   const primaryItems = [
     { to: '/expert', icon: LayoutDashboard, label: t('نمای کلی', 'Overview'), end: true },
     { to: '/expert/opportunities', icon: Search, label: t('فرصت‌های باز', 'Opportunities') },
-    { to: '/expert/proposals', icon: Send, label: t('پروپوزال‌های من', 'My Proposals') },
+    { to: '/expert/proposals', icon: Send, label: t('پروپوزال‌های من', 'My Proposals'), tag: !isDemoExpert ? t('دمو', 'Demo') : undefined },
     {
       to: '/expert/projects',
       icon: FolderKanban,
@@ -63,14 +62,15 @@ export const ExpertLayout: React.FC = () => {
   ];
 
   // Secondary Expert Tools & Demo/Supporting Records
+  const demoOnlyTag = !isDemoExpert ? t('دمو', 'Demo') : undefined;
   const secondaryItems = [
     { to: '/expert/collaboration', icon: CheckSquare, label: t('اتاق همکاری فعال', 'Collaboration Room') },
-    { to: '/expert/messages', icon: MessageSquare, label: t('پیام‌ها و فایل‌ها', 'Messages & Files') },
+    { to: '/expert/messages', icon: MessageSquare, label: t('پیام‌ها و فایل‌ها', 'Messages & Files'), tag: demoOnlyTag },
     { to: '/expert/reports', icon: FileCheck2, label: t('گزارش‌های حل نهایی', 'Resolution Reports') },
-    { to: '/expert/skills', icon: Award, label: t('مهارت‌ها و تجربه', 'Skills & Experience') },
-    { to: '/expert/employment', icon: Briefcase, label: t('سوابق شغلی', 'Employment History') },
-    { to: '/expert/credentials', icon: ShieldIconFallback, label: t('مدارک و تایید هویت', 'Credentials') },
-    { to: '/expert/reviews', icon: Star, label: t('بازخورد سازمان‌ها', 'Activity & Reviews') },
+    { to: '/expert/skills', icon: Award, label: t('مهارت‌ها و تجربه', 'Skills & Experience'), tag: demoOnlyTag },
+    { to: '/expert/employment', icon: Briefcase, label: t('سوابق شغلی', 'Employment History'), tag: demoOnlyTag },
+    { to: '/expert/credentials', icon: ShieldIconFallback, label: t('مدارک و تایید هویت', 'Credentials'), tag: demoOnlyTag },
+    { to: '/expert/reviews', icon: Star, label: t('بازخورد سازمان‌ها', 'Activity & Reviews'), tag: demoOnlyTag },
     { to: '/expert/earnings', icon: DollarSign, label: t('سوابق مالی', 'Earnings'), tag: t('دمو', 'Demo') },
   ];
 
@@ -79,6 +79,28 @@ export const ExpertLayout: React.FC = () => {
       setSecondaryOpen(true);
     }
   }, [location.pathname]);
+
+  const orgDestination =
+    backendOrgs.length > 0
+      ? `/org/${backendOrgs[0].organization.slug}/overview`
+      : currentAccount && currentAccount.orgMemberships.length > 0
+      ? `/org/${currentAccount.orgMemberships[0].organizationSlug}/overview`
+      : null;
+
+  const modeBadge = !isDemoExpert
+    ? {
+        label: t('بکند زنده', 'Live Backend'),
+        classes: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
+      }
+    : workspaceMode === 'hybrid'
+    ? {
+        label: t('ترکیبی: دمو + API زنده', 'Hybrid: Demo + Live API'),
+        classes: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30',
+      }
+    : {
+        label: t('محیط دمو', 'Demo Sandbox'),
+        classes: 'bg-amber-500/12 text-amber-800 dark:text-amber-300 border-amber-500/30',
+      };
 
   const SidebarBody = (
     <div className="flex flex-col h-full">
@@ -133,15 +155,18 @@ export const ExpertLayout: React.FC = () => {
                     (item.matchPrefixes
                       ? item.matchPrefixes.some((p) => location.pathname.startsWith(p))
                       : false);
-                  return `flex items-center gap-2 px-2.5 py-2 rounded-xl text-xs font-semibold transition ${
+                  return `flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-xs font-semibold transition ${
                     active
                       ? 'bg-emerald-600 text-white shadow-xs'
                       : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]'
                   }`;
                 }}
               >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span className="truncate">{item.label}</span>
+                <div className="flex items-center gap-2 min-w-0">
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </div>
+                {item.tag && <span className="text-[10px] opacity-75">{item.tag}</span>}
               </NavLink>
             );
           })}
@@ -227,15 +252,18 @@ export const ExpertLayout: React.FC = () => {
               <Lock className="w-3 h-3 shrink-0" />
               <span>{t('مرز دسترسی: فقط شواهد پالایش‌شده', 'Sanitized Evidence Boundary')}</span>
             </span>
+            <span
+              className={`hidden sm:inline-flex items-center px-2 py-0.5 rounded-md border font-mono text-[10px] font-bold whitespace-nowrap ${modeBadge.classes}`}
+            >
+              {modeBadge.label}
+            </span>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {currentAccount && currentAccount.orgMemberships.length > 0 && (
+            {orgDestination && (
               <button
                 type="button"
-                onClick={() =>
-                  navigate(`/org/${currentAccount.orgMemberships[0].organizationSlug}/overview`)
-                }
+                onClick={() => navigate(orgDestination)}
                 className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-xs font-bold whitespace-nowrap hover:bg-emerald-500/20 transition cursor-pointer"
               >
                 <Activity className="w-3.5 h-3.5" />

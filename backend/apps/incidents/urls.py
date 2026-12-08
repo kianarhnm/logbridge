@@ -7,11 +7,16 @@ from apps.incidents.views import (
     IncidentAlertsView,
     IncidentAssignView,
     IncidentCloseView,
+    IncidentCorrelationDecisionView,
+    IncidentCorrelationDetailView,
+    IncidentCorrelationOverviewView,
+    IncidentCorrelationReevaluateView,
     IncidentDetailView,
     IncidentEvidenceView,
     IncidentInvestigateView,
     IncidentListCreateView,
     IncidentNotesCreateView,
+    IncidentReopenView,
     IncidentResolveView,
     IncidentSeverityView,
     IncidentTimelineView,
@@ -24,9 +29,29 @@ urlpatterns = [
         name="org-incident-list-create",
     ),
     path(
+        "incidents/correlation-overview/",
+        IncidentCorrelationOverviewView.as_view(),
+        name="org-incident-correlation-overview",
+    ),
+    path(
         "incidents/<uuid:incident_id>/",
         IncidentDetailView.as_view(),
         name="org-incident-detail",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/correlation/",
+        IncidentCorrelationDetailView.as_view(),
+        name="org-incident-correlation-detail",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/correlation/reevaluate/",
+        IncidentCorrelationReevaluateView.as_view(),
+        name="org-incident-correlation-reevaluate",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/correlation/decisions/",
+        IncidentCorrelationDecisionView.as_view(),
+        name="org-incident-correlation-decisions",
     ),
     path(
         "incidents/<uuid:incident_id>/timeline/",
@@ -77,5 +102,10 @@ urlpatterns = [
         "incidents/<uuid:incident_id>/close/",
         IncidentCloseView.as_view(),
         name="org-incident-close",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/reopen/",
+        IncidentReopenView.as_view(),
+        name="org-incident-reopen",
     ),
 ]

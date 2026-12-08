@@ -13,6 +13,11 @@ import { StatusBadge, toneFromSeverity } from '../../components/ui/StatusBadge';
 import { DataTable } from '../../components/ui/DataTable';
 import { DemoNotice } from '../../components/ui/DemoNotice';
 import { FilterBar } from '../../components/ui/FilterBar';
+import { DataModeToggle } from '../../components/common/LiveBackendControls';
+import {
+  LiveAdminAuditLogsPanel,
+  LiveAdminSupportSessionsPanel,
+} from '../../components/admin/LivePlatformGovernancePanels';
 import {
   BarChart3,
   CheckCircle2,
@@ -86,7 +91,12 @@ export const AdminRevenueAnalyticsPage: React.FC = () => {
 
 export const AdminAuditEventsPage: React.FC = () => {
   const { t } = useUiPreferences();
+  const { currentAccount, apiBearerToken } = useAuthSession();
   const { auditEvents } = usePlatformStore();
+  const isDemoAdminAccount = Boolean(currentAccount?.id && currentAccount.isPlatformAdmin);
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    apiBearerToken.trim() || !isDemoAdminAccount ? 'api' : 'demo'
+  );
   const [query, setQuery] = useState('');
   const [sevFilter, setSevFilter] = useState<'all' | 'info' | 'warning' | 'security'>('all');
 
@@ -106,9 +116,16 @@ export const AdminAuditEventsPage: React.FC = () => {
         title={t('رویدادهای امنیتی و گزارش ممیزی پلتفرم', 'Platform Security Events & Audit Log')}
         subtitle={t(
           'ثبت تغییرناپذیر اقدامات کلیدی: تایید یا ابطال پالایش شواهد، تغییر وضعیت متخصص، پذیرش پروپوزال و سشن‌های پشتیبانی.',
-          'Immutable demo audit trail capturing sanitization sign-offs, invalidations, expert verification transitions, and support access grants.'
+          'Immutable audit trail capturing sanitization sign-offs, invalidations, expert verification transitions, and support access grants.'
         )}
       />
+
+      <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+
+      {dataSourceMode === 'api' ? (
+        <LiveAdminAuditLogsPanel onSwitchToDemo={() => setDataSourceMode('demo')} />
+      ) : (
+        <>
 
       <FilterBar
         searchValue={query}
@@ -138,16 +155,22 @@ export const AdminAuditEventsPage: React.FC = () => {
           { key: 'target', header: t('هدف', 'Target'), render: (e) => <span className="font-mono text-[11px]">{e.target}</span> },
         ]}
       />
+        </>
+      )}
     </div>
   );
 };
 
 export const AdminSupportAccessPage: React.FC = () => {
   const { lang, t, pushToast } = useUiPreferences();
-  const { currentAccount } = useAuthSession();
+  const { currentAccount, apiBearerToken } = useAuthSession();
   const { organizations, supportSessions, requestSupportSession, toggleSupportSession } = usePlatformStore();
   const navigate = useNavigate();
 
+  const isDemoAdminAccount = Boolean(currentAccount?.id && currentAccount.isPlatformAdmin);
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    apiBearerToken.trim() || !isDemoAdminAccount ? 'api' : 'demo'
+  );
   const [orgId, setOrgId] = useState(organizations[0]?.id || 'org-ecom');
   const [reason, setReason] = useState('Investigate telemetry ingestion pipeline lag (Read-Only Support Scope)');
 
@@ -173,6 +196,13 @@ export const AdminSupportAccessPage: React.FC = () => {
           'Platform Admin access to any tenant Organization Console is blocked unless an active consented Support Session exists.'
         )}
       />
+
+      <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+
+      {dataSourceMode === 'api' ? (
+        <LiveAdminSupportSessionsPanel onSwitchToDemo={() => setDataSourceMode('demo')} />
+      ) : (
+        <>
 
       <form onSubmit={handleGrant} className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs items-end">
         <label className="space-y-1 block">
@@ -233,6 +263,8 @@ export const AdminSupportAccessPage: React.FC = () => {
           );
         })}
       </div>
+        </>
+      )}
     </div>
   );
 };

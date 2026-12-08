@@ -3,11 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
 import { useAuthSession } from '../../context/AuthSessionContext';
 import { usePlatformStore } from '../../context/PlatformStoreContext';
+import { useResolvedOrg } from '../../hooks/useResolvedWorkspace';
 import { rankExpertsForCase } from '../../services/expertService';
 import { SanitizedArtifact } from '../../types';
 import { PageHeader } from '../../components/ui/PageHeader';
@@ -15,6 +16,19 @@ import { StatusBadge, toneFromSeverity } from '../../components/ui/StatusBadge';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { DemoNotice } from '../../components/ui/DemoNotice';
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog';
+import { DataModeToggle, LiveBackendErrorGate } from '../../components/common/LiveBackendControls';
+import {
+  approveCollaborationEvidenceShare,
+  CollaborationApiError,
+  listCollaborationEvidenceShares,
+  listOrganizationCollaborations,
+  previewCollaborationEvidence,
+  type CollaborationRequestOrgDto,
+  type EvidenceCategory,
+  type EvidencePreviewDto,
+  type EvidenceShareSummaryDto,
+} from '../../services/collaborationApiService';
+import { getAuthorizationMe, type AuthorizationMeDto } from '../../services/incidentApiService';
 import {
   AlertTriangle,
   BookOpen,
@@ -23,6 +37,7 @@ import {
   FileCheck2,
   Lock,
   MessageSquare,
+  RefreshCw,
   Send,
   ShieldCheck,
   Sparkles,
@@ -61,11 +76,323 @@ const CollaborationSubNav: React.FC<{ orgSlug: string; active: 'sanitization' | 
   );
 };
 
+const EVIDENCE_CATEGORY_OPTIONS: Array<{ id: EvidenceCategory; labelEn: string; labelFa: string }> = [
+  { id: 'incident_summary', labelEn: 'Incident Summary', labelFa: 'خلاصه رخداد' },
+  { id: 'timeline_events', labelEn: 'Timeline Events', labelFa: 'خط زمانی رخداد' },
+  { id: 'alerts', labelEn: 'Correlated Alerts', labelFa: 'هشدارهای همبسته' },
+  { id: 'log_events', labelEn: 'Telemetry Logs', labelFa: 'لاگ‌های تله‌متری' },
+  { id: 'metric_series', labelEn: 'Metric Series', labelFa: 'سری‌های متریک' },
+  { id: 'service_health', labelEn: 'Service Health', labelFa: 'سلامت سرویس و وابستگی‌ها' },
+];
+
+const LiveOrgSanitizationWorkbench: React.FC<{
+  orgSlug: string;
+  onSwitchToDemo: () => void;
+}> = ({ orgSlug, onSwitchToDemo }) => {
+  const { lang, t, pushToast } = useUiPreferences();
+  const { apiBearerToken } = useAuthSession();
+
+  const clientOptions = useMemo(
+    () => ({ bearerToken: apiBearerToken.trim() || undefined }),
+    [apiBearerToken]
+  );
+
+  const [collabs, setCollabs] = useState<CollaborationRequestOrgDto[]>([]);
+  const [selectedCollabId, setSelectedCollabId] = useState('');
+  const [categories, setCategories] = useState<EvidenceCategory[]>([
+    'incident_summary',
+    'alerts',
+    'log_events',
+    'service_health',
+  ]);
+  const [preview, setPreview] = useState<EvidencePreviewDto | null>(null);
+  const [shares, setShares] = useState<EvidenceShareSummaryDto[]>([]);
+  const [authMe, setAuthMe] = useState<AuthorizationMeDto | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [previewing, setPreviewing] = useState(false);
+  const [approving, setApproving] = useState(false);
+  const [errorStatus, setErrorStatus] = useState<number | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const loadCollaborations = useCallback(async () => {
+    setLoading(true);
+    setErrorStatus(null);
+    setErrorMessage(null);
+    try {
+      const [list, meRes] = await Promise.all([
+        listOrganizationCollaborations(orgSlug, {}, clientOptions),
+        getAuthorizationMe(orgSlug, clientOptions).catch(() => null),
+      ]);
+      setCollabs(list);
+      setAuthMe(meRes);
+      if (list.length > 0) {
+        setSelectedCollabId((prev) => (list.some((c) => c.id === prev) ? prev : list[0].id));
+      }
+    } catch (err) {
+      if (err instanceof CollaborationApiError) {
+        setErrorStatus(err.status);
+        setErrorMessage(err.message);
+      } else {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [orgSlug, clientOptions]);
+
+  useEffect(() => {
+    void loadCollaborations();
+  }, [loadCollaborations]);
+
+  useEffect(() => {
+    if (!selectedCollabId) {
+      setShares([]);
+      setPreview(null);
+      return;
+    }
+    let cancelled = false;
+    setPreview(null);
+    listCollaborationEvidenceShares(orgSlug, selectedCollabId, clientOptions)
+      .then((res) => {
+        if (!cancelled) setShares(res);
+      })
+      .catch(() => {
+        if (!cancelled) setShares([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [orgSlug, selectedCollabId, clientOptions]);
+
+  if (errorMessage) {
+    return (
+      <LiveBackendErrorGate
+        errorStatus={errorStatus}
+        errorMessage={errorMessage}
+        onAuthenticated={loadCollaborations}
+        onRetry={loadCollaborations}
+        onSwitchToDemo={onSwitchToDemo}
+      />
+    );
+  }
+
+  const canApproveEvidence = authMe
+    ? authMe.is_owner ||
+      Boolean(
+        authMe.effective_permissions?.some((p) =>
+          ['collaboration.evidence.approve', 'collaboration.evidence.share', 'collaboration.manage'].includes(p)
+        )
+      )
+    : true;
+
+  const toggleCategory = (cat: EvidenceCategory) => {
+    setCategories((prev) =>
+      prev.includes(cat) ? prev.filter((item) => item !== cat) : [...prev, cat]
+    );
+  };
+
+  const handleRunPreview = async () => {
+    if (!selectedCollabId || categories.length === 0) return;
+    setPreviewing(true);
+    try {
+      const res = await previewCollaborationEvidence(
+        orgSlug,
+        selectedCollabId,
+        categories,
+        clientOptions
+      );
+      setPreview(res);
+      pushToast(t('پیش‌نمایش پالایش از بکند دریافت شد.', 'Backend sanitization preview generated.'), 'info');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setPreviewing(false);
+    }
+  };
+
+  const handleApproveAndShare = async () => {
+    if (!selectedCollabId || categories.length === 0) return;
+    setApproving(true);
+    try {
+      const created = await approveCollaborationEvidenceShare(
+        orgSlug,
+        selectedCollabId,
+        categories,
+        clientOptions
+      );
+      setShares((prev) => [created, ...prev]);
+      pushToast(
+        t(`اسنپ‌شات پالایش‌شده نسخه v${created.version} تایید و امضا شد.`, `Sanitized snapshot v${created.version} approved & persisted.`),
+        'success'
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setApproving(false);
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="p-6 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)]">
+        {t('در حال دریافت درخواست‌های همکاری برای پالایش...', 'Loading live collaborations for evidence sanitization...')}
+      </div>
+    );
+  }
+
+  if (collabs.length === 0) {
+    return (
+      <EmptyState
+        icon={ShieldCheck}
+        title={t('درخواست همکاری برای پالایش وجود ندارد', 'No Collaborations Ready for Sanitization')}
+        description={t(
+          'ابتدا یک درخواست همکاری از پرونده رخداد یا صفحه درخواست متخصصان بسازید تا پالایش شواهد بکند روی آن اجرا شود.',
+          'Create a collaboration request from an incident or Expert Requests first to preview and approve sanitized evidence snapshots.'
+        )}
+        action={
+          <Link
+            to={`/org/${orgSlug}/expert-requests`}
+            className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold"
+          >
+            {t('رفتن به درخواست متخصصان', 'Open Expert Requests')}
+          </Link>
+        }
+      />
+    );
+  }
+
+  const activeCollab = collabs.find((c) => c.id === selectedCollabId) || collabs[0];
+
+  return (
+    <div className="space-y-5">
+      <div className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="text-xs font-bold">{t('پرونده همکاری:', 'Collaboration:')}</label>
+          <select
+            value={selectedCollabId}
+            onChange={(e) => setSelectedCollabId(e.target.value)}
+            className="px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs font-bold"
+          >
+            {collabs.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.title} ({c.status})
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="flex items-center gap-2 flex-wrap">
+          <StatusBadge label={activeCollab.incident_severity.toUpperCase()} tone={toneFromSeverity(activeCollab.incident_severity)} />
+          <StatusBadge label={`${shares.length} ${t('نسخه تاییدشده', 'approved shares')}`} tone="info" mono />
+          <button
+            type="button"
+            onClick={() => void loadCollaborations()}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] text-xs font-bold cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+
+      <div className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-4">
+        <h3 className="text-xs font-extrabold">
+          {t('انتخاب دسته‌های شواهد برای پالایش خودکار بکند', 'Select Evidence Categories for Backend Redaction')}
+        </h3>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+          {EVIDENCE_CATEGORY_OPTIONS.map((cat) => (
+            <label
+              key={cat.id}
+              className="flex items-center gap-2 p-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] cursor-pointer"
+            >
+              <input
+                type="checkbox"
+                checked={categories.includes(cat.id)}
+                onChange={() => toggleCategory(cat.id)}
+              />
+              <span className="font-semibold">{lang === 'fa' ? cat.labelFa : cat.labelEn}</span>
+            </label>
+          ))}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={previewing || categories.length === 0}
+            onClick={() => void handleRunPreview()}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-neutral-900 dark:bg-emerald-600 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+          >
+            <Sparkles className="w-4 h-4" />
+            <span>{previewing ? t('در حال پالایش...', 'Redacting...') : t('پیش‌نمایش شواهد پالایش‌شده', 'Preview Sanitized Evidence')}</span>
+          </button>
+          {canApproveEvidence && (
+            <button
+              type="button"
+              disabled={approving || categories.length === 0}
+              onClick={() => void handleApproveAndShare()}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              <span>{approving ? t('در حال تایید...', 'Approving...') : t('تایید و انتشار اسنپ‌شات', 'Approve & Share Evidence Snapshot')}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {preview && (
+        <div className="p-5 rounded-2xl bg-[var(--bg-card)] border border-emerald-500/35 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-extrabold">{t('خروجی پالایش‌شده بکند', 'Backend Redacted Evidence Preview')}</h3>
+            <div className="flex flex-wrap items-center gap-2">
+              <StatusBadge label={`Redacted keys: ${preview.redaction_summary.redacted_key_count}`} tone="warning" mono />
+              <StatusBadge label={`Digest: ${preview.content_digest.slice(0, 14)}`} tone="neutral" mono />
+            </div>
+          </div>
+          {preview.redaction_summary.triggered_rules.length > 0 && (
+            <p className="text-[11px] font-mono text-[var(--text-secondary)]">
+              Triggered rules: {preview.redaction_summary.triggered_rules.join(', ')}
+            </p>
+          )}
+          <pre className="p-4 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono text-[11px] max-h-80 overflow-auto whitespace-pre-wrap">
+            {JSON.stringify(preview.shared_payload, null, 2)}
+          </pre>
+        </div>
+      )}
+
+      <div className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
+        <h3 className="text-sm font-extrabold">
+          {t('تاریخچه نسخه‌های تاییدشده اشتراک', 'Approved Evidence Share History')} ({shares.length})
+        </h3>
+        {shares.length === 0 ? (
+          <p className="text-xs text-[var(--text-muted)]">
+            {t('هنوز اسنپ‌شات تاییدشده‌ای برای این همکاری ثبت نشده است.', 'No approved evidence snapshots recorded yet.')}
+          </p>
+        ) : (
+          <div className="space-y-2 text-xs">
+            {shares.map((sh) => (
+              <div key={sh.id} className="p-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2">
+                <div className="space-y-0.5">
+                  <span className="font-mono font-bold text-emerald-600 dark:text-emerald-400">
+                    v{sh.version} · {sh.content_digest.slice(0, 16)}
+                  </span>
+                  <p className="text-[11px] text-[var(--text-secondary)]">
+                    Categories: {(sh.shared_scope?.categories || []).join(', ') || 'custom'} · Redacted keys: {sh.redaction_summary?.redacted_key_count ?? 0}
+                  </p>
+                </div>
+                <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                  {sh.approved_by_email || 'Reviewer'} · {sh.approved_at}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
 export const OrgSanitizationPage: React.FC = () => {
   const { orgSlug } = useParams<{ orgSlug: string }>();
   const [searchParams] = useSearchParams();
   const { lang, t, pushToast } = useUiPreferences();
-  const { currentAccount, can } = useAuthSession();
+  const { currentAccount, can, apiBearerToken } = useAuthSession();
   const {
     organizations,
     incidents,
@@ -76,7 +403,12 @@ export const OrgSanitizationPage: React.FC = () => {
   } = usePlatformStore();
   const navigate = useNavigate();
 
-  const org = organizations.find((o) => o.slug === orgSlug) || organizations[0];
+  const { org, isDemoOrg } = useResolvedOrg(orgSlug);
+  const effectiveOrgSlug = orgSlug || org.slug;
+  const matchesKnownDemoOrg = Boolean(orgSlug && organizations.some((o) => o.slug === orgSlug));
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    !matchesKnownDemoOrg || !isDemoOrg || apiBearerToken.trim() ? 'api' : 'demo'
+  );
   const orgIncidents = incidents.filter((i) => i.organizationId === org.id);
   const orgArtifacts = artifacts.filter((a) => a.organizationId === org.id);
 
@@ -150,7 +482,7 @@ export const OrgSanitizationPage: React.FC = () => {
         )}
         actions={
           <Link
-            to={`/org/${org.slug}/expert-requests`}
+            to={`/org/${effectiveOrgSlug}/expert-requests`}
             className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold"
           >
             {t('ارسال به درخواست متخصص →', 'Go to Expert Requests →')}
@@ -158,13 +490,30 @@ export const OrgSanitizationPage: React.FC = () => {
         }
       />
 
-      <CollaborationSubNav orgSlug={org.slug} active="sanitization" />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <CollaborationSubNav orgSlug={effectiveOrgSlug} active="sanitization" />
+        <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+      </div>
 
+      {dataSourceMode === 'api' ? (
+        <LiveOrgSanitizationWorkbench
+          orgSlug={effectiveOrgSlug}
+          onSwitchToDemo={() => setDataSourceMode('demo')}
+        />
+      ) : (
+        <>
       <DemoNotice
-        text={t(
-          'تشخیص الگوها بر پایه Regex دترمینستیک انجام می‌شود و جایگزین بازبینی انسانی سازمان پیش از تایید انتشار نیست.',
-          'Automated detection uses deterministic pattern matching as an assistive layer — final sign-off by an authorized Privacy Reviewer or Org Admin is strictly enforced.'
-        )}
+        text={
+          !isDemoOrg
+            ? t(
+                'شبیه‌ساز Regex پالایش در مرورگر اجرا می‌شود. برای مدیریت آرتیفکت‌های پالایش‌شده واقعی به حالت API زنده بکند برگردید.',
+                'This redaction workbench operates on browser sandbox evidence; switch to Live Backend API mode above to manage persisted sanitization artifacts.'
+              )
+            : t(
+                'تشخیص الگوها بر پایه Regex دترمینستیک انجام می‌شود و جایگزین بازبینی انسانی سازمان پیش از تایید انتشار نیست.',
+                'Automated detection uses deterministic pattern matching as an assistive layer — final sign-off by an authorized Privacy Reviewer or Org Admin is strictly enforced.'
+              )
+        }
       />
 
       {/* Incident & Artifact Selector */}
@@ -309,6 +658,8 @@ export const OrgSanitizationPage: React.FC = () => {
           )}
         </div>
       )}
+        </>
+      )}
     </div>
   );
 };
@@ -330,10 +681,11 @@ export const OrgExpertRequestsPage: React.FC = () => {
   } = usePlatformStore();
   const navigate = useNavigate();
 
+  const { org, isDemoOrg } = useResolvedOrg(orgSlug);
+  const matchesKnownDemoOrg = Boolean(orgSlug && organizations.some((o) => o.slug === orgSlug));
   const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
-    apiBearerToken.trim() ? 'api' : 'demo'
+    !matchesKnownDemoOrg || !isDemoOrg || apiBearerToken.trim() ? 'api' : 'demo'
   );
-  const org = organizations.find((o) => o.slug === orgSlug) || organizations[0];
   const orgIncidents = incidents.filter((i) => i.organizationId === org.id);
   const orgArtifacts = artifacts.filter((a) => a.organizationId === org.id);
   const orgRequests = expertRequests.filter((r) => r.organizationId === org.id);
@@ -644,10 +996,11 @@ export const OrgCollaborationPage: React.FC = () => {
   } = usePlatformStore();
   const navigate = useNavigate();
 
+  const { org, isDemoOrg } = useResolvedOrg(orgSlug);
+  const matchesKnownDemoOrg = Boolean(orgSlug && organizations.some((o) => o.slug === orgSlug));
   const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
-    apiBearerToken.trim() ? 'api' : 'demo'
+    !matchesKnownDemoOrg || !isDemoOrg || apiBearerToken.trim() ? 'api' : 'demo'
   );
-  const org = organizations.find((o) => o.slug === orgSlug) || organizations[0];
   const orgProjects = projects.filter((p) => p.organizationId === org.id);
   const activeProj = orgProjects.find((p) => p.id === projectId) || orgProjects[0];
 

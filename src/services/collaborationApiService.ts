@@ -4,7 +4,7 @@
  */
 
 import type { IncidentClientOptions } from './incidentApiService';
-import { fetchCsrfToken } from './incidentApiService';
+import { executeApiRequest, extractApiErrorMessage } from './authApiService';
 
 export type ExpertAvailabilityStatus = 'available' | 'busy' | 'unavailable';
 
@@ -135,6 +135,9 @@ export interface CollaborationRequestOrgDto {
   environment_slug: string | null;
   title: string;
   problem_description: string;
+  is_open_marketplace?: boolean;
+  published_to_marketplace_at?: string | null;
+  budget_summary?: string;
   status: CollaborationRequestStatus;
   required_skills: SkillDto[];
   selected_expert: ExpertDiscoveryDto | null;
@@ -156,6 +159,7 @@ export interface CollaborationRequestOrgDto {
   resolution_review_comment: string;
   active_grant: CollaborationAccessGrantDto | null;
   active_evidence_share: EvidenceShareSummaryDto | null;
+  proposal_count?: number;
   created_at: string;
   updated_at: string;
 }
@@ -172,6 +176,9 @@ export interface ExpertCollaborationDto {
   environment_type: string | null;
   title: string;
   problem_description: string;
+  is_open_marketplace?: boolean;
+  published_to_marketplace_at?: string | null;
+  budget_summary?: string;
   status: CollaborationRequestStatus;
   required_skills: SkillDto[];
   invited_at: string | null;
@@ -189,6 +196,60 @@ export interface ExpertCollaborationDto {
   grant: CollaborationAccessGrantDto | null;
   active_evidence_summary: EvidenceShareSummaryDto | null;
   created_at: string;
+}
+
+export type ProposalStatus = 'submitted' | 'accepted' | 'declined' | 'withdrawn';
+
+export interface CollaborationProposalOrgDto {
+  id: string;
+  collaboration_request_id: string;
+  expert: ExpertDiscoveryDto;
+  proposed_rate: string;
+  estimated_hours: string;
+  cover_note: string;
+  proposed_approach: string;
+  status: ProposalStatus;
+  reviewed_at: string | null;
+  reviewed_by_email: string | null;
+  review_comment: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MarketplaceOpportunityDto {
+  id: string;
+  organization_name: string;
+  incident_severity: string;
+  monitoring_module: string;
+  service_name: string;
+  environment_type: string | null;
+  title: string;
+  problem_description: string;
+  budget_summary: string;
+  required_skills: SkillDto[];
+  published_to_marketplace_at: string | null;
+  invitation_expires_at: string | null;
+  active_evidence_summary: EvidenceShareSummaryDto | null;
+  submitted_proposal_count: number;
+}
+
+export interface ExpertProposalOwnDto {
+  id: string;
+  collaboration_request_id: string;
+  organization_name: string;
+  collaboration_title: string;
+  collaboration_status: string;
+  incident_severity: string;
+  service_name: string;
+  proposed_rate: string;
+  estimated_hours: string;
+  cover_note: string;
+  proposed_approach: string;
+  status: ProposalStatus;
+  reviewed_at: string | null;
+  review_comment: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface CollaborationMessageDto {
@@ -246,23 +307,6 @@ export class CollaborationApiError extends Error {
   }
 }
 
-function normalizeBaseUrl(baseUrl?: string): string {
-  if (!baseUrl) return '';
-  return baseUrl.trim().replace(/\/+$/, '');
-}
-
-function readCookieValue(name: string): string {
-  if (typeof document === 'undefined' || !document.cookie) return '';
-  const prefix = `${name}=`;
-  for (const part of document.cookie.split(';')) {
-    const trimmed = part.trim();
-    if (trimmed.startsWith(prefix)) {
-      return decodeURIComponent(trimmed.slice(prefix.length));
-    }
-  }
-  return '';
-}
-
 function buildQuery(
   params: Record<string, string | number | boolean | undefined | null>
 ): string {
@@ -276,81 +320,17 @@ function buildQuery(
   return encoded ? `?${encoded}` : '';
 }
 
-function extractErrorMessage(status: number, payload: unknown): string {
-  if (typeof payload === 'string' && payload.trim()) {
-    return payload.trim();
-  }
-  if (payload && typeof payload === 'object') {
-    const obj = payload as Record<string, unknown>;
-    if (typeof obj.detail === 'string' && obj.detail.trim()) {
-      return obj.detail.trim();
-    }
-    const messages: string[] = [];
-    for (const [key, val] of Object.entries(obj)) {
-      if (Array.isArray(val) && val.length > 0) {
-        messages.push(`${key}: ${val.map(String).join(', ')}`);
-      } else if (typeof val === 'string' && val.trim()) {
-        messages.push(`${key}: ${val.trim()}`);
-      }
-    }
-    if (messages.length > 0) {
-      return messages.join(' | ');
-    }
-  }
-  return `HTTP ${status}`;
-}
-
 async function requestJson<T>(
   path: string,
   options: IncidentClientOptions = {},
   init: RequestInit = {}
 ): Promise<T> {
-  const base = normalizeBaseUrl(options.apiBaseUrl);
-  const url = `${base}${path}`;
-  const method = (init.method || 'GET').toUpperCase();
-  const headers = new Headers(init.headers);
-  if (!headers.has('Accept')) {
-    headers.set('Accept', 'application/json');
-  }
-  if (init.body && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
-  }
-  if (options.bearerToken && options.bearerToken.trim()) {
-    headers.set('Authorization', `Bearer ${options.bearerToken.trim()}`);
-  } else if (method !== 'GET' && method !== 'HEAD' && !headers.has('X-CSRFToken')) {
-    let csrf = readCookieValue('csrftoken');
-    if (!csrf) {
-      try {
-        csrf = await fetchCsrfToken(options);
-      } catch {
-        csrf = '';
-      }
-    }
-    if (csrf) {
-      headers.set('X-CSRFToken', csrf);
-    }
-  }
-
-  const response = await fetch(url, {
-    credentials: 'include',
-    ...init,
-    headers,
-  });
-
-  const text = await response.text();
-  let parsed: unknown = null;
-  if (text) {
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = text;
-    }
-  }
+  const { response, parsed } = await executeApiRequest(path, options, init);
 
   if (!response.ok) {
     throw new CollaborationApiError(
       response.status,
-      extractErrorMessage(response.status, parsed),
+      extractApiErrorMessage(response.status, parsed),
       parsed
     );
   }
@@ -862,4 +842,144 @@ export async function submitExpertResolution(
     }
   );
   return data.collaboration;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3.1 — Expert Marketplace & Proposal Workflow Endpoints
+// ---------------------------------------------------------------------------
+
+export async function publishCollaborationToMarketplace(
+  orgSlug: string,
+  collabId: string,
+  payload: { budget_summary?: string; invitation_expires_hours?: number } = {},
+  options: IncidentClientOptions = {}
+): Promise<CollaborationRequestOrgDto> {
+  const data = await requestJson<{ collaboration: CollaborationRequestOrgDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/collaborations/${encodeURIComponent(collabId)}/publish-marketplace/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.collaboration;
+}
+
+export async function listCollaborationProposals(
+  orgSlug: string,
+  collabId: string,
+  options: IncidentClientOptions = {}
+): Promise<CollaborationProposalOrgDto[]> {
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/collaborations/${encodeURIComponent(collabId)}/proposals/`,
+    options
+  );
+  return extractResults<CollaborationProposalOrgDto>(data);
+}
+
+export async function acceptCollaborationProposal(
+  orgSlug: string,
+  collabId: string,
+  proposalId: string,
+  payload: { comment?: string; grant_duration_hours?: number } = {},
+  options: IncidentClientOptions = {}
+): Promise<{
+  collaboration: CollaborationRequestOrgDto;
+  proposal: CollaborationProposalOrgDto;
+  grant: CollaborationAccessGrantDto;
+}> {
+  return requestJson<{
+    collaboration: CollaborationRequestOrgDto;
+    proposal: CollaborationProposalOrgDto;
+    grant: CollaborationAccessGrantDto;
+  }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/collaborations/${encodeURIComponent(collabId)}/proposals/${encodeURIComponent(proposalId)}/accept/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function declineCollaborationProposal(
+  orgSlug: string,
+  collabId: string,
+  proposalId: string,
+  comment = '',
+  options: IncidentClientOptions = {}
+): Promise<CollaborationProposalOrgDto> {
+  const data = await requestJson<{ proposal: CollaborationProposalOrgDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/collaborations/${encodeURIComponent(collabId)}/proposals/${encodeURIComponent(proposalId)}/decline/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify({ comment }),
+    }
+  );
+  return data.proposal;
+}
+
+export async function listExpertOpportunities(
+  filters: { module?: string; skill?: string; search?: string } = {},
+  options: IncidentClientOptions = {}
+): Promise<MarketplaceOpportunityDto[]> {
+  const query = buildQuery(filters);
+  const data = await requestJson<unknown>(`/api/v1/expert/opportunities/${query}`, options);
+  return extractResults<MarketplaceOpportunityDto>(data);
+}
+
+export async function getExpertOpportunityDetail(
+  collabId: string,
+  options: IncidentClientOptions = {}
+): Promise<{
+  opportunity: MarketplaceOpportunityDto;
+  evidence_share: EvidenceShareDetailDto;
+  own_proposal: ExpertProposalOwnDto | null;
+}> {
+  return requestJson<{
+    opportunity: MarketplaceOpportunityDto;
+    evidence_share: EvidenceShareDetailDto;
+    own_proposal: ExpertProposalOwnDto | null;
+  }>(`/api/v1/expert/opportunities/${encodeURIComponent(collabId)}/`, options);
+}
+
+export async function submitExpertOpportunityProposal(
+  collabId: string,
+  payload: {
+    proposed_rate?: string;
+    estimated_hours?: string;
+    cover_note: string;
+    proposed_approach: string;
+  },
+  options: IncidentClientOptions = {}
+): Promise<ExpertProposalOwnDto> {
+  const data = await requestJson<{ proposal: ExpertProposalOwnDto }>(
+    `/api/v1/expert/opportunities/${encodeURIComponent(collabId)}/proposals/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.proposal;
+}
+
+export async function listOwnExpertProposals(
+  options: IncidentClientOptions = {}
+): Promise<ExpertProposalOwnDto[]> {
+  const data = await requestJson<unknown>('/api/v1/expert/proposals/', options);
+  return extractResults<ExpertProposalOwnDto>(data);
+}
+
+export async function withdrawExpertProposal(
+  proposalId: string,
+  options: IncidentClientOptions = {}
+): Promise<ExpertProposalOwnDto> {
+  const data = await requestJson<{ proposal: ExpertProposalOwnDto }>(
+    `/api/v1/expert/proposals/${encodeURIComponent(proposalId)}/withdraw/`,
+    options,
+    { method: 'POST', body: JSON.stringify({}) }
+  );
+  return data.proposal;
 }

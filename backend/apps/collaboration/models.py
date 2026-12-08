@@ -217,6 +217,9 @@ class CollaborationRequest(UUIDTimestampedModel):
     )
     title = models.CharField(max_length=200)
     problem_description = models.TextField()
+    is_open_marketplace = models.BooleanField(default=False, db_index=True)
+    published_to_marketplace_at = models.DateTimeField(null=True, blank=True)
+    budget_summary = models.CharField(max_length=120, blank=True, default="")
     status = models.CharField(
         max_length=24,
         choices=Status.choices,
@@ -375,12 +378,21 @@ class CollaborationRequest(UUIDTimestampedModel):
                 )
 
         if (
-            self.status in {self.Status.REQUESTED, self.Status.ACCEPTED, self.Status.ACTIVE}
+            self.status in {self.Status.ACCEPTED, self.Status.ACTIVE}
             and self.selected_expert_id is None
         ):
             raise ValidationError(
-                {"selected_expert": "An expert must be selected before sending or activating a collaboration."}
+                {"selected_expert": "An expert must be selected before accepting or activating a collaboration."}
             )
+        if (
+            self.status == self.Status.REQUESTED
+            and not self.is_open_marketplace
+            and self.selected_expert_id is None
+        ):
+            raise ValidationError(
+                {"selected_expert": "An expert must be selected before sending a collaboration invitation."}
+            )
+        self.budget_summary = (self.budget_summary or "").strip()
 
         for field_name, membership, user_id in (
             ("requested_by_membership", self.requested_by_membership, self.requested_by_id),
@@ -397,6 +409,7 @@ class CollaborationRequest(UUIDTimestampedModel):
         for text_field, val in (
             ("title", self.title),
             ("problem_description", self.problem_description),
+            ("budget_summary", self.budget_summary),
             ("proposed_resolution_summary", self.proposed_resolution_summary),
             ("proposed_root_cause", self.proposed_root_cause),
             ("proposed_remediation_steps", self.proposed_remediation_steps),
@@ -1010,3 +1023,138 @@ class KnowledgeArticle(UUIDTimestampedModel):
 
     def __str__(self) -> str:
         return f"KB({self.title} [{self.visibility}/{self.status}])"
+
+
+class CollaborationProposal(UUIDTimestampedModel):
+    """Expert proposal submitted against an open-marketplace CollaborationRequest."""
+
+    class Status(models.TextChoices):
+        SUBMITTED = "submitted", "Submitted"
+        ACCEPTED = "accepted", "Accepted"
+        DECLINED = "declined", "Declined"
+        WITHDRAWN = "withdrawn", "Withdrawn"
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="collaboration_proposals",
+    )
+    collaboration_request = models.ForeignKey(
+        CollaborationRequest,
+        on_delete=models.PROTECT,
+        related_name="proposals",
+    )
+    expert = models.ForeignKey(
+        ExpertProfile,
+        on_delete=models.PROTECT,
+        related_name="proposals",
+    )
+    proposed_rate = models.CharField(max_length=80, blank=True, default="")
+    estimated_hours = models.CharField(max_length=60, blank=True, default="")
+    cover_note = models.TextField()
+    proposed_approach = models.TextField()
+    status = models.CharField(
+        max_length=24,
+        choices=Status.choices,
+        default=Status.SUBMITTED,
+        db_index=True,
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="reviewed_collaboration_proposals",
+    )
+    reviewed_by_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="reviewed_collaboration_proposals",
+    )
+    review_comment = models.CharField(max_length=500, blank=True, default="")
+
+    class Meta:
+        db_table = "collaboration_proposal"
+        ordering = ["-created_at"]
+        verbose_name = "Collaboration Proposal"
+        verbose_name_plural = "Collaboration Proposals"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(status__in=["submitted", "accepted", "declined", "withdrawn"]),
+                name="chk_collab_prop_valid_status",
+            ),
+            models.UniqueConstraint(
+                fields=["collaboration_request", "expert"],
+                condition=Q(status="submitted"),
+                name="uniq_active_collab_proposal_req_exp",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["collaboration_request", "status", "-created_at"],
+                name="idx_collab_prop_req_st_ts",
+            ),
+            models.Index(
+                fields=["expert", "status", "-created_at"],
+                name="idx_collab_prop_exp_st_ts",
+            ),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        self.proposed_rate = (self.proposed_rate or "").strip()
+        self.estimated_hours = (self.estimated_hours or "").strip()
+        self.cover_note = (self.cover_note or "").strip()
+        self.proposed_approach = (self.proposed_approach or "").strip()
+        self.review_comment = (self.review_comment or "").strip()
+
+        if not self.cover_note:
+            raise ValidationError({"cover_note": "Cover note cannot be blank."})
+        if not self.proposed_approach:
+            raise ValidationError({"proposed_approach": "Proposed approach cannot be blank."})
+        if self.status not in self.Status.values:
+            raise ValidationError({"status": f"Unsupported proposal status '{self.status}'."})
+        if (
+            self.collaboration_request_id is not None
+            and self.organization_id != self.collaboration_request.organization_id
+        ):
+            raise ValidationError(
+                {"collaboration_request": "Proposal organization must match collaboration request."}
+            )
+        if self.reviewed_by_membership_id is not None:
+            if self.reviewed_by_membership.organization_id != self.organization_id:
+                raise ValidationError(
+                    {"reviewed_by_membership": "Reviewer membership must belong to the same organization."}
+                )
+            if self.reviewed_by_id is not None and self.reviewed_by_membership.user_id != self.reviewed_by_id:
+                raise ValidationError(
+                    {"reviewed_by_membership": "Reviewer membership must belong to reviewed_by user."}
+                )
+
+        for text_field, val in (
+            ("proposed_rate", self.proposed_rate),
+            ("estimated_hours", self.estimated_hours),
+            ("cover_note", self.cover_note),
+            ("proposed_approach", self.proposed_approach),
+            ("review_comment", self.review_comment),
+        ):
+            hits = [
+                h
+                for h in find_unsafe_patterns(val or "")
+                if h in {"private_key_block", "connection_uri", "bearer_token", "known_api_token", "secret_assignment"}
+            ]
+            if hits:
+                raise ValidationError(
+                    {text_field: f"Sensitive credential/secret pattern detected ({', '.join(hits)})."}
+                )
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return f"CollabProposal({self.collaboration_request_id} <- {self.expert_id} [{self.status}])"
+

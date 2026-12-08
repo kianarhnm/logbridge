@@ -8,6 +8,15 @@ import type {
   MetricPointDto,
   MetricSeriesDto,
 } from './otelApiService';
+import type { DependencyImpactAnalysisDto } from './dependencyApiService';
+import {
+  executeApiRequest,
+  extractApiErrorMessage,
+  fetchCsrfToken,
+  loginWithBackendCredentials,
+  logoutBackendSession,
+  type BackendLoginResponseDto,
+} from './authApiService';
 
 export type IncidentStatus =
   | 'open'
@@ -31,7 +40,9 @@ export type IncidentTimelineEventType =
   | 'assignment_changed'
   | 'note_added'
   | 'resolved'
-  | 'closed';
+  | 'closed'
+  | 'correlation_updated'
+  | 'root_cause_decision';
 
 export interface IncidentDto {
   id: string;
@@ -181,6 +192,8 @@ export interface IncidentServiceHealthDto {
       service_slug: string;
       lifecycle_status: string;
       dependency_type: string;
+      protocol?: string;
+      source_mode?: string;
     }>;
     depended_on_by: Array<{
       service_id: string;
@@ -188,8 +201,11 @@ export interface IncidentServiceHealthDto {
       service_slug: string;
       lifecycle_status: string;
       dependency_type: string;
+      protocol?: string;
+      source_mode?: string;
     }>;
   };
+  dependency_impact?: DependencyImpactAnalysisDto;
 }
 
 export interface IncidentEvidenceResponseDto {
@@ -286,11 +302,6 @@ export function isUuid(value?: string | null): boolean {
   return UUID_REGEX.test(value.trim());
 }
 
-function normalizeBaseUrl(baseUrl?: string): string {
-  if (!baseUrl) return '';
-  return baseUrl.trim().replace(/\/+$/, '');
-}
-
 function buildQuery(
   params: Record<string, string | number | boolean | undefined | null>
 ): string {
@@ -304,68 +315,17 @@ function buildQuery(
   return encoded ? `?${encoded}` : '';
 }
 
-function extractErrorMessage(status: number, payload: unknown): string {
-  if (typeof payload === 'string' && payload.trim()) {
-    return payload.trim();
-  }
-  if (payload && typeof payload === 'object') {
-    const obj = payload as Record<string, unknown>;
-    if (typeof obj.detail === 'string' && obj.detail.trim()) {
-      return obj.detail.trim();
-    }
-    const messages: string[] = [];
-    for (const [key, val] of Object.entries(obj)) {
-      if (Array.isArray(val) && val.length > 0) {
-        messages.push(`${key}: ${val.map(String).join(', ')}`);
-      } else if (typeof val === 'string' && val.trim()) {
-        messages.push(`${key}: ${val.trim()}`);
-      }
-    }
-    if (messages.length > 0) {
-      return messages.join(' | ');
-    }
-  }
-  return `HTTP ${status}`;
-}
-
 async function requestJson<T>(
   path: string,
   options: IncidentClientOptions = {},
   init: RequestInit = {}
 ): Promise<T> {
-  const base = normalizeBaseUrl(options.apiBaseUrl);
-  const url = `${base}${path}`;
-  const headers = new Headers(init.headers);
-  if (!headers.has('Accept')) {
-    headers.set('Accept', 'application/json');
-  }
-  if (init.body && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
-  }
-  if (options.bearerToken && options.bearerToken.trim()) {
-    headers.set('Authorization', `Bearer ${options.bearerToken.trim()}`);
-  }
-
-  const response = await fetch(url, {
-    credentials: 'include',
-    ...init,
-    headers,
-  });
-
-  const text = await response.text();
-  let parsed: unknown = null;
-  if (text) {
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = text;
-    }
-  }
+  const { response, parsed } = await executeApiRequest(path, options, init);
 
   if (!response.ok) {
     throw new IncidentApiError(
       response.status,
-      extractErrorMessage(response.status, parsed),
+      extractApiErrorMessage(response.status, parsed),
       parsed
     );
   }
@@ -535,6 +495,26 @@ export async function closeIncident(
   return data.incident;
 }
 
+export async function reopenIncident(
+  orgSlug: string,
+  incidentId: string,
+  payload: { reason: string; target_status?: 'open' | 'investigating' },
+  options: IncidentClientOptions = {}
+): Promise<IncidentDto> {
+  const data = await requestJson<{ incident: IncidentDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/reopen/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        reason: payload.reason.trim(),
+        target_status: payload.target_status || 'open',
+      }),
+    }
+  );
+  return data.incident;
+}
+
 export async function assignIncident(
   orgSlug: string,
   incidentId: string,
@@ -636,73 +616,12 @@ export async function listOrganizationMembers(
   return extractResults<OrgMemberSummaryDto>(data);
 }
 
-export interface BackendLoginResponseDto {
-  access: string;
-  token_type: string;
-  expires_in: number;
-  user: {
-    id: string;
-    email: string;
-    account_status: string;
-    is_email_verified: boolean;
-  };
-}
-
-function readCookieValue(name: string): string {
-  if (typeof document === 'undefined' || !document.cookie) return '';
-  const prefix = `${name}=`;
-  for (const part of document.cookie.split(';')) {
-    const trimmed = part.trim();
-    if (trimmed.startsWith(prefix)) {
-      return decodeURIComponent(trimmed.slice(prefix.length));
-    }
-  }
-  return '';
-}
-
-export async function fetchCsrfToken(
-  options: IncidentClientOptions = {}
-): Promise<string> {
-  const data = await requestJson<{ csrfToken?: string }>(
-    '/api/v1/auth/csrf/',
-    options,
-    { method: 'GET' }
-  );
-  return (data?.csrfToken || readCookieValue('csrftoken') || '').trim();
-}
-
-export async function loginWithBackendCredentials(
-  credentials: { email: string; password: string },
-  options: IncidentClientOptions = {}
-): Promise<BackendLoginResponseDto> {
-  const csrfToken = await fetchCsrfToken(options);
-  return requestJson<BackendLoginResponseDto>(
-    '/api/v1/auth/login/',
-    options,
-    {
-      method: 'POST',
-      headers: csrfToken ? { 'X-CSRFToken': csrfToken } : undefined,
-      body: JSON.stringify({
-        email: credentials.email.trim(),
-        password: credentials.password,
-      }),
-    }
-  );
-}
-
-export async function logoutBackendSession(
-  options: IncidentClientOptions = {}
-): Promise<void> {
-  const csrfToken = await fetchCsrfToken(options);
-  await requestJson<{ detail: string }>(
-    '/api/v1/auth/logout/',
-    options,
-    {
-      method: 'POST',
-      headers: csrfToken ? { 'X-CSRFToken': csrfToken } : undefined,
-    }
-  );
-}
+export {
+  fetchCsrfToken,
+  loginWithBackendCredentials,
+  logoutBackendSession,
+  type BackendLoginResponseDto,
+};
 
 export async function getAuthorizationMe(
   orgSlug: string,
@@ -721,4 +640,352 @@ export async function getAuthorizationMe(
     is_owner: Boolean(data.is_owner),
     effective_permissions: data.effective_permissions,
   };
+}
+
+export type CorrelationConfidenceLevel = 'low' | 'medium' | 'high' | 'insufficient';
+
+export type RootCauseCandidateClassification =
+  | 'potential_cause'
+  | 'confirmed_root_cause'
+  | 'rejected_by_operator';
+
+export type CorrelationDecisionTargetType =
+  | 'root_cause_candidate'
+  | 'correlation_link'
+  | 'duplicate_incident';
+
+export type CorrelationDecisionType =
+  | 'confirmed'
+  | 'rejected'
+  | 'accepted'
+  | 'dismissed';
+
+export interface IncidentCorrelationLinkDto {
+  id: string;
+  link_category: string;
+  relationship_direction: 'upstream' | 'downstream' | 'same_service' | 'peer' | 'duplicate';
+  correlation_rule_key: string;
+  correlation_score: number;
+  confidence_level: CorrelationConfidenceLevel;
+  evidence_classification: string;
+  status: 'active' | 'accepted' | 'rejected' | 'superseded';
+  evidence_summary: {
+    rule_key?: string;
+    window_minutes?: number;
+    time_delta_seconds?: number;
+    environment_match?: string;
+    topology_path?: Array<{ service_id: string; service_name: string; service_slug: string }>;
+    shared_trace_ids?: string[];
+    supporting_evidence?: string[];
+    contradicting_evidence?: string[];
+    alert_severity?: string;
+    alert_occurrence_count?: number;
+    related_incident_status?: string;
+    related_incident_severity?: string;
+  };
+  detected_at: string;
+  last_evaluated_at: string;
+  evaluation_version: number;
+  related_alert: {
+    id: string;
+    title: string;
+    severity: string;
+    status: string;
+    service_id: string;
+    service_name: string;
+    service_slug: string;
+    environment_id: string | null;
+    environment_slug: string | null;
+    first_detected_at: string;
+    last_detected_at: string;
+    occurrence_count: number;
+  } | null;
+  related_incident: {
+    id: string;
+    title: string;
+    severity: string;
+    status: string;
+    service_id: string;
+    service_name: string;
+    service_slug: string;
+    environment_id: string | null;
+    environment_slug: string | null;
+    first_detected_at: string;
+  } | null;
+}
+
+export interface RootCauseCandidateDto {
+  service_id: string;
+  service_name: string;
+  service_slug: string;
+  service_type: string;
+  criticality: string;
+  observed_health_status: string;
+  score: number;
+  confidence_level: CorrelationConfidenceLevel;
+  classification: RootCauseCandidateClassification;
+  operator_decision: CorrelationDecisionType | null;
+  operator_decision_by: string | null;
+  operator_decision_at: string | null;
+  operator_decision_reason: string;
+  confidence_explanation: string;
+  supporting_evidence: string[];
+  contradicting_evidence: string[];
+  related_alert_ids: string[];
+  related_incident_ids: string[];
+  affected_downstream_services: Array<{
+    service_id: string;
+    service_name: string;
+    service_slug: string;
+    hop_distance: number;
+    impact_type: 'direct' | 'indirect';
+    observed_health_status: string;
+    has_window_fault: boolean;
+  }>;
+  topology_paths: Array<Array<{ service_id: string; service_name: string; service_slug: string }>>;
+}
+
+export interface DuplicateIncidentCandidateDto {
+  incident_id: string;
+  title: string;
+  status: string;
+  severity: string;
+  service_id: string;
+  service_name: string;
+  environment_id: string | null;
+  environment_slug: string | null;
+  score: number;
+  confidence_level: CorrelationConfidenceLevel;
+  reasons: string[];
+  operator_decision: CorrelationDecisionType | null;
+}
+
+export interface AffectedSloImpactDto {
+  slo_id: string;
+  name: string;
+  service_id: string;
+  service_name: string;
+  service_slug: string;
+  environment_id: string | null;
+  environment_slug: string | null;
+  sli_type: string;
+  target_pct: number;
+  impact_type: 'direct' | 'upstream_dependency' | 'indirect_dependency';
+  current_data_status: string;
+  current_sli_value: number | null;
+  remaining_budget_share_pct: number | null;
+  burn_rate: number | null;
+}
+
+export interface IncidentRcaAssessmentSummaryDto {
+  id: string;
+  assessment_version: number;
+  trigger_reason: string;
+  window_minutes: number;
+  top_candidate_service_id: string | null;
+  top_candidate_service_name: string | null;
+  top_confidence_score: number | null;
+  top_confidence_level: CorrelationConfidenceLevel;
+  is_latest: boolean;
+  evaluated_by_email: string | null;
+  evaluated_at: string;
+}
+
+export interface IncidentCorrelationDecisionDto {
+  id: string;
+  target_type: CorrelationDecisionTargetType;
+  decision: CorrelationDecisionType;
+  candidate_service_id: string | null;
+  candidate_service_name: string | null;
+  correlation_link_id: string | null;
+  related_incident_id: string | null;
+  related_incident_title: string | null;
+  reason: string;
+  evidence_snapshot: Record<string, unknown>;
+  decided_by_email: string;
+  decided_at: string;
+}
+
+export interface IncidentCorrelationResponseDto {
+  incident_id: string;
+  assessment: IncidentRcaAssessmentSummaryDto;
+  window_minutes: number;
+  window_start: string;
+  window_end: string;
+  focal_service: {
+    service_id: string;
+    service_name: string;
+    service_slug: string;
+    observed_health_status: string;
+  } | null;
+  observed_facts: Array<{
+    fact_type: string;
+    alert_id?: string;
+    service_id: string;
+    service_name: string;
+    environment_id: string | null;
+    timestamp: string;
+    summary: string;
+  }>;
+  inferred_relationships: Array<{
+    relationship_type: string;
+    from_service: string;
+    to_service: string;
+    hop_distance: number;
+    dependency_type: string;
+    protocol: string;
+    path: Array<{ service_id: string; service_name: string; service_slug: string }>;
+  }>;
+  candidates: RootCauseCandidateDto[];
+  confirmed_root_cause: RootCauseCandidateDto | null;
+  system_top_candidate_service_id: string | null;
+  evidence_shift_detected: boolean;
+  duplicate_incident_candidates: DuplicateIncidentCandidateDto[];
+  affected_slos: AffectedSloImpactDto[];
+  telemetry_gaps: string[];
+  correlation_links: IncidentCorrelationLinkDto[];
+  assessment_history: IncidentRcaAssessmentSummaryDto[];
+  operator_decisions: IncidentCorrelationDecisionDto[];
+}
+
+export interface OrganizationCorrelationOverviewDto {
+  window_minutes: number;
+  summary: {
+    total_incidents: number;
+    incidents_with_confirmed_root_cause: number;
+    duplicate_cluster_count: number;
+    cascade_cluster_count: number;
+    top_suspected_services: Array<{
+      service_id: string;
+      service_name: string;
+      service_slug: string;
+      incident_count: number;
+      confirmed_count: number;
+    }>;
+  };
+  duplicate_clusters: Array<{
+    primary_incident_id: string;
+    primary_incident_title: string;
+    duplicate_incident_id: string;
+    duplicate_incident_title: string;
+    service_id: string;
+    service_name: string;
+    score: number;
+    confidence_level: CorrelationConfidenceLevel;
+    reasons: string[];
+  }>;
+  cascade_clusters: Array<{
+    incident_id: string;
+    incident_title: string;
+    incident_service_id: string;
+    incident_service_name: string;
+    suspected_root_cause_service_id: string;
+    suspected_root_cause_service_name: string;
+    score: number;
+    confidence_level: CorrelationConfidenceLevel;
+    classification: RootCauseCandidateClassification;
+  }>;
+  incident_assessments: Array<{
+    incident_id: string;
+    title: string;
+    status: string;
+    severity: string;
+    service_id: string;
+    service_name: string;
+    environment_slug: string | null;
+    assessment_version: number;
+    top_candidate_service_id: string | null;
+    top_candidate_service_name: string | null;
+    top_confidence_score: number | null;
+    top_confidence_level: CorrelationConfidenceLevel;
+    is_confirmed: boolean;
+    duplicate_candidates_count: number;
+    correlated_links_count: number;
+  }>;
+}
+
+export interface RecordCorrelationDecisionPayload {
+  target_type: CorrelationDecisionTargetType;
+  decision: CorrelationDecisionType;
+  candidate_service_id?: string | null;
+  correlation_link_id?: string | null;
+  related_incident_id?: string | null;
+  reason?: string;
+}
+
+export async function getIncidentCorrelation(
+  orgSlug: string,
+  incidentId: string,
+  windowMinutes?: number,
+  options: IncidentClientOptions = {}
+): Promise<IncidentCorrelationResponseDto> {
+  const query = buildQuery({ window_minutes: windowMinutes });
+  const data = await requestJson<Partial<IncidentCorrelationResponseDto>>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/correlation/${query}`,
+    options
+  );
+  if (!data || !data.assessment || !Array.isArray(data.candidates)) {
+    throw new IncidentApiError(
+      502,
+      'Invalid correlation assessment response payload.',
+      data
+    );
+  }
+  return data as IncidentCorrelationResponseDto;
+}
+
+export async function reevaluateIncidentCorrelation(
+  orgSlug: string,
+  incidentId: string,
+  windowMinutes?: number,
+  options: IncidentClientOptions = {}
+): Promise<IncidentCorrelationResponseDto> {
+  return requestJson<IncidentCorrelationResponseDto>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/correlation/reevaluate/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify(windowMinutes !== undefined ? { window_minutes: windowMinutes } : {}),
+    }
+  );
+}
+
+export async function recordIncidentCorrelationDecision(
+  orgSlug: string,
+  incidentId: string,
+  payload: RecordCorrelationDecisionPayload,
+  options: IncidentClientOptions = {}
+): Promise<IncidentCorrelationResponseDto> {
+  return requestJson<IncidentCorrelationResponseDto>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/correlation/decisions/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function getOrganizationCorrelationOverview(
+  orgSlug: string,
+  params: { window_minutes?: number; include_resolved?: boolean } = {},
+  options: IncidentClientOptions = {}
+): Promise<OrganizationCorrelationOverviewDto | null> {
+  const query = buildQuery({
+    window_minutes: params.window_minutes,
+    include_resolved: params.include_resolved ? 'true' : undefined,
+  });
+  const data = await requestJson<Partial<OrganizationCorrelationOverviewDto>>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/correlation-overview/${query}`,
+    options
+  );
+  if (
+    !data ||
+    !data.summary ||
+    !Array.isArray(data.cascade_clusters) ||
+    !Array.isArray(data.duplicate_clusters)
+  ) {
+    return null;
+  }
+  return data as OrganizationCorrelationOverviewDto;
 }

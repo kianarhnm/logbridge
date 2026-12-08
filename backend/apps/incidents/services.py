@@ -26,7 +26,7 @@ from typing import Any
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Case, F, IntegerField, Q, Value, When
+from django.db.models import Case, Count, F, IntegerField, Q, Value, When
 from django.http import Http404
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -34,9 +34,18 @@ from rest_framework.exceptions import PermissionDenied, ValidationError
 from apps.accounts.models import User
 from apps.accounts.tokens import is_account_eligible_for_auth
 from apps.alerts.models import Alert, AlertRule
+from apps.incidents.correlation_engine import (
+    DEFAULT_CORRELATION_WINDOW_MINUTES,
+    clamp_window_minutes,
+    evaluate_incident_correlation_and_rca,
+    refresh_connected_incidents_for_signal,
+)
 from apps.incidents.models import (
     Incident,
     IncidentAlert,
+    IncidentCorrelationDecision,
+    IncidentCorrelationLink,
+    IncidentRootCauseAssessment,
     IncidentTimelineEvent,
     compute_incident_correlation_key,
 )
@@ -51,6 +60,10 @@ from apps.rbac.services import (
     _record_denied_if_active_member,
     _sanitize_audit_metadata,
     record_authorization_audit,
+)
+from apps.services.dependency_engine import (
+    analyze_service_impact,
+    compute_services_health_map,
 )
 from apps.services.models import Environment, Service, ServiceDependency
 from apps.telemetry.models import LogEvent, MetricPoint, MetricSeries
@@ -429,6 +442,16 @@ def correlate_alert_to_incident(
                 },
                 occurred_at=now,
             )
+        evaluate_incident_correlation_and_rca(
+            incident=active_incident,
+            trigger_reason="alert_correlated",
+            record_timeline_on_change=False,
+        )
+        if is_new_link:
+            refresh_connected_incidents_for_signal(
+                organization=active_incident.organization,
+                source_incident=active_incident,
+            )
         return active_incident
 
     new_incident = Incident(
@@ -502,6 +525,15 @@ def correlate_alert_to_incident(
                 "severity": new_incident.severity,
             },
         )
+        evaluate_incident_correlation_and_rca(
+            incident=new_incident,
+            trigger_reason="alert_correlated",
+            record_timeline_on_change=False,
+        )
+        refresh_connected_incidents_for_signal(
+            organization=new_incident.organization,
+            source_incident=new_incident,
+        )
         return new_incident
 
     # Concurrency race lost to another worker: update winner cleanly.
@@ -550,6 +582,15 @@ def correlate_alert_to_incident(
                 "severity": alert.severity,
             },
             occurred_at=now,
+        )
+        evaluate_incident_correlation_and_rca(
+            incident=new_incident,
+            trigger_reason="alert_correlated",
+            record_timeline_on_change=False,
+        )
+        refresh_connected_incidents_for_signal(
+            organization=new_incident.organization,
+            source_incident=new_incident,
         )
     return new_incident
 
@@ -669,6 +710,7 @@ def list_incidents(
         .annotate(
             _severity_rank=_SEVERITY_ORDER_EXPR,
             _status_priority=_STATUS_PRIORITY_EXPR,
+            _linked_alert_count=Count("alert_links", distinct=True),
         )
         .order_by(*_ALLOWED_INCIDENT_ORDERINGS[order_key])
     )
@@ -932,6 +974,16 @@ def create_incident(
                 "assigned_membership_id": str(assignee_membership.id) if assignee_membership else None,
             },
         )
+        evaluate_incident_correlation_and_rca(
+            incident=incident,
+            trigger_reason="incident_created",
+            actor=actor,
+            record_timeline_on_change=False,
+        )
+        refresh_connected_incidents_for_signal(
+            organization=locked_org,
+            source_incident=incident,
+        )
         return incident
 
 
@@ -959,6 +1011,7 @@ def get_incident(
             "resolved_by",
             "closed_by",
         )
+        .annotate(_linked_alert_count=Count("alert_links", distinct=True))
         .filter(organization=organization, pk=incident_id)
         .first()
     )
@@ -1144,15 +1197,83 @@ def get_incident_evidence_and_health_context(
         .count()
     )
 
+    def _can_inspect_connected_service(candidate: Service) -> bool:
+        if candidate.id == service.id:
+            return True
+        return any(
+            has_permission(
+                actor,
+                perm,
+                organization,
+                resource=candidate,
+                resource_access_policy=resource_access_policy,
+            )
+            for perm in ("dependency.view", "dependency.analyze", "service.view", "incident.view")
+        )
+
     outgoing_deps = list(
         ServiceDependency.objects.select_related("target_service")
-        .filter(source_service=service, target_service__organization=organization)
+        .filter(
+            source_service=service,
+            target_service__organization=organization,
+            status=ServiceDependency.Status.ACTIVE,
+        )
         .order_by("target_service__name")
     )
     incoming_deps = list(
         ServiceDependency.objects.select_related("source_service")
-        .filter(target_service=service, source_service__organization=organization)
+        .filter(
+            target_service=service,
+            source_service__organization=organization,
+            status=ServiceDependency.Status.ACTIVE,
+        )
         .order_by("source_service__name")
+    )
+
+    visible_dep_services = [
+        svc
+        for svc in Service.objects.filter(organization=organization).order_by("name")
+        if _can_inspect_connected_service(svc)
+    ]
+    visible_dep_ids = {svc.id for svc in visible_dep_services}
+    visible_dep_map = {svc.id: svc for svc in visible_dep_services}
+    visible_active_edges = list(
+        ServiceDependency.objects.select_related("source_service", "target_service")
+        .filter(
+            source_service__organization=organization,
+            target_service__organization=organization,
+            status=ServiceDependency.Status.ACTIVE,
+            source_service_id__in=visible_dep_ids,
+            target_service_id__in=visible_dep_ids,
+        )
+        .order_by("source_service__name", "target_service__name")
+    )
+    dep_permitted_envs: dict[uuid.UUID, list[uuid.UUID]] = {sid: [] for sid in visible_dep_ids}
+    for env in Environment.objects.filter(service_id__in=visible_dep_ids):
+        dep_svc = visible_dep_map.get(env.service_id)
+        if dep_svc is not None and has_permission(
+            actor,
+            "incident.view",
+            organization,
+            resource=dep_svc,
+            environment=env,
+            resource_access_policy=resource_access_policy,
+        ):
+            dep_permitted_envs[dep_svc.id].append(env.id)
+
+    dep_health_map = compute_services_health_map(
+        organization=organization,
+        services=visible_dep_services,
+    )
+    dependency_impact = analyze_service_impact(
+        organization=organization,
+        target_service=service,
+        visible_services=visible_dep_services,
+        visible_active_edges=visible_active_edges,
+        health_map=dep_health_map,
+        permitted_env_ids_by_svc=dep_permitted_envs,
+        incident=incident,
+        max_depth=6,
     )
 
     return {
@@ -1204,6 +1325,8 @@ def get_incident_evidence_and_health_context(
                         "service_slug": dep.target_service.slug,
                         "lifecycle_status": dep.target_service.lifecycle_status,
                         "dependency_type": dep.dependency_type,
+                        "protocol": dep.protocol,
+                        "source_mode": dep.source_mode,
                     }
                     for dep in outgoing_deps
                 ],
@@ -1214,10 +1337,13 @@ def get_incident_evidence_and_health_context(
                         "service_slug": dep.source_service.slug,
                         "lifecycle_status": dep.source_service.lifecycle_status,
                         "dependency_type": dep.dependency_type,
+                        "protocol": dep.protocol,
+                        "source_mode": dep.source_mode,
                     }
                     for dep in incoming_deps
                 ],
             },
+            "dependency_impact": dependency_impact,
         },
     }
 
@@ -1604,6 +1730,177 @@ def close_incident(
     )
 
 
+def reopen_incident(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    reason: str,
+    target_status: str = Incident.Status.OPEN,
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> Incident:
+    """Reopen a RESOLVED or CLOSED incident on operational regression using incident.reopen."""
+    cleaned_reason = (reason or "").strip()
+    if len(cleaned_reason) < 3:
+        raise ValidationError(
+            {"reason": ["A reason of at least 3 characters is required to reopen an incident."]},
+            code="reopen_reason_required",
+        )
+    normalized_target = (target_status or Incident.Status.OPEN).strip().lower()
+    if normalized_target not in {Incident.Status.OPEN, Incident.Status.INVESTIGATING}:
+        raise ValidationError(
+            {"target_status": ["Reopened incidents can only transition to 'open' or 'investigating'."]},
+            code="invalid_reopen_target",
+        )
+
+    try:
+        with transaction.atomic():
+            locked_org, locked_svc, locked_env, incident, actor_membership = _lock_incident_for_mutation(
+                organization=organization,
+                actor=actor,
+                incident_id=incident_id,
+                permission_code="incident.reopen",
+                denied_action="incident.reopen_denied",
+                correlation_id=correlation_id,
+                resource_access_policy=resource_access_policy,
+            )
+            if incident.status not in {Incident.Status.RESOLVED, Incident.Status.CLOSED}:
+                raise ValidationError(
+                    {
+                        "status": [
+                            f"Only resolved or closed incidents can be reopened (current: '{incident.status}')."
+                        ]
+                    },
+                    code="incident_not_reopenable",
+                )
+
+            if incident.correlation_key:
+                conflict = (
+                    Incident.objects.filter(
+                        organization=locked_org,
+                        service=locked_svc,
+                        correlation_key=incident.correlation_key,
+                        status__in=Incident.ACTIVE_STATUSES,
+                    )
+                    .exclude(pk=incident.pk)
+                    .first()
+                )
+                if conflict is not None:
+                    raise ValidationError(
+                        {
+                            "correlation_key": [
+                                f"Cannot reopen while an active correlated incident ('{conflict.title}') is open."
+                            ]
+                        },
+                        code="active_correlated_incident_exists",
+                    )
+
+            now = timezone.now()
+            previous_status = incident.status
+            previous_resolution_summary = incident.resolution_summary
+
+            incident.status = normalized_target
+            incident.resolved_at = None
+            incident.resolved_by = None
+            incident.resolved_by_membership = None
+            incident.resolution_summary = ""
+            incident.closed_at = None
+            incident.closed_by = None
+            incident.closed_by_membership = None
+
+            update_fields = [
+                "status",
+                "resolved_at",
+                "resolved_by",
+                "resolved_by_membership",
+                "resolution_summary",
+                "closed_at",
+                "closed_by",
+                "closed_by_membership",
+                "updated_at",
+            ]
+            if normalized_target == Incident.Status.INVESTIGATING:
+                if incident.acknowledged_at is None:
+                    incident.acknowledged_at = now
+                    incident.acknowledged_by = actor
+                    incident.acknowledged_by_membership = actor_membership
+                    update_fields.extend(
+                        ["acknowledged_at", "acknowledged_by", "acknowledged_by_membership"]
+                    )
+                incident.investigating_started_at = now
+                incident.investigating_started_by = actor
+                incident.investigating_started_by_membership = actor_membership
+                update_fields.extend(
+                    [
+                        "investigating_started_at",
+                        "investigating_started_by",
+                        "investigating_started_by_membership",
+                    ]
+                )
+
+            try:
+                incident.full_clean()
+                with transaction.atomic():
+                    incident.save(update_fields=update_fields)
+            except DjangoValidationError as exc:
+                _raise_drf_validation(exc)
+            except IntegrityError as exc:
+                raise ValidationError(
+                    {
+                        "correlation_key": [
+                            "Cannot reopen while another active incident shares the same correlation key."
+                        ]
+                    },
+                    code="active_correlated_incident_exists",
+                ) from exc
+
+            _record_timeline_event(
+                organization=locked_org,
+                incident=incident,
+                actor=actor,
+                actor_membership=actor_membership,
+                event_type=IncidentTimelineEvent.EventType.STATUS_CHANGED,
+                summary=f"Incident reopened from '{previous_status}' to '{normalized_target}' by {actor.email}: {cleaned_reason}",
+                metadata={
+                    "action": "reopened",
+                    "previous_status": previous_status,
+                    "new_status": normalized_target,
+                    "reason": cleaned_reason[:500],
+                    "previous_resolution_summary": previous_resolution_summary[:500],
+                },
+                occurred_at=now,
+            )
+            record_authorization_audit(
+                organization=locked_org,
+                actor=actor,
+                action="incident.reopened",
+                target_type="incident",
+                target_id=incident.id,
+                correlation_id=correlation_id,
+                metadata={
+                    "previous_status": previous_status,
+                    "new_status": normalized_target,
+                    "reason": cleaned_reason[:500],
+                    "service_id": str(locked_svc.id),
+                    "environment_id": str(locked_env.id) if locked_env else None,
+                    "actor_membership_id": str(actor_membership.id),
+                },
+            )
+            return incident
+    except PermissionDenied as exc:
+        _record_denied_if_active_member(
+            organization=organization,
+            actor=actor,
+            action="incident.reopen_denied",
+            target_type="incident",
+            target_id=incident_id,
+            correlation_id=correlation_id,
+            exc=exc,
+        )
+        raise
+
+
 def assign_incident(
     *,
     organization: Organization,
@@ -1851,3 +2148,1018 @@ def add_incident_note(
             exc=exc,
         )
         raise
+
+
+# ---------------------------------------------------------------------------
+# Advanced Incident Correlation & Evidence-Based Root Cause Analysis (RCA)
+# ---------------------------------------------------------------------------
+
+
+def _serialize_correlation_link_for_api(link: IncidentCorrelationLink) -> dict[str, Any]:
+    target_alert = link.related_alert
+    target_incident = link.related_incident
+    return {
+        "id": str(link.id),
+        "link_category": link.link_category,
+        "relationship_direction": link.relationship_direction,
+        "correlation_rule_key": link.correlation_rule_key,
+        "correlation_score": link.correlation_score,
+        "confidence_level": link.confidence_level,
+        "evidence_classification": link.evidence_classification,
+        "status": link.status,
+        "evidence_summary": link.evidence_summary,
+        "detected_at": link.detected_at.isoformat(),
+        "last_evaluated_at": link.last_evaluated_at.isoformat(),
+        "evaluation_version": link.evaluation_version,
+        "related_alert": (
+            {
+                "id": str(target_alert.id),
+                "title": target_alert.title,
+                "severity": target_alert.severity,
+                "status": target_alert.status,
+                "service_id": str(target_alert.service_id),
+                "service_name": target_alert.service.name,
+                "service_slug": target_alert.service.slug,
+                "environment_id": str(target_alert.environment_id) if target_alert.environment_id else None,
+                "environment_slug": target_alert.environment.slug if target_alert.environment_id else None,
+                "first_detected_at": target_alert.first_detected_at.isoformat(),
+                "last_detected_at": target_alert.last_detected_at.isoformat(),
+                "occurrence_count": target_alert.occurrence_count,
+            }
+            if target_alert is not None
+            else None
+        ),
+        "related_incident": (
+            {
+                "id": str(target_incident.id),
+                "title": target_incident.title,
+                "severity": target_incident.severity,
+                "status": target_incident.status,
+                "service_id": str(target_incident.service_id),
+                "service_name": target_incident.service.name,
+                "service_slug": target_incident.service.slug,
+                "environment_id": (
+                    str(target_incident.environment_id) if target_incident.environment_id else None
+                ),
+                "environment_slug": (
+                    target_incident.environment.slug if target_incident.environment_id else None
+                ),
+                "first_detected_at": target_incident.first_detected_at.isoformat(),
+            }
+            if target_incident is not None
+            else None
+        ),
+    }
+
+
+def _serialize_assessment_summary(assessment: IncidentRootCauseAssessment) -> dict[str, Any]:
+    return {
+        "id": str(assessment.id),
+        "assessment_version": assessment.assessment_version,
+        "trigger_reason": assessment.trigger_reason,
+        "window_minutes": assessment.window_minutes,
+        "top_candidate_service_id": (
+            str(assessment.top_candidate_service_id) if assessment.top_candidate_service_id else None
+        ),
+        "top_candidate_service_name": (
+            assessment.top_candidate_service.name if assessment.top_candidate_service_id else None
+        ),
+        "top_confidence_score": assessment.top_confidence_score,
+        "top_confidence_level": assessment.top_confidence_level,
+        "is_latest": assessment.is_latest,
+        "evaluated_by_email": assessment.evaluated_by.email if assessment.evaluated_by_id else None,
+        "evaluated_at": assessment.evaluated_at.isoformat(),
+    }
+
+
+def _serialize_correlation_decision(decision: IncidentCorrelationDecision) -> dict[str, Any]:
+    return {
+        "id": str(decision.id),
+        "target_type": decision.target_type,
+        "decision": decision.decision,
+        "candidate_service_id": (
+            str(decision.candidate_service_id) if decision.candidate_service_id else None
+        ),
+        "candidate_service_name": (
+            decision.candidate_service.name if decision.candidate_service_id else None
+        ),
+        "correlation_link_id": (
+            str(decision.correlation_link_id) if decision.correlation_link_id else None
+        ),
+        "related_incident_id": (
+            str(decision.related_incident_id) if decision.related_incident_id else None
+        ),
+        "related_incident_title": (
+            decision.related_incident.title if decision.related_incident_id else None
+        ),
+        "reason": decision.reason,
+        "evidence_snapshot": decision.evidence_snapshot,
+        "decided_by_email": decision.decided_by.email,
+        "decided_at": decision.decided_at.isoformat(),
+    }
+
+
+def _build_actor_scope_filter(
+    *,
+    organization: Organization,
+    actor: User,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> tuple[
+    dict[uuid.UUID, Service],
+    dict[uuid.UUID, Environment],
+    set[uuid.UUID],
+    set[uuid.UUID],
+    set[uuid.UUID],
+    set[uuid.UUID],
+]:
+    """Precompute actor's permitted Service and Environment IDs inside organization."""
+    services = {s.id: s for s in Service.objects.filter(organization=organization)}
+    envs = {
+        e.id: e
+        for e in Environment.objects.select_related("service").filter(service__organization=organization)
+    }
+    permitted_inc_svcs: set[uuid.UUID] = set()
+    permitted_inc_envs: set[uuid.UUID] = set()
+    permitted_slo_svcs: set[uuid.UUID] = set()
+    permitted_slo_envs: set[uuid.UUID] = set()
+
+    for sid, svc in services.items():
+        if any(
+            has_permission(
+                actor,
+                perm,
+                organization,
+                resource=svc,
+                resource_access_policy=resource_access_policy,
+            )
+            for perm in ("incident.view", "service.view", "dependency.view")
+        ):
+            permitted_inc_svcs.add(sid)
+        if any(
+            has_permission(
+                actor,
+                perm,
+                organization,
+                resource=svc,
+                resource_access_policy=resource_access_policy,
+            )
+            for perm in ("slo.view", "incident.view", "service.view")
+        ):
+            permitted_slo_svcs.add(sid)
+
+    for eid, env in envs.items():
+        svc = env.service
+        if has_permission(
+            actor,
+            "incident.view",
+            organization,
+            resource=svc,
+            environment=env,
+            resource_access_policy=resource_access_policy,
+        ):
+            permitted_inc_envs.add(eid)
+        if any(
+            has_permission(
+                actor,
+                perm,
+                organization,
+                resource=svc,
+                environment=env,
+                resource_access_policy=resource_access_policy,
+            )
+            for perm in ("slo.view", "incident.view", "service.view")
+        ):
+            permitted_slo_envs.add(eid)
+
+    return (
+        services,
+        envs,
+        permitted_inc_svcs,
+        permitted_inc_envs,
+        permitted_slo_svcs,
+        permitted_slo_envs,
+    )
+
+
+def _format_filtered_correlation_response(
+    *,
+    organization: Organization,
+    actor: User,
+    incident: Incident,
+    latest: IncidentRootCauseAssessment,
+    links: list[IncidentCorrelationLink],
+    history: list[IncidentRootCauseAssessment],
+    decisions: list[IncidentCorrelationDecision],
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    (
+        _,
+        _,
+        permitted_inc_svcs,
+        permitted_inc_envs,
+        permitted_slo_svcs,
+        permitted_slo_envs,
+    ) = _build_actor_scope_filter(
+        organization=organization,
+        actor=actor,
+        resource_access_policy=resource_access_policy,
+    )
+
+    def _can_view_inc_scope(svc_id: uuid.UUID, env_id: uuid.UUID | None) -> bool:
+        if svc_id == incident.service_id and env_id == incident.environment_id:
+            return True
+        if env_id is not None:
+            return env_id in permitted_inc_envs
+        return svc_id in permitted_inc_svcs
+
+    def _can_view_slo_scope(svc_id: uuid.UUID, env_id: uuid.UUID | None) -> bool:
+        if env_id is not None:
+            return env_id in permitted_slo_envs
+        return svc_id in permitted_slo_svcs
+
+    filtered_links: list[dict[str, Any]] = []
+    allowed_alert_ids: set[str] = set()
+    allowed_inc_ids: set[str] = {str(incident.id)}
+
+    for lnk in links:
+        if lnk.related_alert is not None:
+            if not _can_view_inc_scope(lnk.related_alert.service_id, lnk.related_alert.environment_id):
+                continue
+            allowed_alert_ids.add(str(lnk.related_alert_id))
+        elif lnk.related_incident is not None:
+            if not _can_view_inc_scope(lnk.related_incident.service_id, lnk.related_incident.environment_id):
+                continue
+            allowed_inc_ids.add(str(lnk.related_incident_id))
+        filtered_links.append(_serialize_correlation_link_for_api(lnk))
+
+    raw_payload = dict(latest.assessment_payload or {})
+
+    observed_facts = []
+    for fact in raw_payload.get("observed_facts", []):
+        sid_str = fact.get("service_id")
+        eid_str = fact.get("environment_id")
+        try:
+            sid = uuid.UUID(sid_str)
+            eid = uuid.UUID(eid_str) if eid_str else None
+        except (TypeError, ValueError):
+            continue
+        if _can_view_inc_scope(sid, eid):
+            observed_facts.append(fact)
+            if fact.get("alert_id"):
+                allowed_alert_ids.add(str(fact["alert_id"]))
+
+    filtered_candidates = []
+    allowed_service_names: set[str] = {incident.service.name}
+    for cand in raw_payload.get("candidates", []):
+        try:
+            csid = uuid.UUID(cand.get("service_id", ""))
+        except (TypeError, ValueError):
+            continue
+        if csid != incident.service_id and csid not in permitted_inc_svcs:
+            continue
+        allowed_service_names.add(str(cand.get("service_name", "")))
+        filtered_downstreams = [
+            d
+            for d in cand.get("affected_downstream_services", [])
+            if _is_uuid_in_set(d.get("service_id"), permitted_inc_svcs | {incident.service_id})
+        ]
+        filtered_candidates.append(
+            {
+                **cand,
+                "related_alert_ids": [
+                    aid for aid in cand.get("related_alert_ids", []) if aid in allowed_alert_ids
+                ],
+                "related_incident_ids": [
+                    iid for iid in cand.get("related_incident_ids", []) if iid in allowed_inc_ids
+                ],
+                "affected_downstream_services": filtered_downstreams,
+            }
+        )
+
+    confirmed_cand = next(
+        (c for c in filtered_candidates if c.get("classification") == "confirmed_root_cause"),
+        None,
+    )
+
+    inferred_relationships = [
+        rel
+        for rel in raw_payload.get("inferred_relationships", [])
+        if rel.get("from_service") in allowed_service_names
+        and rel.get("to_service") in allowed_service_names
+    ]
+
+    duplicate_candidates = []
+    for dup in raw_payload.get("duplicate_incident_candidates", []):
+        try:
+            dsid = uuid.UUID(dup.get("service_id", ""))
+            deid = uuid.UUID(dup["environment_id"]) if dup.get("environment_id") else None
+        except (TypeError, ValueError):
+            continue
+        if _can_view_inc_scope(dsid, deid):
+            duplicate_candidates.append(dup)
+
+    affected_slos = []
+    for slo in raw_payload.get("affected_slos", []):
+        try:
+            ssid = uuid.UUID(slo.get("service_id", ""))
+            seid = uuid.UUID(slo["environment_id"]) if slo.get("environment_id") else None
+        except (TypeError, ValueError):
+            continue
+        if _can_view_slo_scope(ssid, seid):
+            affected_slos.append(slo)
+
+    visible_decisions = []
+    for dec in decisions:
+        if dec.candidate_service_id and dec.candidate_service_id not in permitted_inc_svcs and dec.candidate_service_id != incident.service_id:
+            continue
+        if dec.related_incident is not None and not _can_view_inc_scope(
+            dec.related_incident.service_id, dec.related_incident.environment_id
+        ):
+            continue
+        visible_decisions.append(_serialize_correlation_decision(dec))
+
+    return {
+        "incident_id": str(incident.id),
+        "assessment": _serialize_assessment_summary(latest),
+        "window_minutes": raw_payload.get("window_minutes", latest.window_minutes),
+        "window_start": raw_payload.get("window_start"),
+        "window_end": raw_payload.get("window_end"),
+        "focal_service": raw_payload.get("focal_service"),
+        "observed_facts": observed_facts,
+        "inferred_relationships": inferred_relationships,
+        "candidates": filtered_candidates,
+        "confirmed_root_cause": confirmed_cand,
+        "system_top_candidate_service_id": (
+            raw_payload.get("system_top_candidate_service_id")
+            if any(
+                c.get("service_id") == raw_payload.get("system_top_candidate_service_id")
+                for c in filtered_candidates
+            )
+            else None
+        ),
+        "evidence_shift_detected": bool(raw_payload.get("evidence_shift_detected", False)),
+        "duplicate_incident_candidates": duplicate_candidates,
+        "affected_slos": affected_slos,
+        "telemetry_gaps": raw_payload.get("telemetry_gaps", []),
+        "correlation_links": filtered_links,
+        "assessment_history": [_serialize_assessment_summary(item) for item in history],
+        "operator_decisions": visible_decisions,
+    }
+
+
+def _is_uuid_in_set(raw: Any, allowed: set[uuid.UUID]) -> bool:
+    try:
+        return uuid.UUID(str(raw)) in allowed
+    except (TypeError, ValueError):
+        return False
+
+
+def get_incident_correlation_and_rca(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    window_minutes: int | None = None,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    """Retrieve latest deterministic correlation & RCA assessment for an Incident."""
+    incident = get_incident(
+        organization=organization,
+        actor=actor,
+        incident_id=incident_id,
+        resource_access_policy=resource_access_policy,
+    )
+    requested_window = (
+        clamp_window_minutes(window_minutes)
+        if window_minutes is not None
+        else None
+    )
+    latest = (
+        IncidentRootCauseAssessment.objects.select_related(
+            "top_candidate_service",
+            "evaluated_by",
+        )
+        .filter(organization=organization, incident=incident, is_latest=True)
+        .order_by("-assessment_version")
+        .first()
+    )
+    if latest is None or (requested_window is not None and requested_window != latest.window_minutes):
+        latest = evaluate_incident_correlation_and_rca(
+            incident=incident,
+            window_minutes=requested_window or DEFAULT_CORRELATION_WINDOW_MINUTES,
+            trigger_reason="on_demand_read",
+            actor=actor,
+            record_timeline_on_change=False,
+        )
+        latest = (
+            IncidentRootCauseAssessment.objects.select_related(
+                "top_candidate_service",
+                "evaluated_by",
+            )
+            .get(pk=latest.pk)
+        )
+
+    links = list(
+        IncidentCorrelationLink.objects.select_related(
+            "related_alert",
+            "related_alert__service",
+            "related_alert__environment",
+            "related_incident",
+            "related_incident__service",
+            "related_incident__environment",
+        )
+        .filter(organization=organization, incident=incident)
+        .order_by("-correlation_score", "-detected_at")
+    )
+    history = list(
+        IncidentRootCauseAssessment.objects.select_related(
+            "top_candidate_service",
+            "evaluated_by",
+        )
+        .filter(organization=organization, incident=incident)
+        .order_by("-assessment_version")[:20]
+    )
+    decisions = list(
+        IncidentCorrelationDecision.objects.select_related(
+            "decided_by",
+            "candidate_service",
+            "related_incident",
+            "correlation_link",
+        )
+        .filter(organization=organization, incident=incident)
+        .order_by("-decided_at", "-created_at")
+    )
+    return _format_filtered_correlation_response(
+        organization=organization,
+        actor=actor,
+        incident=incident,
+        latest=latest,
+        links=links,
+        history=history,
+        decisions=decisions,
+        resource_access_policy=resource_access_policy,
+    )
+
+
+def reevaluate_incident_correlation(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    window_minutes: int | None = None,
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    """Re-run correlation & RCA for an Incident using `incident.investigate`."""
+    bounded_window = clamp_window_minutes(window_minutes)
+    try:
+        with transaction.atomic():
+            locked_org, locked_svc, locked_env, incident, actor_membership = _lock_incident_for_mutation(
+                organization=organization,
+                actor=actor,
+                incident_id=incident_id,
+                permission_code="incident.investigate",
+                denied_action="incident.correlation_reevaluate_denied",
+                correlation_id=correlation_id,
+                resource_access_policy=resource_access_policy,
+            )
+            if incident.status == Incident.Status.CLOSED:
+                raise ValidationError(
+                    {"status": ["Cannot re-evaluate correlation on a closed incident."]},
+                    code="incident_closed",
+                )
+
+            assessment = evaluate_incident_correlation_and_rca(
+                incident=incident,
+                window_minutes=bounded_window,
+                trigger_reason="manual_evaluation",
+                actor=actor,
+                record_timeline_on_change=True,
+            )
+            record_authorization_audit(
+                organization=locked_org,
+                actor=actor,
+                action="incident.correlation_reevaluated",
+                target_type="incident",
+                target_id=incident.id,
+                correlation_id=correlation_id,
+                metadata={
+                    "assessment_id": str(assessment.id),
+                    "assessment_version": assessment.assessment_version,
+                    "window_minutes": bounded_window,
+                    "top_candidate_service_id": (
+                        str(assessment.top_candidate_service_id)
+                        if assessment.top_candidate_service_id
+                        else None
+                    ),
+                    "service_id": str(locked_svc.id),
+                    "environment_id": str(locked_env.id) if locked_env else None,
+                    "actor_membership_id": str(actor_membership.id),
+                },
+            )
+    except PermissionDenied as exc:
+        _record_denied_if_active_member(
+            organization=organization,
+            actor=actor,
+            action="incident.correlation_reevaluate_denied",
+            target_type="incident",
+            target_id=incident_id,
+            correlation_id=correlation_id,
+            exc=exc,
+        )
+        raise
+
+    return get_incident_correlation_and_rca(
+        organization=organization,
+        actor=actor,
+        incident_id=incident_id,
+        resource_access_policy=resource_access_policy,
+    )
+
+
+def record_incident_correlation_decision(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    target_type: str,
+    decision: str,
+    candidate_service_id: uuid.UUID | None = None,
+    correlation_link_id: uuid.UUID | None = None,
+    related_incident_id: uuid.UUID | None = None,
+    reason: str = "",
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    """Record an append-only operator decision on a root cause candidate, correlation link, or duplicate candidate."""
+    cleaned_reason = (reason or "").strip()[:500]
+    try:
+        with transaction.atomic():
+            locked_org, locked_svc, locked_env, incident, actor_membership = _lock_incident_for_mutation(
+                organization=organization,
+                actor=actor,
+                incident_id=incident_id,
+                permission_code="incident.update",
+                denied_action="incident.correlation_decision_denied",
+                correlation_id=correlation_id,
+                resource_access_policy=resource_access_policy,
+            )
+            if incident.status == Incident.Status.CLOSED:
+                raise ValidationError(
+                    {"status": ["Cannot record correlation decisions on a closed incident."]},
+                    code="incident_closed",
+                )
+
+            latest_before = (
+                IncidentRootCauseAssessment.objects.filter(
+                    organization=locked_org,
+                    incident=incident,
+                    is_latest=True,
+                )
+                .order_by("-assessment_version")
+                .first()
+            )
+            latest_window = latest_before.window_minutes if latest_before else DEFAULT_CORRELATION_WINDOW_MINUTES
+            latest_payload = latest_before.assessment_payload if latest_before else {}
+
+            candidate_service: Service | None = None
+            corr_link: IncidentCorrelationLink | None = None
+            related_incident: Incident | None = None
+            evidence_snapshot: dict[str, Any] = {}
+            summary_target_label = ""
+
+            if target_type == IncidentCorrelationDecision.TargetType.ROOT_CAUSE_CANDIDATE:
+                if decision not in {
+                    IncidentCorrelationDecision.DecisionType.CONFIRMED,
+                    IncidentCorrelationDecision.DecisionType.REJECTED,
+                }:
+                    raise ValidationError(
+                        {"decision": ["Root cause candidate decisions must be 'confirmed' or 'rejected'."]},
+                        code="invalid_decision_for_target",
+                    )
+                if candidate_service_id is None:
+                    raise ValidationError(
+                        {"candidate_service_id": ["candidate_service_id is required for root_cause_candidate."]},
+                        code="missing_candidate_service",
+                    )
+                candidate_service = Service.objects.filter(
+                    organization=locked_org, pk=candidate_service_id
+                ).first()
+                if candidate_service is None:
+                    raise Http404("Candidate service not found.")
+                if candidate_service.id != incident.service_id and not any(
+                    has_permission(
+                        actor,
+                        perm,
+                        locked_org,
+                        resource=candidate_service,
+                        resource_access_policy=resource_access_policy,
+                    )
+                    for perm in ("incident.view", "service.view", "dependency.view")
+                ):
+                    raise PermissionDenied(
+                        detail="Missing access to inspect candidate service scope.",
+                        code="permission_denied",
+                    )
+                summary_target_label = f"root-cause candidate '{candidate_service.name}'"
+                cand_entry = next(
+                    (
+                        c
+                        for c in latest_payload.get("candidates", [])
+                        if c.get("service_id") == str(candidate_service.id)
+                    ),
+                    None,
+                )
+                if cand_entry:
+                    evidence_snapshot = {
+                        "assessment_version": latest_before.assessment_version if latest_before else None,
+                        "score": cand_entry.get("score"),
+                        "confidence_level": cand_entry.get("confidence_level"),
+                        "supporting_evidence": cand_entry.get("supporting_evidence", [])[:5],
+                    }
+
+            elif target_type == IncidentCorrelationDecision.TargetType.CORRELATION_LINK:
+                if decision not in {
+                    IncidentCorrelationDecision.DecisionType.ACCEPTED,
+                    IncidentCorrelationDecision.DecisionType.REJECTED,
+                    IncidentCorrelationDecision.DecisionType.DISMISSED,
+                }:
+                    raise ValidationError(
+                        {"decision": ["Correlation link decisions must be 'accepted', 'rejected', or 'dismissed'."]},
+                        code="invalid_decision_for_target",
+                    )
+                if correlation_link_id is None:
+                    raise ValidationError(
+                        {"correlation_link_id": ["correlation_link_id is required for correlation_link."]},
+                        code="missing_correlation_link",
+                    )
+                corr_link = (
+                    IncidentCorrelationLink.objects.select_related(
+                        "related_alert",
+                        "related_alert__service",
+                        "related_alert__environment",
+                        "related_incident",
+                        "related_incident__service",
+                        "related_incident__environment",
+                    )
+                    .filter(organization=locked_org, incident=incident, pk=correlation_link_id)
+                    .first()
+                )
+                if corr_link is None:
+                    raise Http404("Correlation link not found.")
+                if corr_link.related_alert is not None:
+                    require_permission(
+                        actor,
+                        "incident.view",
+                        locked_org,
+                        resource=corr_link.related_alert.service,
+                        environment=corr_link.related_alert.environment,
+                        resource_access_policy=resource_access_policy,
+                    )
+                elif corr_link.related_incident is not None:
+                    require_permission(
+                        actor,
+                        "incident.view",
+                        locked_org,
+                        resource=corr_link.related_incident.service,
+                        environment=corr_link.related_incident.environment,
+                        resource_access_policy=resource_access_policy,
+                    )
+                summary_target_label = f"correlation link '{corr_link.correlation_rule_key}'"
+                evidence_snapshot = {
+                    "correlation_score": corr_link.correlation_score,
+                    "confidence_level": corr_link.confidence_level,
+                    "rule_key": corr_link.correlation_rule_key,
+                }
+
+            elif target_type == IncidentCorrelationDecision.TargetType.DUPLICATE_INCIDENT:
+                if decision not in {
+                    IncidentCorrelationDecision.DecisionType.ACCEPTED,
+                    IncidentCorrelationDecision.DecisionType.REJECTED,
+                    IncidentCorrelationDecision.DecisionType.DISMISSED,
+                }:
+                    raise ValidationError(
+                        {"decision": ["Duplicate incident decisions must be 'accepted', 'rejected', or 'dismissed'."]},
+                        code="invalid_decision_for_target",
+                    )
+                if related_incident_id is None:
+                    raise ValidationError(
+                        {"related_incident_id": ["related_incident_id is required for duplicate_incident."]},
+                        code="missing_related_incident",
+                    )
+                if related_incident_id == incident.id:
+                    raise ValidationError(
+                        {"related_incident_id": ["Cannot mark an incident as a duplicate of itself."]},
+                        code="self_duplicate_invalid",
+                    )
+                related_incident = (
+                    Incident.objects.select_related("service", "environment")
+                    .filter(organization=locked_org, pk=related_incident_id)
+                    .first()
+                )
+                if related_incident is None:
+                    raise Http404("Related incident not found.")
+                require_permission(
+                    actor,
+                    "incident.view",
+                    locked_org,
+                    resource=related_incident.service,
+                    environment=related_incident.environment,
+                    resource_access_policy=resource_access_policy,
+                )
+                summary_target_label = f"duplicate incident '{related_incident.title}'"
+                evidence_snapshot = {
+                    "related_incident_status": related_incident.status,
+                    "related_incident_service": related_incident.service.slug,
+                }
+            else:
+                raise ValidationError(
+                    {"target_type": [f"Unsupported decision target_type '{target_type}'."]},
+                    code="invalid_target_type",
+                )
+
+            now = timezone.now()
+            dec_obj = IncidentCorrelationDecision(
+                organization=locked_org,
+                incident=incident,
+                target_type=target_type,
+                candidate_service=candidate_service,
+                correlation_link=corr_link,
+                related_incident=related_incident,
+                decision=decision,
+                reason=cleaned_reason,
+                evidence_snapshot=evidence_snapshot,
+                decided_by=actor,
+                decided_by_membership=actor_membership,
+                decided_at=now,
+            )
+            try:
+                dec_obj.full_clean()
+                dec_obj.save()
+            except DjangoValidationError as exc:
+                _raise_drf_validation(exc)
+
+            # Re-evaluate so the latest assessment reflects operator confirmation/rejection cleanly
+            # while keeping all historical versions and decisions intact.
+            evaluate_incident_correlation_and_rca(
+                incident=incident,
+                window_minutes=latest_window,
+                trigger_reason="operator_decision",
+                actor=actor,
+                record_timeline_on_change=False,
+            )
+
+            _record_timeline_event(
+                organization=locked_org,
+                incident=incident,
+                actor=actor,
+                actor_membership=actor_membership,
+                event_type=IncidentTimelineEvent.EventType.ROOT_CAUSE_DECISION,
+                summary=(
+                    f"Operator {actor.email} recorded '{decision}' on {summary_target_label}"
+                    f"{f': {cleaned_reason}' if cleaned_reason else '.'}"
+                ),
+                metadata={
+                    "decision_id": str(dec_obj.id),
+                    "target_type": target_type,
+                    "decision": decision,
+                    "candidate_service_id": str(candidate_service.id) if candidate_service else None,
+                    "correlation_link_id": str(corr_link.id) if corr_link else None,
+                    "related_incident_id": str(related_incident.id) if related_incident else None,
+                    "reason": cleaned_reason,
+                },
+                occurred_at=now,
+            )
+            record_authorization_audit(
+                organization=locked_org,
+                actor=actor,
+                action="incident.correlation_decision_recorded",
+                target_type="incident",
+                target_id=incident.id,
+                correlation_id=correlation_id,
+                metadata={
+                    "decision_id": str(dec_obj.id),
+                    "target_type": target_type,
+                    "decision": decision,
+                    "candidate_service_id": str(candidate_service.id) if candidate_service else None,
+                    "correlation_link_id": str(corr_link.id) if corr_link else None,
+                    "related_incident_id": str(related_incident.id) if related_incident else None,
+                    "service_id": str(locked_svc.id),
+                    "environment_id": str(locked_env.id) if locked_env else None,
+                    "actor_membership_id": str(actor_membership.id),
+                },
+            )
+    except PermissionDenied as exc:
+        _record_denied_if_active_member(
+            organization=organization,
+            actor=actor,
+            action="incident.correlation_decision_denied",
+            target_type="incident",
+            target_id=incident_id,
+            correlation_id=correlation_id,
+            exc=exc,
+        )
+        raise
+
+    result = get_incident_correlation_and_rca(
+        organization=organization,
+        actor=actor,
+        incident_id=incident_id,
+        resource_access_policy=resource_access_policy,
+    )
+    result["decision"] = _serialize_correlation_decision(dec_obj)
+    return result
+
+
+def get_organization_correlation_overview(
+    *,
+    organization: Organization,
+    actor: User,
+    window_minutes: int = DEFAULT_CORRELATION_WINDOW_MINUTES,
+    include_resolved: bool = False,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    """Return RBAC-filtered correlation clusters, duplicate warnings, and suspected root causes."""
+    bounded_window = clamp_window_minutes(window_minutes)
+    visible_incidents = list_incidents(
+        organization=organization,
+        actor=actor,
+        ordering="open_first",
+        resource_access_policy=resource_access_policy,
+    )
+    if not include_resolved:
+        visible_incidents = [
+            inc for inc in visible_incidents if inc.status in Incident.ACTIVE_STATUSES
+        ]
+    visible_incidents = visible_incidents[:40]
+
+    (
+        _,
+        _,
+        permitted_inc_svcs,
+        permitted_inc_envs,
+        _,
+        _,
+    ) = _build_actor_scope_filter(
+        organization=organization,
+        actor=actor,
+        resource_access_policy=resource_access_policy,
+    )
+
+    def _can_view_scope(svc_id: uuid.UUID, env_id: uuid.UUID | None) -> bool:
+        if env_id is not None:
+            return env_id in permitted_inc_envs
+        return svc_id in permitted_inc_svcs
+
+    incident_assessments: list[dict[str, Any]] = []
+    duplicate_clusters: list[dict[str, Any]] = []
+    cascade_clusters: list[dict[str, Any]] = []
+    seen_dup_pairs: set[tuple[str, str]] = set()
+    root_cause_counts: dict[str, dict[str, Any]] = {}
+    confirmed_count = 0
+
+    for inc in visible_incidents:
+        latest = (
+            IncidentRootCauseAssessment.objects.select_related("top_candidate_service")
+            .filter(organization=organization, incident=inc, is_latest=True)
+            .order_by("-assessment_version")
+            .first()
+        )
+        if latest is None:
+            latest = evaluate_incident_correlation_and_rca(
+                incident=inc,
+                window_minutes=bounded_window,
+                trigger_reason="overview_read",
+                actor=None,
+                record_timeline_on_change=False,
+            )
+
+        payload = latest.assessment_payload or {}
+        candidates = [
+            c
+            for c in payload.get("candidates", [])
+            if _is_uuid_in_set(c.get("service_id"), permitted_inc_svcs | {inc.service_id})
+        ]
+        confirmed = next(
+            (c for c in candidates if c.get("classification") == "confirmed_root_cause"),
+            None,
+        )
+        if confirmed:
+            confirmed_count += 1
+        top_cand = confirmed or next(
+            (c for c in candidates if c.get("classification") != "rejected_by_operator"),
+            None,
+        )
+        if top_cand:
+            rc_sid = str(top_cand["service_id"])
+            entry = root_cause_counts.setdefault(
+                rc_sid,
+                {
+                    "service_id": rc_sid,
+                    "service_name": top_cand.get("service_name"),
+                    "service_slug": top_cand.get("service_slug"),
+                    "incident_count": 0,
+                    "confirmed_count": 0,
+                },
+            )
+            entry["incident_count"] += 1
+            if confirmed and confirmed.get("service_id") == rc_sid:
+                entry["confirmed_count"] += 1
+
+        visible_dups = []
+        for dup in payload.get("duplicate_incident_candidates", []):
+            try:
+                dsid = uuid.UUID(dup.get("service_id", ""))
+                deid = uuid.UUID(dup["environment_id"]) if dup.get("environment_id") else None
+            except (TypeError, ValueError):
+                continue
+            if _can_view_scope(dsid, deid):
+                visible_dups.append(dup)
+                pair = tuple(sorted([str(inc.id), str(dup["incident_id"])]))
+                if pair not in seen_dup_pairs:
+                    seen_dup_pairs.add(pair)
+                    duplicate_clusters.append(
+                        {
+                            "primary_incident_id": str(inc.id),
+                            "primary_incident_title": inc.title,
+                            "duplicate_incident_id": dup["incident_id"],
+                            "duplicate_incident_title": dup["title"],
+                            "service_id": dup["service_id"],
+                            "service_name": dup["service_name"],
+                            "score": dup["score"],
+                            "confidence_level": dup["confidence_level"],
+                            "reasons": dup.get("reasons", []),
+                        }
+                    )
+
+        visible_links_count = sum(
+            1
+            for lnk in IncidentCorrelationLink.objects.select_related(
+                "related_alert", "related_incident"
+            )
+            .filter(organization=organization, incident=inc)
+            .exclude(status=IncidentCorrelationLink.Status.REJECTED)
+            if (
+                (lnk.related_alert and _can_view_scope(lnk.related_alert.service_id, lnk.related_alert.environment_id))
+                or (lnk.related_incident and _can_view_scope(lnk.related_incident.service_id, lnk.related_incident.environment_id))
+            )
+        )
+
+        if top_cand and top_cand.get("service_id") != str(inc.service_id):
+            cascade_clusters.append(
+                {
+                    "incident_id": str(inc.id),
+                    "incident_title": inc.title,
+                    "incident_service_id": str(inc.service_id),
+                    "incident_service_name": inc.service.name,
+                    "suspected_root_cause_service_id": top_cand["service_id"],
+                    "suspected_root_cause_service_name": top_cand["service_name"],
+                    "score": top_cand["score"],
+                    "confidence_level": top_cand["confidence_level"],
+                    "classification": top_cand["classification"],
+                }
+            )
+
+        incident_assessments.append(
+            {
+                "incident_id": str(inc.id),
+                "title": inc.title,
+                "status": inc.status,
+                "severity": inc.severity,
+                "service_id": str(inc.service_id),
+                "service_name": inc.service.name,
+                "environment_slug": inc.environment.slug if inc.environment_id else None,
+                "assessment_version": latest.assessment_version,
+                "top_candidate_service_id": top_cand["service_id"] if top_cand else None,
+                "top_candidate_service_name": top_cand["service_name"] if top_cand else None,
+                "top_confidence_score": top_cand["score"] if top_cand else None,
+                "top_confidence_level": (
+                    top_cand["confidence_level"]
+                    if top_cand
+                    else IncidentRootCauseAssessment.ConfidenceLevel.INSUFFICIENT
+                ),
+                "is_confirmed": bool(confirmed),
+                "duplicate_candidates_count": len(visible_dups),
+                "correlated_links_count": visible_links_count,
+            }
+        )
+
+    top_suspected = sorted(
+        root_cause_counts.values(),
+        key=lambda x: (x["confirmed_count"], x["incident_count"]),
+        reverse=True,
+    )[:5]
+
+    return {
+        "window_minutes": bounded_window,
+        "summary": {
+            "total_incidents": len(incident_assessments),
+            "incidents_with_confirmed_root_cause": confirmed_count,
+            "duplicate_cluster_count": len(duplicate_clusters),
+            "cascade_cluster_count": len(cascade_clusters),
+            "top_suspected_services": top_suspected,
+        },
+        "duplicate_clusters": duplicate_clusters,
+        "cascade_clusters": cascade_clusters,
+        "incident_assessments": incident_assessments,
+    }

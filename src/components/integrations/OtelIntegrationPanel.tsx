@@ -6,9 +6,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  ArchiveRestore,
   CheckCircle2,
   Copy,
   KeyRound,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCw,
@@ -17,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
+import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { EmptyState } from '../ui/EmptyState';
 import { StatusBadge, toneFromSeverity } from '../ui/StatusBadge';
 import {
@@ -30,10 +33,12 @@ import {
   ServiceIntegrationDto,
   createIntegrationCredential,
   createOpenTelemetryIntegration,
+  deleteServiceIntegration,
   listIntegrationCredentials,
   listOrganizationServices,
   listServiceEnvironments,
   listServiceIntegrations,
+  restoreServiceIntegration,
   revokeIntegrationCredential,
   rotateIntegrationCredential,
   runIntegrationCheck,
@@ -43,6 +48,10 @@ import {
 interface OtelIntegrationPanelProps {
   orgSlug: string;
   canManage: boolean;
+  canCreate?: boolean;
+  canUpdate?: boolean;
+  canManageSecrets?: boolean;
+  canDelete?: boolean;
   clientOptions: OtelClientOptions;
   onBearerTokenChange: (token: string) => void;
   onServicesLoaded?: (services: ApiServiceSummary[]) => void;
@@ -56,6 +65,7 @@ function statusBadgeTone(statusValue: string) {
 
 function deriveHealthState(it: ServiceIntegrationDto): IntegrationHealthState {
   if (it.health_state) return it.health_state;
+  if (it.status === 'archived') return 'archived';
   if (it.status === 'disabled') return 'disabled';
   if (it.status === 'error') return 'failing';
   if (
@@ -77,6 +87,9 @@ function healthStateBadgeMeta(state: IntegrationHealthState) {
   }
   if (state === 'failing') {
     return { label: 'FAILING', tone: 'critical' as const };
+  }
+  if (state === 'archived') {
+    return { label: 'ARCHIVED', tone: 'neutral' as const };
   }
   return { label: 'DISABLED', tone: 'neutral' as const };
 }
@@ -103,11 +116,19 @@ function normalizeHealthChecks(
 export const OtelIntegrationPanel: React.FC<OtelIntegrationPanelProps> = ({
   orgSlug,
   canManage,
+  canCreate,
+  canUpdate,
+  canManageSecrets,
+  canDelete,
   clientOptions,
   onBearerTokenChange,
   onServicesLoaded,
 }) => {
   const { t, pushToast } = useUiPreferences();
+  const effectiveCanCreate = canCreate ?? canManage;
+  const effectiveCanUpdate = canUpdate ?? canManage;
+  const effectiveCanManageSecrets = canManageSecrets ?? canManage;
+  const effectiveCanDelete = canDelete ?? canManage;
 
   const [services, setServices] = useState<ApiServiceSummary[]>([]);
   const [environments, setEnvironments] = useState<ApiEnvironmentSummary[]>([]);
@@ -122,8 +143,18 @@ export const OtelIntegrationPanel: React.FC<OtelIntegrationPanelProps> = ({
   const [credActionLoading, setCredActionLoading] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  const [includeArchived, setIncludeArchived] = useState<boolean>(false);
   const [showCreateForm, setShowCreateForm] = useState<boolean>(false);
+  const [editingIntegrationId, setEditingIntegrationId] = useState<string | null>(null);
+  const [editName, setEditName] = useState<string>('');
+  const [editExpectedServiceName, setEditExpectedServiceName] = useState<string>('');
+  const [editExpectedDeploymentEnv, setEditExpectedDeploymentEnv] = useState<string>('');
+  const [editStrictResourceMatch, setEditStrictResourceMatch] = useState<boolean>(false);
+  const [editEnableLogs, setEditEnableLogs] = useState<boolean>(true);
+  const [editEnableMetrics, setEditEnableMetrics] = useState<boolean>(true);
   const [showTokenBar, setShowTokenBar] = useState<boolean>(false);
+  const [pendingDeleteIntegration, setPendingDeleteIntegration] =
+    useState<ServiceIntegrationDto | null>(null);
 
   // Create OpenTelemetry Integration form state
   const [serviceId, setServiceId] = useState<string>('');
@@ -190,7 +221,14 @@ export const OtelIntegrationPanel: React.FC<OtelIntegrationPanelProps> = ({
     setErrorMessage(null);
     try {
       const [intRows, svcRows] = await Promise.all([
-        listServiceIntegrations(orgSlug, { definition_code: 'opentelemetry_otlp' }, clientOptions),
+        listServiceIntegrations(
+          orgSlug,
+          {
+            definition_code: 'opentelemetry_otlp',
+            include_archived: includeArchived || undefined,
+          },
+          clientOptions
+        ),
         listOrganizationServices(orgSlug, clientOptions).catch(() => [] as ApiServiceSummary[]),
       ]);
       setIntegrations(intRows);
@@ -221,6 +259,7 @@ export const OtelIntegrationPanel: React.FC<OtelIntegrationPanelProps> = ({
   }, [
     orgSlug,
     clientOptions,
+    includeArchived,
     serviceId,
     selectedIntegrationId,
     loadEnvironmentsForService,
@@ -231,13 +270,14 @@ export const OtelIntegrationPanel: React.FC<OtelIntegrationPanelProps> = ({
   useEffect(() => {
     void refreshIntegrations();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [orgSlug, clientOptions.bearerToken]);
+  }, [orgSlug, clientOptions.bearerToken, includeArchived]);
 
   const selectedIntegration =
     integrations.find((item) => item.id === selectedIntegrationId) || null;
 
   const handleSelectIntegration = async (intId: string) => {
     setSelectedIntegrationId(intId);
+    setEditingIntegrationId(null);
     setLatestCheck(null);
     await loadCredentialsForIntegration(intId);
   };
@@ -315,6 +355,96 @@ export const OtelIntegrationPanel: React.FC<OtelIntegrationPanelProps> = ({
       );
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleOpenEditForm = (integration: ServiceIntegrationDto) => {
+    setEditingIntegrationId(integration.id);
+    setEditName(integration.name);
+    setEditExpectedServiceName(integration.config?.expected_service_name || '');
+    setEditExpectedDeploymentEnv(integration.config?.expected_deployment_environment || '');
+    setEditStrictResourceMatch(Boolean(integration.config?.strict_resource_match));
+    setEditEnableLogs(integration.config?.enable_logs !== false);
+    setEditEnableMetrics(integration.config?.enable_metrics !== false);
+    setErrorMessage(null);
+  };
+
+  const handleSaveIntegrationEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedIntegration || editingIntegrationId !== selectedIntegration.id) return;
+    setSubmitting(true);
+    setErrorMessage(null);
+    try {
+      const updated = await updateServiceIntegration(
+        orgSlug,
+        selectedIntegration.id,
+        {
+          name: editName.trim() || selectedIntegration.name,
+          config: {
+            expected_service_name: editExpectedServiceName.trim() || undefined,
+            expected_deployment_environment: editExpectedDeploymentEnv.trim() || undefined,
+            strict_resource_match: editStrictResourceMatch,
+            enable_logs: editEnableLogs,
+            enable_metrics: editEnableMetrics,
+          },
+        },
+        clientOptions
+      );
+      setIntegrations((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
+      setEditingIntegrationId(null);
+      pushToast(
+        t('پیکربندی اتصال OpenTelemetry ذخیره شد.', 'OpenTelemetry integration configuration updated.'),
+        'success'
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleRestoreIntegration = async (integration: ServiceIntegrationDto) => {
+    setCredActionLoading(true);
+    setErrorMessage(null);
+    try {
+      await restoreServiceIntegration(orgSlug, integration.id, 'disabled', clientOptions);
+      setOneTimeSecret(null);
+      setLatestCheck(null);
+      pushToast(
+        t(
+          'اتصال بازیابی شد (در وضعیت غیرفعال). برای ارسال تله‌متری یک کلید OTLP جدید صادر کرده و اتصال را فعال کنید.',
+          'Integration restored in disabled state. Issue a new OTLP credential and enable it before resuming ingestion.'
+        ),
+        'info'
+      );
+      await refreshIntegrations();
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCredActionLoading(false);
+    }
+  };
+
+  const handleDeleteIntegration = async (integration: ServiceIntegrationDto) => {
+    setCredActionLoading(true);
+    setErrorMessage(null);
+    try {
+      await deleteServiceIntegration(orgSlug, integration.id, clientOptions);
+      setLatestCheck(null);
+      setOneTimeSecret(null);
+      setEditingIntegrationId(null);
+      pushToast(
+        t(
+          'اتصال OpenTelemetry بایگانی و تمام کلیدهای فعال آن باطل شدند.',
+          'Integration archived and all active credentials revoked.'
+        ),
+        'info'
+      );
+      await refreshIntegrations();
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCredActionLoading(false);
     }
   };
 
@@ -414,9 +544,11 @@ export const OtelIntegrationPanel: React.FC<OtelIntegrationPanelProps> = ({
 
   const handleCopyText = async (value: string, label: string) => {
     try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(value);
+      if (!navigator.clipboard?.writeText) {
+        pushToast(t('امکان کپی خودکار وجود نداشت.', 'Clipboard copy unavailable.'), 'warning');
+        return;
       }
+      await navigator.clipboard.writeText(value);
       pushToast(t(`${label} کپی شد.`, `${label} copied.`), 'info');
     } catch {
       pushToast(t('امکان کپی خودکار وجود نداشت.', 'Clipboard copy unavailable.'), 'warning');
@@ -468,6 +600,14 @@ service:
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs font-semibold cursor-pointer">
+            <input
+              type="checkbox"
+              checked={includeArchived}
+              onChange={(e) => setIncludeArchived(e.target.checked)}
+            />
+            <span>{t('نمایش بایگانی‌شده‌ها', 'Show Archived')}</span>
+          </label>
           <button
             type="button"
             onClick={() => setShowTokenBar((v) => !v)}
@@ -483,7 +623,7 @@ service:
             <RefreshCw className="w-3.5 h-3.5" />
             <span>{t('بروزرسانی', 'Refresh')}</span>
           </button>
-          {canManage && (
+          {effectiveCanCreate && (
             <button
               type="button"
               onClick={() => setShowCreateForm((v) => !v)}
@@ -860,29 +1000,169 @@ service:
                     {selectedIntegration.service_slug}/{selectedIntegration.environment_slug}
                   </p>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={credActionLoading}
+                    disabled={credActionLoading || selectedIntegration.status === 'archived'}
                     onClick={() => void handleRunHealthCheck()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs font-bold cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs font-bold cursor-pointer disabled:opacity-50"
                   >
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
                     <span>{t('بررسی سلامت اتصال', 'Run Check')}</span>
                   </button>
-                  {canManage && (
+                  {effectiveCanUpdate && selectedIntegration.status !== 'archived' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          editingIntegrationId === selectedIntegration.id
+                            ? setEditingIntegrationId(null)
+                            : handleOpenEditForm(selectedIntegration)
+                        }
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs font-bold cursor-pointer"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        <span>{t('ویرایش', 'Edit')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleIntegration(selectedIntegration)}
+                        className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs font-bold cursor-pointer"
+                      >
+                        {selectedIntegration.status === 'active'
+                          ? t('غیرفعال‌سازی', 'Disable')
+                          : t('فعال‌سازی', 'Enable')}
+                      </button>
+                    </>
+                  )}
+                  {effectiveCanUpdate && selectedIntegration.status === 'archived' && (
                     <button
                       type="button"
-                      onClick={() => void handleToggleIntegration(selectedIntegration)}
-                      className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs font-bold cursor-pointer"
+                      disabled={credActionLoading}
+                      onClick={() => void handleRestoreIntegration(selectedIntegration)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-bold cursor-pointer hover:bg-emerald-500 disabled:opacity-50"
                     >
-                      {selectedIntegration.status === 'active'
-                        ? t('غیرفعال‌سازی', 'Disable')
-                        : t('فعال‌سازی', 'Enable')}
+                      <ArchiveRestore className="w-3.5 h-3.5" />
+                      <span>{t('بازیابی اتصال', 'Restore')}</span>
+                    </button>
+                  )}
+                  {effectiveCanDelete && selectedIntegration.status !== 'archived' && (
+                    <button
+                      type="button"
+                      disabled={credActionLoading}
+                      onClick={() => setPendingDeleteIntegration(selectedIntegration)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300 text-xs font-bold cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>{t('قطع و بایگانی', 'Disconnect')}</span>
                     </button>
                   )}
                 </div>
               </div>
+
+              {selectedIntegration.status === 'archived' && (
+                <div className="p-3 rounded-xl border border-amber-500/40 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300">
+                  {t(
+                    'این اتصال بایگانی شده و تمام کلیدهای قبلی آن باطل مانده‌اند. پس از بازیابی باید کلید OTLP جدید صادر کنید.',
+                    'This integration is archived and prior keys remain revoked. Restore the integration and issue a new OTLP key before resuming ingestion.'
+                  )}
+                </div>
+              )}
+
+              {editingIntegrationId === selectedIntegration.id && (
+                <form
+                  onSubmit={handleSaveIntegrationEdit}
+                  className="p-3.5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3"
+                >
+                  <div className="text-xs font-extrabold">
+                    {t('ویرایش پیکربندی اتصال OpenTelemetry', 'Edit OpenTelemetry Integration')}
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-semibold mb-1">
+                        {t('نام اتصال', 'Edit Integration Name')}
+                      </label>
+                      <input
+                        type="text"
+                        aria-label={t('نام اتصال (ویرایش)', 'Edit integration name')}
+                        value={editName}
+                        onChange={(e) => setEditName(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold mb-1">
+                        {t('نام مورد انتظار service.name', 'Expected service.name')}
+                      </label>
+                      <input
+                        type="text"
+                        dir="ltr"
+                        aria-label={t('نام مورد انتظار سرویس (ویرایش)', 'Edit expected service.name')}
+                        value={editExpectedServiceName}
+                        onChange={(e) => setEditExpectedServiceName(e.target.value)}
+                        placeholder="checkout-api"
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold mb-1">
+                        {t('محیط مورد انتظار deployment.environment', 'Expected deployment.environment')}
+                      </label>
+                      <input
+                        type="text"
+                        dir="ltr"
+                        aria-label={t('محیط مورد انتظار (ویرایش)', 'Edit expected deployment.environment')}
+                        value={editExpectedDeploymentEnv}
+                        onChange={(e) => setEditExpectedDeploymentEnv(e.target.value)}
+                        placeholder="staging"
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs font-mono"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-4 text-xs">
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={editEnableLogs}
+                        onChange={(e) => setEditEnableLogs(e.target.checked)}
+                      />
+                      <span>{t('دریافت لاگ', 'Enable Logs')}</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={editEnableMetrics}
+                        onChange={(e) => setEditEnableMetrics(e.target.checked)}
+                      />
+                      <span>{t('دریافت متریک', 'Enable Metrics')}</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={editStrictResourceMatch}
+                        onChange={(e) => setEditStrictResourceMatch(e.target.checked)}
+                      />
+                      <span>{t('تطبیق سخت‌گیرانه', 'Strict Resource Match')}</span>
+                    </label>
+                  </div>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditingIntegrationId(null)}
+                      className="px-3 py-1 rounded-lg border border-[var(--border-subtle)] text-xs font-semibold cursor-pointer"
+                    >
+                      {t('انصراف', 'Cancel Edit')}
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={submitting}
+                      className="px-3 py-1 rounded-lg bg-emerald-600 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                    >
+                      {t('ذخیره تغییرات', 'Save Changes')}
+                    </button>
+                  </div>
+                </form>
+              )}
 
               {/* OTLP Endpoints & Collector snippet */}
               <div className="space-y-2">
@@ -999,7 +1279,7 @@ service:
                     <KeyRound className="w-3.5 h-3.5 text-emerald-500" />
                     <span>{t('کلیدهای احراز هویت OTLP (Bearer)', 'OTLP Ingestion Credentials')}</span>
                   </div>
-                  {canManage && (
+                  {effectiveCanManageSecrets && selectedIntegration.status !== 'archived' && (
                     <form onSubmit={handleIssueCredential} className="flex items-center gap-2">
                       <input
                         type="text"
@@ -1061,7 +1341,9 @@ service:
                           </div>
                         </div>
 
-                        {canManage && cred.status === 'active' && (
+                        {effectiveCanManageSecrets &&
+                          cred.status === 'active' &&
+                          selectedIntegration.status !== 'archived' && (
                           <div className="flex items-center gap-1.5">
                             <button
                               type="button"
@@ -1092,6 +1374,23 @@ service:
           )}
         </div>
       )}
+
+      <ConfirmDialog
+        open={!!pendingDeleteIntegration}
+        onClose={() => setPendingDeleteIntegration(null)}
+        onConfirm={() => {
+          if (!pendingDeleteIntegration) return;
+          void handleDeleteIntegration(pendingDeleteIntegration);
+        }}
+        tone="danger"
+        title={t('قطع اتصال و بایگانی OpenTelemetry', 'Disconnect & Archive Integration')}
+        description={t(
+          `با قطع اتصال "${pendingDeleteIntegration?.name || ''}" تمام کلیدهای OTLP فعال آن بلافاصله باطل می‌شوند و تاریخچه تله‌متری حفظ می‌گردد.`,
+          `Disconnect "${pendingDeleteIntegration?.name || ''}"? All active OTLP credentials will be revoked immediately while preserving historical telemetry.`
+        )}
+        confirmLabel={t('قطع و بایگانی اتصال', 'Disconnect & Archive')}
+        cancelLabel={t('انصراف', 'Cancel')}
+      />
     </section>
   );
 };

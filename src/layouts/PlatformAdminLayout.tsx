@@ -9,6 +9,7 @@ import { LogBridgeLogo } from '../components/common/LogBridgeLogo';
 import { ThemeLangControls } from '../components/common/ThemeLangControls';
 import { useUiPreferences } from '../context/UiPreferencesContext';
 import { useAuthSession } from '../context/AuthSessionContext';
+import { usePlatformStore } from '../context/PlatformStoreContext';
 import {
   Activity,
   BarChart3,
@@ -29,6 +30,7 @@ import {
 export const PlatformAdminLayout: React.FC = () => {
   const { t } = useUiPreferences();
   const { currentAccount, logout, activeSupportSession } = useAuthSession();
+  const { organizations } = usePlatformStore();
   const navigate = useNavigate();
   const location = useLocation();
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -185,7 +187,13 @@ export const PlatformAdminLayout: React.FC = () => {
             {activeSupportSession && (
               <button
                 type="button"
-                onClick={() => navigate(`/org/${organizationsSlug(activeSupportSession.targetOrganizationId)}/overview`)}
+                onClick={() => {
+                  const targetSlug =
+                    organizations.find((o) => o.id === activeSupportSession.targetOrganizationId)?.slug ||
+                    organizations[0]?.slug ||
+                    'hypershop';
+                  navigate(`/org/${targetSlug}/overview`);
+                }}
                 className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-violet-600 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
               >
                 <Eye className="w-3.5 h-3.5" />
@@ -214,11 +222,3 @@ export const PlatformAdminLayout: React.FC = () => {
     </div>
   );
 };
-
-function organizationsSlug(orgId: string): string {
-  if (orgId === 'org-ecom') return 'hypershop';
-  if (orgId === 'org-api') return 'payroute';
-  if (orgId === 'org-dev') return 'devcraft';
-  if (orgId === 'org-infra') return 'datanet';
-  return 'hypershop';
-}

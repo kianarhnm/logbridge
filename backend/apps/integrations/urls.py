@@ -10,6 +10,7 @@ from apps.integrations.views import (
     OpenTelemetryIntegrationCreateView,
     ServiceIntegrationDetailView,
     ServiceIntegrationListView,
+    ServiceIntegrationRestoreView,
 )
 
 urlpatterns = [
@@ -27,6 +28,11 @@ urlpatterns = [
         "integrations/<uuid:integration_id>/",
         ServiceIntegrationDetailView.as_view(),
         name="org-integration-detail",
+    ),
+    path(
+        "integrations/<uuid:integration_id>/restore/",
+        ServiceIntegrationRestoreView.as_view(),
+        name="org-integration-restore",
     ),
     path(
         "integrations/<uuid:integration_id>/credentials/",

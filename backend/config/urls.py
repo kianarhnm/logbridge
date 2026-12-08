@@ -27,6 +27,7 @@ urlpatterns = [
     path("api/v1/otlp/", include("apps.integrations.otlp_urls")),
     path("api/v1/expert/", include("apps.collaboration.expert_urls")),
     path("api/v1/knowledge/", include("apps.collaboration.knowledge_urls")),
+    path("api/v1/platform/", include("apps.platform_admin.urls")),
 ]
 
 

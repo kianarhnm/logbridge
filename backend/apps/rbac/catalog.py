@@ -78,6 +78,10 @@ NON_OPERATIONAL_READ_PERMISSION_CODES: frozenset[str] = frozenset(
         "evidence.view",
         "expert_request.view",
         "knowledge.view",
+        "analytics.view",
+        "slo.view",
+        "dependency.view",
+        "dependency.analyze",
         "audit.view",
     }
 )
@@ -101,7 +105,7 @@ PERMISSION_CATALOG: tuple[PermissionSpec, ...] = (
         description="Platform-level administration across tenant organizations.",
         category="platform",
         scope_type=ScopeType.PLATFORM,
-        is_implemented=False,
+        is_implemented=True,
     ),
     PermissionSpec(
         code="platform.audit.view",
@@ -109,7 +113,7 @@ PERMISSION_CATALOG: tuple[PermissionSpec, ...] = (
         description="Inspect platform-wide compliance and security audit streams.",
         category="platform",
         scope_type=ScopeType.PLATFORM,
-        is_implemented=False,
+        is_implemented=True,
     ),
     # Organization
     PermissionSpec(
@@ -265,6 +269,12 @@ PERMISSION_CATALOG: tuple[PermissionSpec, ...] = (
     PermissionSpec("service.update", "Update Services", "Update technical service definitions.", "services", ScopeType.SERVICE, is_implemented=True),
     PermissionSpec("service.delete", "Delete Services", "Archive or remove technical services.", "services", ScopeType.SERVICE, is_implemented=True),
     PermissionSpec("service.access.manage", "Manage Service Access", "Grant or revoke service-level access grants.", "services", ScopeType.SERVICE, is_implemented=True),
+    # Service Dependencies & Impact Analysis
+    PermissionSpec("dependency.view", "View Service Dependencies", "View service dependency topology, upstream/downstream maps, and history.", "services", ScopeType.SERVICE, is_implemented=True),
+    PermissionSpec("dependency.create", "Create Service Dependencies", "Configure manual service dependencies or promote observed telemetry dependencies.", "services", ScopeType.SERVICE, is_implemented=True),
+    PermissionSpec("dependency.update", "Update Service Dependencies", "Edit service dependency metadata, protocol, type, or active state.", "services", ScopeType.SERVICE, is_implemented=True),
+    PermissionSpec("dependency.archive", "Archive Service Dependencies", "Archive historical service dependencies without losing audit trail.", "services", ScopeType.SERVICE, is_implemented=True),
+    PermissionSpec("dependency.analyze", "Analyze Dependency Impact", "Run blast-radius and upstream/downstream impact analysis across services, incidents, and SLOs.", "services", ScopeType.SERVICE, is_implemented=True),
     # Environments (Phase 5.1 & 5.2 implemented)
     PermissionSpec("environment.view", "View Environments", "View permitted service environments.", "environments", ScopeType.ENVIRONMENT, is_implemented=True),
     PermissionSpec("environment.create", "Create Environments", "Create service environments.", "environments", ScopeType.SERVICE, is_implemented=True),
@@ -395,6 +405,7 @@ PERMISSION_CATALOG: tuple[PermissionSpec, ...] = (
         "Disconnect tool integrations.",
         "monitoring",
         ScopeType.ENVIRONMENT,
+        is_implemented=True,
     ),
     PermissionSpec(
         "integration.secret.manage",
@@ -404,7 +415,7 @@ PERMISSION_CATALOG: tuple[PermissionSpec, ...] = (
         ScopeType.ENVIRONMENT,
         is_implemented=True,
     ),
-    # Incidents (Phase 2 Incident Management implemented; reopen stays unimplemented)
+    # Incidents (Phase 2 Incident Management implemented including reopen on regression)
     PermissionSpec("incident.view", "View Incidents", "View incidents for granted services/environments.", "incidents", ScopeType.ENVIRONMENT, is_implemented=True),
     PermissionSpec("incident.create", "Create Incidents", "Open new operational incidents.", "incidents", ScopeType.ENVIRONMENT, is_implemented=True),
     PermissionSpec("incident.update", "Update Incidents", "Update incident metadata and severity.", "incidents", ScopeType.ENVIRONMENT, is_implemented=True),
@@ -413,25 +424,72 @@ PERMISSION_CATALOG: tuple[PermissionSpec, ...] = (
     PermissionSpec("incident.investigate", "Investigate Incidents", "Analyze telemetry and log evidence during investigation.", "incidents", ScopeType.ENVIRONMENT, is_implemented=True),
     PermissionSpec("incident.resolve", "Resolve Incidents", "Mark incidents resolved with root-cause summary.", "incidents", ScopeType.ENVIRONMENT, is_implemented=True),
     PermissionSpec("incident.close", "Close Incidents", "Close verified resolved incidents.", "incidents", ScopeType.ENVIRONMENT, is_implemented=True),
-    PermissionSpec("incident.reopen", "Reopen Incidents", "Reopen closed incidents on regression.", "incidents", ScopeType.ENVIRONMENT, is_implemented=False),
+    PermissionSpec("incident.reopen", "Reopen Incidents", "Reopen resolved or closed incidents on regression.", "incidents", ScopeType.ENVIRONMENT, is_implemented=True),
     PermissionSpec("incident.timeline.view", "View Incident Timeline", "Inspect chronological incident audit and investigation events.", "incidents", ScopeType.ENVIRONMENT, is_implemented=True),
     PermissionSpec("incident.timeline.create", "Add Incident Notes", "Append investigation notes to active or resolved incident timelines.", "incidents", ScopeType.ENVIRONMENT, is_implemented=True),
-    # Privacy and expert collaboration (Phase 2.2 implemented; marketplace proposal bidding remains unimplemented)
+    # Privacy and expert collaboration (Phase 2.2 + 3.1 open marketplace proposals implemented)
     PermissionSpec("evidence.view", "View Evidence", "Inspect collected incident evidence.", "collaboration", ScopeType.ENVIRONMENT, is_implemented=True),
     PermissionSpec("evidence.sanitize", "Sanitize Evidence", "Redact sensitive secrets and PII in evidence artifacts.", "collaboration", ScopeType.ENVIRONMENT, is_implemented=True),
     PermissionSpec("evidence.approve", "Approve Evidence", "Approve sanitized evidence artifacts for external expert sharing.", "collaboration", ScopeType.ENVIRONMENT, is_implemented=True),
     PermissionSpec("expert_request.view", "View Expert Requests", "View expert collaboration requests.", "collaboration", ScopeType.ORGANIZATION, is_implemented=True),
     PermissionSpec("expert_request.create", "Create Expert Requests", "Create scoped expert collaboration requests.", "collaboration", ScopeType.ORGANIZATION, is_implemented=True),
     PermissionSpec("expert_request.manage", "Manage Expert Requests", "Update or cancel expert collaboration requests.", "collaboration", ScopeType.ORGANIZATION, is_implemented=True),
-    PermissionSpec("expert_proposal.review", "Review Expert Proposals", "Review and select external specialist proposals.", "collaboration", ScopeType.ORGANIZATION, is_implemented=False),
+    PermissionSpec("expert_proposal.review", "Review Expert Proposals", "Review and select external specialist proposals.", "collaboration", ScopeType.ORGANIZATION, is_implemented=True),
     PermissionSpec("collaboration.manage", "Manage Collaboration", "Manage active collaboration rooms and sessions.", "collaboration", ScopeType.ORGANIZATION, is_implemented=True),
     PermissionSpec("resolution_report.review", "Review Resolution Reports", "Review and approve expert resolution reports.", "collaboration", ScopeType.ORGANIZATION, is_implemented=True),
     PermissionSpec("knowledge.view", "View Knowledge Base", "Read approved organizational incident resolutions.", "collaboration", ScopeType.ORGANIZATION, is_implemented=True),
     PermissionSpec("knowledge.manage", "Manage Knowledge Base", "Create, approve, and curate organizational resolution articles.", "collaboration", ScopeType.ORGANIZATION, is_implemented=True),
     PermissionSpec("knowledge.publish", "Publish Public Knowledge", "Publish sanitized resolution articles with public visibility.", "collaboration", ScopeType.ORGANIZATION, is_implemented=True),
     # Analytics and audit
-    PermissionSpec("analytics.view", "View Analytics", "View organization operational analytics.", "analytics", ScopeType.ORGANIZATION),
-    PermissionSpec("analytics.export", "Export Analytics", "Export organization analytics reports.", "analytics", ScopeType.ORGANIZATION),
+    PermissionSpec(
+        "analytics.view",
+        "View Analytics",
+        "View organization operational analytics.",
+        "analytics",
+        ScopeType.ORGANIZATION,
+        is_implemented=True,
+    ),
+    PermissionSpec(
+        "analytics.export",
+        "Export Analytics",
+        "Export organization analytics reports.",
+        "analytics",
+        ScopeType.ORGANIZATION,
+        is_implemented=True,
+    ),
+    # Service Level Objectives & Error Budgets
+    PermissionSpec(
+        "slo.view",
+        "View SLOs",
+        "View Service Level Objectives, error budget status, and evaluations.",
+        "slos",
+        ScopeType.ENVIRONMENT,
+        is_implemented=True,
+    ),
+    PermissionSpec(
+        "slo.create",
+        "Create SLOs",
+        "Create Service Level Objectives for permitted services and environments.",
+        "slos",
+        ScopeType.ENVIRONMENT,
+        is_implemented=True,
+    ),
+    PermissionSpec(
+        "slo.update",
+        "Update SLOs",
+        "Update and evaluate Service Level Objectives for permitted services and environments.",
+        "slos",
+        ScopeType.ENVIRONMENT,
+        is_implemented=True,
+    ),
+    PermissionSpec(
+        "slo.archive",
+        "Archive SLOs",
+        "Archive Service Level Objectives for permitted services and environments.",
+        "slos",
+        ScopeType.ENVIRONMENT,
+        is_implemented=True,
+    ),
     PermissionSpec(
         "audit.view",
         "View Organization Audit Logs",
@@ -471,11 +529,23 @@ DEFAULT_ORG_ADMIN_PERMISSIONS: tuple[str, ...] = (
     "expert_request.view",
     "expert_request.create",
     "expert_request.manage",
+    "expert_proposal.review",
     "collaboration.manage",
     "resolution_report.review",
     "knowledge.view",
     "knowledge.manage",
     "knowledge.publish",
+    "analytics.view",
+    "analytics.export",
+    "slo.view",
+    "slo.create",
+    "slo.update",
+    "slo.archive",
+    "dependency.view",
+    "dependency.create",
+    "dependency.update",
+    "dependency.archive",
+    "dependency.analyze",
     "audit.view",
 )
 
@@ -494,10 +564,7 @@ DEFAULT_VIEWER_PERMISSIONS: tuple[str, ...] = (
 )
 
 # Documented future capabilities reserved for Phase 5+ when those modules are implemented.
-PLANNED_ORG_ADMIN_PERMISSIONS: tuple[str, ...] = (
-    "analytics.view",
-    "analytics.export",
-)
+PLANNED_ORG_ADMIN_PERMISSIONS: tuple[str, ...] = ()
 
 PLANNED_OPERATOR_PERMISSIONS: tuple[str, ...] = (
     "service.view",

@@ -134,6 +134,7 @@ class ServiceIntegration(UUIDTimestampedModel):
         ACTIVE = "active", "Active"
         DISABLED = "disabled", "Disabled"
         ERROR = "error", "Error"
+        ARCHIVED = "archived", "Archived"
 
     organization = models.ForeignKey(
         "organizations.Organization",
@@ -210,6 +211,7 @@ class ServiceIntegration(UUIDTimestampedModel):
         constraints = [
             models.UniqueConstraint(
                 fields=["organization", "service", "environment", "definition"],
+                condition=~Q(status="archived"),
                 name="uniq_service_env_integration_def",
             ),
             models.CheckConstraint(
@@ -217,7 +219,7 @@ class ServiceIntegration(UUIDTimestampedModel):
                 name="chk_svc_int_software_only",
             ),
             models.CheckConstraint(
-                condition=Q(status__in=["active", "disabled", "error"]),
+                condition=Q(status__in=["active", "disabled", "error", "archived"]),
                 name="chk_svc_int_valid_status",
             ),
         ]
@@ -279,6 +281,8 @@ class ServiceIntegration(UUIDTimestampedModel):
 
     def get_health_state(self) -> str:
         """Compute honest operational health state from persisted status & telemetry timestamps."""
+        if self.status == self.Status.ARCHIVED:
+            return "archived"
         if self.status == self.Status.DISABLED:
             return "disabled"
         if self.status == self.Status.ERROR:

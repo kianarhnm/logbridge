@@ -8,6 +8,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
 import { useAuthSession } from '../../context/AuthSessionContext';
 import { usePlatformStore } from '../../context/PlatformStoreContext';
+import { useResolvedExpert } from '../../hooks/useResolvedWorkspace';
 import { CANONICAL_MODULES, getModuleMeta } from '../../demo/modulesMeta';
 import { calculateExpertMatch } from '../../services/expertService';
 import {
@@ -35,12 +36,9 @@ import {
   Trash2,
 } from 'lucide-react';
 import { LiveExpertWorkspacePanel } from '../../components/collaboration/LiveExpertWorkspacePanel';
+import { DataModeToggle } from '../../components/common/LiveBackendControls';
 
-function useCurrentExpert() {
-  const { currentAccount } = useAuthSession();
-  const { experts } = usePlatformStore();
-  return experts.find((e) => e.id === currentAccount?.expertProfileId) || experts[0];
-}
+
 
 const ExpertProfileSubNav: React.FC<{
   active: 'profile' | 'skills' | 'employment' | 'credentials';
@@ -76,11 +74,11 @@ export const ExpertOverviewPage: React.FC = () => {
   const { lang, t } = useUiPreferences();
   const { apiBearerToken } = useAuthSession();
   const { expertRequests, proposals, projects, expertEarnings } = usePlatformStore();
-  const currentExpert = useCurrentExpert();
+  const { expert: currentExpert, isDemoExpert } = useResolvedExpert();
   const navigate = useNavigate();
 
   const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
-    apiBearerToken.trim() ? 'api' : 'demo'
+    !isDemoExpert || apiBearerToken.trim() ? 'api' : 'demo'
   );
 
   const approvedOpportunities = expertRequests.filter(
@@ -371,10 +369,10 @@ export const ExpertProfilePage: React.FC = () => {
   const { lang, t, pushToast } = useUiPreferences();
   const { apiBearerToken } = useAuthSession();
   const { updateExpertProfile } = usePlatformStore();
-  const currentExpert = useCurrentExpert();
+  const { expert: currentExpert, isDemoExpert } = useResolvedExpert();
 
   const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
-    apiBearerToken.trim() ? 'api' : 'demo'
+    !isDemoExpert || apiBearerToken.trim() ? 'api' : 'demo'
   );
   const [titleEn, setTitleEn] = useState(currentExpert.title.en);
   const [titleFa, setTitleFa] = useState(currentExpert.title.fa);
@@ -509,9 +507,13 @@ export const ExpertProfilePage: React.FC = () => {
 
 export const ExpertSkillsPage: React.FC = () => {
   const { lang, t, pushToast } = useUiPreferences();
+  const { apiBearerToken } = useAuthSession();
   const { updateExpertProfile } = usePlatformStore();
-  const currentExpert = useCurrentExpert();
+  const { expert: currentExpert, isDemoExpert } = useResolvedExpert();
 
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    !isDemoExpert || apiBearerToken.trim() ? 'api' : 'demo'
+  );
   const [name, setName] = useState('');
   const [moduleId, setModuleId] = useState<MonitoringModuleId>(currentExpert.modules[0] || 'software');
   const [years, setYears] = useState(5);
@@ -552,7 +554,23 @@ export const ExpertSkillsPage: React.FC = () => {
         subtitle={t('مهارت‌های ساختاریافته مستقیماً در الگوریتم تطابق درخواست‌های سازمان استفاده می‌شوند.', 'Structured competencies power deterministic matching with organization incident requests.')}
       />
 
-      <ExpertProfileSubNav active="skills" />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <ExpertProfileSubNav active="skills" />
+        <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+      </div>
+
+      {dataSourceMode === 'api' ? (
+        <LiveExpertWorkspacePanel defaultFocus="profile" />
+      ) : (
+        <>
+      {!isDemoExpert && (
+        <DemoNotice
+          text={t(
+            'تغییرات این بخش در فضای دمو ذخیره می‌شود؛ برای مدیریت مهارت‌های واقعی از حالت API زنده بکند استفاده کنید.',
+            'Entries below reflect the local demo sandbox. Switch to Live Backend API mode above to persist backend profile & skills.'
+          )}
+        />
+      )}
 
       <form onSubmit={handleAdd} className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] grid grid-cols-1 sm:grid-cols-5 gap-3 items-end text-xs">
         <label className="space-y-1 sm:col-span-2 block">
@@ -611,6 +629,8 @@ export const ExpertSkillsPage: React.FC = () => {
           );
         })}
       </div>
+        </>
+      )}
     </div>
   );
 };
@@ -618,7 +638,7 @@ export const ExpertSkillsPage: React.FC = () => {
 export const ExpertEmploymentPage: React.FC = () => {
   const { t, pushToast } = useUiPreferences();
   const { updateExpertProfile } = usePlatformStore();
-  const currentExpert = useCurrentExpert();
+  const { expert: currentExpert, isDemoExpert } = useResolvedExpert();
 
   const [company, setCompany] = useState('');
   const [role, setRole] = useState('');
@@ -653,6 +673,15 @@ export const ExpertEmploymentPage: React.FC = () => {
       />
 
       <ExpertProfileSubNav active="employment" />
+
+      {!isDemoExpert && (
+        <DemoNotice
+          text={t(
+            'سوابق شغلی این صفحه در فضای دمو ذخیره می‌شود و بخشی از پروفایل بکند شما نیست.',
+            'Employment entries in this view belong to the browser demo sandbox.'
+          )}
+        />
+      )}
 
       <form onSubmit={handleAdd} className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
         <input value={company} onChange={(e) => setCompany(e.target.value)} placeholder={t('نام شرکت / سازمان', 'Company Name')} className="px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]" />
@@ -700,7 +729,7 @@ export const ExpertEmploymentPage: React.FC = () => {
 export const ExpertCredentialsPage: React.FC = () => {
   const { t, pushToast } = useUiPreferences();
   const { updateExpertProfile } = usePlatformStore();
-  const currentExpert = useCurrentExpert();
+  const { expert: currentExpert, isDemoExpert } = useResolvedExpert();
 
   const [title, setTitle] = useState('');
   const [issuer, setIssuer] = useState('');
@@ -740,6 +769,15 @@ export const ExpertCredentialsPage: React.FC = () => {
       />
 
       <ExpertProfileSubNav active="credentials" />
+
+      {!isDemoExpert && (
+        <DemoNotice
+          text={t(
+            'بررسی وضعیت احراز صلاحیت زنده بکند در صفحه پروفایل (حالت API زنده بکند) نمایش داده می‌شود.',
+            'Live backend verification standing is shown under Profile -> Live Backend API; credential form below updates the demo sandbox.'
+          )}
+        />
+      )}
 
       <div className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3">

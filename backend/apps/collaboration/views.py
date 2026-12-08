@@ -20,6 +20,7 @@ from apps.collaboration.serializers import (
     CollaborationInviteSerializer,
     CollaborationMessageCreateSerializer,
     CollaborationMessageSerializer,
+    CollaborationProposalOrgSerializer,
     CollaborationRejectSerializer,
     CollaborationRequestOrgSerializer,
     CollaborationRevokeCancelSerializer,
@@ -30,48 +31,62 @@ from apps.collaboration.serializers import (
     ExpertDiscoverySerializer,
     ExpertOwnProfileSerializer,
     ExpertProfileWriteSerializer,
+    ExpertProposalOwnSerializer,
+    ExpertProposalSubmitSerializer,
     ExpertResolutionSubmitSerializer,
     KnowledgeArticleCreateSerializer,
     KnowledgeArticleOrgSerializer,
     KnowledgeArticlePublishSerializer,
+    MarketplaceOpportunitySerializer,
+    MarketplacePublishSerializer,
+    OrganizationProposalDecisionSerializer,
     OrganizationResolutionReviewSerializer,
     PublicKnowledgeArticleSerializer,
     SkillSerializer,
 )
 from apps.collaboration.services import (
     accept_collaboration_invitation,
+    accept_collaboration_proposal,
     approve_evidence_share,
     approve_knowledge_article,
     cancel_collaboration_request,
     complete_collaboration_request,
     create_collaboration_request,
     create_knowledge_article,
+    decline_collaboration_proposal,
     discover_experts_by_skill,
     get_collaboration_request_for_org,
     get_expert_approved_evidence_share,
     get_expert_collaboration_detail,
     get_expert_profile_for_user,
+    get_marketplace_opportunity_detail_for_expert,
     get_org_knowledge_article,
     get_public_knowledge_article,
     invite_expert_to_collaboration,
     list_collaboration_messages_for_expert,
     list_collaboration_messages_for_org,
+    list_collaboration_proposals_for_org,
     list_collaboration_requests,
     list_evidence_shares_for_org,
     list_expert_collaborations,
     list_expert_invitations,
+    list_marketplace_opportunities_for_expert,
     list_org_knowledge_articles,
+    list_own_expert_proposals,
     list_public_knowledge_articles,
     list_skill_catalog,
     post_collaboration_message_for_expert,
     post_collaboration_message_for_org,
     preview_evidence_for_collaboration,
+    publish_collaboration_to_marketplace,
     publish_knowledge_article,
     register_or_update_expert_profile,
     reject_collaboration_invitation,
     review_expert_resolution,
     revoke_collaboration_access,
+    submit_expert_proposal,
     submit_expert_resolution,
+    withdraw_expert_proposal,
 )
 from apps.organizations.tenancy import resolve_organization_for_user
 
@@ -917,3 +932,255 @@ class PublicKnowledgeArticleDetailView(APIView):
             {"article": PublicKnowledgeArticleSerializer(article).data},
             status=status.HTTP_200_OK,
         )
+
+
+# ---------------------------------------------------------------------------
+# Phase 3.1 — Open Expert Marketplace & Proposal Selection Views
+# ---------------------------------------------------------------------------
+
+
+class OrganizationCollaborationPublishMarketplaceView(APIView):
+    """Publish a sanitized collaboration request to verified marketplace experts."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Collaboration"],
+        summary="Publish collaboration request to verified expert marketplace",
+        request=MarketplacePublishSerializer,
+        responses={200: CollaborationRequestOrgSerializer()},
+    )
+    def post(self, request: Request, slug: str, collab_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = MarketplacePublishSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        collab = publish_collaboration_to_marketplace(
+            organization=org,
+            actor=request.user,
+            collab_id=collab_id,
+            correlation_id=_get_correlation_id(request),
+            **serializer.validated_data,
+        )
+        return Response(
+            {"collaboration": CollaborationRequestOrgSerializer(collab).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class OrganizationCollaborationProposalListView(APIView):
+    """List submitted expert proposals on a collaboration request."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Collaboration"],
+        summary="List expert proposals for collaboration request",
+        responses={200: CollaborationProposalOrgSerializer(many=True)},
+    )
+    def get(self, request: Request, slug: str, collab_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        proposals = list_collaboration_proposals_for_org(
+            organization=org,
+            actor=request.user,
+            collab_id=collab_id,
+        )
+        return Response(
+            {"results": CollaborationProposalOrgSerializer(proposals, many=True).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class OrganizationCollaborationProposalAcceptView(APIView):
+    """Accept one winning proposal, decline competitors, and issue CollaborationAccessGrant."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Collaboration"],
+        summary="Accept expert proposal and activate collaboration",
+        request=OrganizationProposalDecisionSerializer,
+        responses={200: CollaborationRequestOrgSerializer()},
+    )
+    def post(
+        self,
+        request: Request,
+        slug: str,
+        collab_id: uuid.UUID,
+        proposal_id: uuid.UUID,
+    ) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = OrganizationProposalDecisionSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        collab, proposal, grant = accept_collaboration_proposal(
+            organization=org,
+            actor=request.user,
+            collab_id=collab_id,
+            proposal_id=proposal_id,
+            correlation_id=_get_correlation_id(request),
+            **serializer.validated_data,
+        )
+        return Response(
+            {
+                "collaboration": CollaborationRequestOrgSerializer(collab).data,
+                "proposal": CollaborationProposalOrgSerializer(proposal).data,
+                "grant": CollaborationAccessGrantSerializer(grant).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class OrganizationCollaborationProposalDeclineView(APIView):
+    """Decline a submitted expert proposal."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Collaboration"],
+        summary="Decline expert proposal",
+        request=OrganizationProposalDecisionSerializer,
+        responses={200: CollaborationProposalOrgSerializer()},
+    )
+    def post(
+        self,
+        request: Request,
+        slug: str,
+        collab_id: uuid.UUID,
+        proposal_id: uuid.UUID,
+    ) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = OrganizationProposalDecisionSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        proposal = decline_collaboration_proposal(
+            organization=org,
+            actor=request.user,
+            collab_id=collab_id,
+            proposal_id=proposal_id,
+            comment=serializer.validated_data.get("comment", ""),
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {"proposal": CollaborationProposalOrgSerializer(proposal).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class ExpertMarketplaceOpportunityListView(APIView):
+    """List open marketplace opportunities with approved sanitized EvidenceShare snapshots."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Expert"],
+        summary="List open sanitized marketplace opportunities",
+        parameters=[
+            OpenApiParameter(name="module", type=str, required=False),
+            OpenApiParameter(name="skill", type=str, required=False),
+            OpenApiParameter(name="search", type=str, required=False),
+        ],
+        responses={200: MarketplaceOpportunitySerializer(many=True)},
+    )
+    def get(self, request: Request) -> Response:
+        items = list_marketplace_opportunities_for_expert(
+            user=request.user,
+            module=request.query_params.get("module"),
+            skill_slug=request.query_params.get("skill"),
+            search=request.query_params.get("search"),
+        )
+        return Response(
+            {"results": MarketplaceOpportunitySerializer(items, many=True).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class ExpertMarketplaceOpportunityDetailView(APIView):
+    """Retrieve sanitized open opportunity detail + approved EvidenceShare snapshot."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Expert"],
+        summary="Get sanitized marketplace opportunity detail",
+        responses={200: MarketplaceOpportunitySerializer()},
+    )
+    def get(self, request: Request, collab_id: uuid.UUID) -> Response:
+        collab, share, own_proposal = get_marketplace_opportunity_detail_for_expert(
+            user=request.user,
+            collab_id=collab_id,
+        )
+        return Response(
+            {
+                "opportunity": MarketplaceOpportunitySerializer(collab).data,
+                "evidence_share": EvidenceShareDetailSerializer(share).data,
+                "own_proposal": ExpertProposalOwnSerializer(own_proposal).data
+                if own_proposal
+                else None,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class ExpertOpportunityProposalSubmitView(APIView):
+    """Submit a proposal on an open sanitized marketplace opportunity."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Expert"],
+        summary="Submit expert proposal on open opportunity",
+        request=ExpertProposalSubmitSerializer,
+        responses={201: ExpertProposalOwnSerializer()},
+    )
+    def post(self, request: Request, collab_id: uuid.UUID) -> Response:
+        serializer = ExpertProposalSubmitSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        proposal = submit_expert_proposal(
+            user=request.user,
+            collab_id=collab_id,
+            correlation_id=_get_correlation_id(request),
+            **serializer.validated_data,
+        )
+        return Response(
+            {"proposal": ExpertProposalOwnSerializer(proposal).data},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class ExpertOwnProposalListView(APIView):
+    """List proposals submitted by caller's ExpertProfile."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Expert"],
+        summary="List own expert proposals",
+        responses={200: ExpertProposalOwnSerializer(many=True)},
+    )
+    def get(self, request: Request) -> Response:
+        items = list_own_expert_proposals(user=request.user)
+        return Response(
+            {"results": ExpertProposalOwnSerializer(items, many=True).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class ExpertOwnProposalWithdrawView(APIView):
+    """Withdraw a pending submitted proposal owned by caller."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Expert"],
+        summary="Withdraw own submitted expert proposal",
+        responses={200: ExpertProposalOwnSerializer()},
+    )
+    def post(self, request: Request, proposal_id: uuid.UUID) -> Response:
+        proposal = withdraw_expert_proposal(
+            user=request.user,
+            proposal_id=proposal_id,
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {"proposal": ExpertProposalOwnSerializer(proposal).data},
+            status=status.HTTP_200_OK,
+        )
+

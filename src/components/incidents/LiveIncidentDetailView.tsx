@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   Activity,
@@ -11,10 +11,12 @@ import {
   CheckCircle2,
   Clock,
   Edit3,
+  GitBranch,
   KeyRound,
   Lock,
   MessageSquarePlus,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
 } from 'lucide-react';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
@@ -23,12 +25,14 @@ import {
   AuthorizationMeDto,
   IncidentAlertDto,
   IncidentApiError,
+  IncidentCorrelationResponseDto,
   IncidentDto,
   IncidentEvidenceResponseDto,
   IncidentSeverity,
   IncidentTimelineEventDto,
   IntegrationHealthState,
   OrgMemberSummaryDto,
+  RecordCorrelationDecisionPayload,
   acknowledgeIncident,
   addIncidentNote,
   assignIncident,
@@ -36,24 +40,29 @@ import {
   closeIncident,
   getAuthorizationMe,
   getIncident,
+  getIncidentCorrelation,
   getIncidentEvidence,
   investigateIncident,
   listIncidentAlerts,
   listIncidentTimeline,
   listOrganizationMembers,
+  recordIncidentCorrelationDecision,
+  reevaluateIncidentCorrelation,
+  reopenIncident,
   resolveIncident,
   updateIncident,
 } from '../../services/incidentApiService';
 import { PageHeader } from '../ui/PageHeader';
 import { Modal } from '../ui/Modal';
 import { LiveIncidentCollaborationTab } from '../collaboration/LiveIncidentCollaborationTab';
+import { LiveIncidentCorrelationPanel } from './LiveIncidentCorrelationPanel';
 
 interface LiveIncidentDetailViewProps {
   orgSlug: string;
   incidentId: string;
 }
 
-type DetailTab = 'overview' | 'alerts' | 'evidence' | 'timeline' | 'collaboration';
+type DetailTab = 'overview' | 'correlation' | 'alerts' | 'evidence' | 'timeline' | 'collaboration';
 
 const SEVERITY_CHOICES: IncidentSeverity[] = [
   'critical',
@@ -167,6 +176,13 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
   const [evidence, setEvidence] = useState<IncidentEvidenceResponseDto | null>(null);
   const [members, setMembers] = useState<OrgMemberSummaryDto[]>([]);
   const [authMe, setAuthMe] = useState<AuthorizationMeDto | null>(null);
+  const [correlation, setCorrelation] = useState<IncidentCorrelationResponseDto | null>(null);
+  const [correlationLoading, setCorrelationLoading] = useState<boolean>(false);
+  const [correlationError, setCorrelationError] = useState<string | null>(null);
+  const [correlationErrorStatus, setCorrelationErrorStatus] = useState<number | null>(null);
+  const [correlationWindowMinutes, setCorrelationWindowMinutes] = useState<number>(30);
+  const correlationWindowRef = useRef<number>(30);
+  correlationWindowRef.current = correlationWindowMinutes;
 
   const [loading, setLoading] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -185,6 +201,11 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
   // Resolve modal
   const [resolveOpen, setResolveOpen] = useState<boolean>(false);
   const [resolutionSummary, setResolutionSummary] = useState<string>('');
+
+  // Reopen modal
+  const [reopenOpen, setReopenOpen] = useState<boolean>(false);
+  const [reopenReason, setReopenReason] = useState<string>('');
+  const [reopenTargetStatus, setReopenTargetStatus] = useState<'open' | 'investigating'>('open');
 
   // Transition optional note & severity selector
   const [transitionNote, setTransitionNote] = useState<string>('');
@@ -217,12 +238,13 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
       setEditDescription(inc.description || '');
       setSelectedSeverity(inc.severity);
 
-      const [tlRes, alertsRes, evRes, memRes, meRes] = await Promise.allSettled([
+      const [tlRes, alertsRes, evRes, memRes, meRes, corrRes] = await Promise.allSettled([
         listIncidentTimeline(orgSlug, incidentId, clientOptions),
         listIncidentAlerts(orgSlug, incidentId, clientOptions),
         getIncidentEvidence(orgSlug, incidentId, clientOptions),
         listOrganizationMembers(orgSlug, clientOptions),
         getAuthorizationMe(orgSlug, clientOptions),
+        getIncidentCorrelation(orgSlug, incidentId, correlationWindowRef.current, clientOptions),
       ]);
 
       setTimeline(tlRes.status === 'fulfilled' ? tlRes.value : []);
@@ -234,6 +256,22 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
           : []
       );
       setAuthMe(meRes.status === 'fulfilled' ? meRes.value : null);
+
+      if (corrRes.status === 'fulfilled') {
+        setCorrelation(corrRes.value);
+        setCorrelationError(null);
+        setCorrelationErrorStatus(null);
+      } else {
+        setCorrelation(null);
+        const err = corrRes.reason;
+        if (err instanceof IncidentApiError) {
+          setCorrelationErrorStatus(err.status);
+          setCorrelationError(err.message);
+        } else {
+          setCorrelationErrorStatus(null);
+          setCorrelationError(err instanceof Error ? err.message : String(err));
+        }
+      }
     } catch (err) {
       setIncident(null);
       if (err instanceof IncidentApiError) {
@@ -252,15 +290,83 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
   }, [loadAll]);
 
   const refreshTimelineAndEvidence = useCallback(async () => {
-    const [tlRes, evRes, alertsRes] = await Promise.allSettled([
+    const [tlRes, evRes, alertsRes, corrRes] = await Promise.allSettled([
       listIncidentTimeline(orgSlug, incidentId, clientOptions),
       getIncidentEvidence(orgSlug, incidentId, clientOptions),
       listIncidentAlerts(orgSlug, incidentId, clientOptions),
+      getIncidentCorrelation(orgSlug, incidentId, correlationWindowMinutes, clientOptions),
     ]);
     if (tlRes.status === 'fulfilled') setTimeline(tlRes.value);
     if (evRes.status === 'fulfilled') setEvidence(evRes.value);
     if (alertsRes.status === 'fulfilled') setAlerts(alertsRes.value);
-  }, [orgSlug, incidentId, clientOptions]);
+    if (corrRes.status === 'fulfilled') {
+      setCorrelation(corrRes.value);
+      setCorrelationError(null);
+      setCorrelationErrorStatus(null);
+    }
+  }, [orgSlug, incidentId, clientOptions, correlationWindowMinutes]);
+
+  const refreshCorrelation = useCallback(
+    async (minutes = correlationWindowMinutes) => {
+      setCorrelationLoading(true);
+      setCorrelationError(null);
+      setCorrelationErrorStatus(null);
+      try {
+        const res = await getIncidentCorrelation(orgSlug, incidentId, minutes, clientOptions);
+        setCorrelation(res);
+      } catch (err) {
+        if (err instanceof IncidentApiError) {
+          setCorrelationErrorStatus(err.status);
+          setCorrelationError(err.message);
+        } else {
+          setCorrelationErrorStatus(null);
+          setCorrelationError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        setCorrelationLoading(false);
+      }
+    },
+    [orgSlug, incidentId, clientOptions, correlationWindowMinutes]
+  );
+
+  const handleWindowChange = (minutes: number) => {
+    setCorrelationWindowMinutes(minutes);
+    void refreshCorrelation(minutes);
+  };
+
+  const handleReevaluateCorrelation = async (minutes: number) => {
+    if (!incident) return;
+    await runAction(async () => {
+      const updated = await reevaluateIncidentCorrelation(
+        orgSlug,
+        incident.id,
+        minutes,
+        clientOptions
+      );
+      setCorrelation(updated);
+      setCorrelationError(null);
+      setCorrelationErrorStatus(null);
+      const tlRes = await listIncidentTimeline(orgSlug, incident.id, clientOptions).catch(() => null);
+      if (tlRes) setTimeline(tlRes);
+    }, t('همبستگی و علت ریشه‌ای با موفقیت بازارزیابی شد.', 'Correlation & root cause analysis re-evaluated.'));
+  };
+
+  const handleRecordCorrelationDecision = async (payload: RecordCorrelationDecisionPayload) => {
+    if (!incident) return;
+    await runAction(async () => {
+      const updated = await recordIncidentCorrelationDecision(
+        orgSlug,
+        incident.id,
+        payload,
+        clientOptions
+      );
+      setCorrelation(updated);
+      setCorrelationError(null);
+      setCorrelationErrorStatus(null);
+      const tlRes = await listIncidentTimeline(orgSlug, incident.id, clientOptions).catch(() => null);
+      if (tlRes) setTimeline(tlRes);
+    }, t('تصمیم اپراتور با موفقیت در خط زمانی و سابقه ممیزی ثبت شد.', 'Operator correlation decision recorded.'));
+  };
 
   const runAction = async (fn: () => Promise<void>, successMessage: string) => {
     setActionError(null);
@@ -342,6 +448,27 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
       setTransitionNote('');
       await refreshTimelineAndEvidence();
     }, t('رخداد به‌صورت نهایی بسته (Closed) شد.', 'Incident closed permanently.'));
+  };
+
+  const handleReopenSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!incident) return;
+    if (reopenReason.trim().length < 3) {
+      setActionError(t('دلیل بازگشایی رخداد باید حداقل ۳ کاراکتر باشد.', 'Reopen reason must be at least 3 characters.'));
+      return;
+    }
+    await runAction(async () => {
+      const updated = await reopenIncident(
+        orgSlug,
+        incident.id,
+        { reason: reopenReason.trim(), target_status: reopenTargetStatus },
+        clientOptions
+      );
+      setIncident(updated);
+      setReopenOpen(false);
+      setReopenReason('');
+      await refreshTimelineAndEvidence();
+    }, t('رخداد با موفقیت بازگشایی شد.', 'Incident reopened.'));
   };
 
   const handleAssignChange = async (membershipId: string) => {
@@ -474,12 +601,25 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
     hasPerm('incident.investigate');
   const canResolve = isActive && hasPerm('incident.resolve');
   const canClose = incident.status === 'resolved' && hasPerm('incident.close');
+  const canReopen =
+    (incident.status === 'resolved' || incident.status === 'closed') &&
+    hasPerm('incident.reopen');
   const canUpdate = !isClosed && hasPerm('incident.update');
   const canAssign = isActive && hasPerm('incident.assign');
   const canAddNote = !isClosed && hasPerm('incident.timeline.create');
+  const canReevaluateCorrelation = !isClosed && hasPerm('incident.investigate');
+  const canRecordCorrelationDecision = !isClosed && hasPerm('incident.update');
 
   const tabs: Array<{ id: DetailTab; label: string }> = [
     { id: 'overview', label: t('نمای کلی و عملیات', 'Overview & Lifecycle') },
+    {
+      id: 'correlation',
+      label: `${t('همبستگی و علت ریشه‌ای', 'Correlation & RCA')}${
+        correlation && Array.isArray(correlation.candidates)
+          ? ` (${correlation.candidates.length})`
+          : ''
+      }`,
+    },
     { id: 'alerts', label: `${t('هشدارهای همبسته', 'Correlated Alerts')} (${alerts.length})` },
     { id: 'evidence', label: t('شواهد و سلامت سرویس', 'Evidence & Service Health') },
     { id: 'timeline', label: `${t('خط زمانی و یادداشت‌ها', 'Timeline & Notes')} (${timeline.length})` },
@@ -567,6 +707,32 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
           {t('مسئول:', 'Assignee:')} {incident.assigned_to_email || t('تخصیص‌نیافته', 'Unassigned')}
         </div>
       </div>
+
+      {correlation &&
+        Array.isArray(correlation.duplicate_incident_candidates) &&
+        correlation.duplicate_incident_candidates.length > 0 && (
+        <div
+          role="status"
+          className="p-3.5 rounded-xl border border-amber-500/40 bg-amber-500/10 flex flex-wrap items-center justify-between gap-3 text-xs"
+        >
+          <div className="flex items-center gap-2 text-amber-800 dark:text-amber-200 font-semibold">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>
+              {t(
+                `${correlation.duplicate_incident_candidates.length} رخداد تکراری احتمالی برای این حادثه شناسایی شده است.`,
+                `${correlation.duplicate_incident_candidates.length} possible duplicate incident(s) detected in this correlation window.`
+              )}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveTab('correlation')}
+            className="px-3 py-1 rounded-lg bg-[var(--bg-card)] border border-amber-500/40 font-bold text-amber-800 dark:text-amber-200 cursor-pointer whitespace-nowrap"
+          >
+            {t('بررسی در تحلیل همبستگی', 'Inspect in Correlation & RCA')}
+          </button>
+        </div>
+      )}
 
       {actionError && (
         <div
@@ -726,14 +892,30 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
               <h3 className="font-extrabold">{t('مدیریت چرخه عمر رخداد', 'Lifecycle Actions')}</h3>
 
               {isClosed ? (
-                <div className="flex items-center gap-2 text-[var(--text-muted)]">
-                  <Lock className="w-4 h-4 shrink-0" />
-                  <span>
-                    {t(
-                      'این رخداد در وضعیت نهایی CLOSED قرار دارد و تغییرناپذیر است.',
-                      'This incident is permanently CLOSED and immutable.'
-                    )}
-                  </span>
+                <div className="space-y-3">
+                  <div className="flex items-center gap-2 text-[var(--text-muted)]">
+                    <Lock className="w-4 h-4 shrink-0" />
+                    <span>
+                      {t(
+                        'این رخداد در وضعیت CLOSED قرار دارد و ویرایش یا ثبت یادداشت روی آن قفل است.',
+                        'This incident is CLOSED; direct metadata edits and notes are locked.'
+                      )}
+                    </span>
+                  </div>
+                  {canReopen && (
+                    <button
+                      type="button"
+                      disabled={actionBusy}
+                      onClick={() => {
+                        setReopenTargetStatus('open');
+                        setReopenOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>{t('بازگشایی رخداد (Reopen)', 'Reopen Incident')}</span>
+                    </button>
+                  )}
                 </div>
               ) : (
                 <>
@@ -784,6 +966,20 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
                         className="px-3.5 py-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
                       >
                         {t('بستن نهایی (Close)', 'Close Incident')}
+                      </button>
+                    )}
+                    {canReopen && (
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => {
+                          setReopenTargetStatus('open');
+                          setReopenOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>{t('بازگشایی رخداد (Reopen)', 'Reopen Incident')}</span>
                       </button>
                     )}
                   </div>
@@ -858,7 +1054,27 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
         </div>
       )}
 
-      {/* TAB 2: Correlated Alerts */}
+      {/* TAB 2: Correlation & Root Cause Analysis */}
+      {activeTab === 'correlation' && (
+        <LiveIncidentCorrelationPanel
+          orgSlug={orgSlug}
+          correlation={correlation}
+          loading={correlationLoading}
+          error={correlationError}
+          errorStatus={correlationErrorStatus}
+          isClosed={isClosed}
+          canReevaluate={canReevaluateCorrelation}
+          canRecordDecision={canRecordCorrelationDecision}
+          actionBusy={actionBusy}
+          windowMinutes={correlationWindowMinutes}
+          onWindowChange={handleWindowChange}
+          onReevaluate={handleReevaluateCorrelation}
+          onRecordDecision={handleRecordCorrelationDecision}
+          onRetry={() => refreshCorrelation(correlationWindowMinutes)}
+        />
+      )}
+
+      {/* TAB 3: Correlated Alerts */}
       {activeTab === 'alerts' && (
         <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3 text-xs">
           <h3 className="text-sm font-extrabold">
@@ -1005,13 +1221,22 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
                     )}
                   </div>
 
-                  <div className="space-y-2">
-                    <span className="font-bold block">{t('وابستگی‌های سرویس', 'Service Dependencies')}</span>
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="font-bold block">{t('وابستگی‌های سرویس و تحلیل اثرگذاری', 'Service Dependencies & Impact Context')}</span>
+                      <Link
+                        to={`/org/${orgSlug}/dependencies?serviceId=${encodeURIComponent(evidence.service_health.service_id)}&incidentId=${encodeURIComponent(incident.id)}`}
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 underline whitespace-nowrap"
+                      >
+                        <GitBranch className="w-3 h-3" />
+                        <span>{t('گراف وابستگی و تحلیل اثرگذاری', 'Open Topology & Impact Graph')}</span>
+                      </Link>
+                    </div>
                     <p className="text-[11px] text-[var(--text-secondary)]">
                       {t('وابسته به:', 'Depends on:')}{' '}
                       {evidence.service_health.dependencies.depends_on.length > 0
                         ? evidence.service_health.dependencies.depends_on
-                            .map((d) => `${d.service_name} (${d.dependency_type})`)
+                            .map((d) => `${d.service_name} (${d.dependency_type}${d.protocol && d.protocol !== 'unspecified' ? `/${d.protocol}` : ''})`)
                             .join(', ')
                         : '—'}
                     </p>
@@ -1019,10 +1244,51 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
                       {t('مصرف‌کنندگان:', 'Depended on by:')}{' '}
                       {evidence.service_health.dependencies.depended_on_by.length > 0
                         ? evidence.service_health.dependencies.depended_on_by
-                            .map((d) => `${d.service_name} (${d.dependency_type})`)
+                            .map((d) => `${d.service_name} (${d.dependency_type}${d.protocol && d.protocol !== 'unspecified' ? `/${d.protocol}` : ''})`)
                             .join(', ')
                         : '—'}
                     </p>
+                    {evidence.service_health.dependency_impact && (
+                      <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2 text-[11px]">
+                        <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono tabular-nums text-[var(--text-secondary)]">
+                          <span>
+                            {t('اثر مستقیم:', 'Direct dependents:')}{' '}
+                            <strong className="text-[var(--text-primary)]">
+                              {evidence.service_health.dependency_impact.summary.direct_dependent_count}
+                            </strong>
+                          </span>
+                          <span>
+                            {t('اثر احتمالی غیرمستقیم:', 'Inferred downstream:')}{' '}
+                            <strong className="text-[var(--text-primary)]">
+                              {evidence.service_health.dependency_impact.summary.inferred_potential_count}
+                            </strong>
+                          </span>
+                          <span>
+                            {t('SLOهای در معرض ریسک:', 'At-risk SLOs:')}{' '}
+                            <strong className="text-[var(--text-primary)]">
+                              {evidence.service_health.dependency_impact.summary.potentially_at_risk_slos_count}
+                            </strong>
+                          </span>
+                        </div>
+                        {evidence.service_health.dependency_impact.direct_dependents.length > 0 && (
+                          <div className="space-y-1">
+                            <span className="font-semibold text-[var(--text-muted)] block">
+                              {t('مصرف‌کنندگان مستقیم و وضعیت واقعی پایش آن‌ها:', 'Direct Dependents (Own Observed Health):')}
+                            </span>
+                            <div className="flex flex-wrap gap-2">
+                              {evidence.service_health.dependency_impact.direct_dependents.map((dep) => (
+                                <span
+                                  key={dep.service_id}
+                                  className="px-2 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono"
+                                >
+                                  {dep.service_name} · {dep.observed_health_status.toUpperCase()}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1235,6 +1501,62 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
               className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer disabled:opacity-50"
             >
               {t('تایید و ثبت حل رخداد', 'Confirm Resolve')}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Reopen Incident Modal */}
+      <Modal
+        open={reopenOpen}
+        onClose={() => setReopenOpen(false)}
+        title={t('بازگشایی رخداد (Reopen Incident)', 'Reopen Incident')}
+        maxWidth="md"
+      >
+        <form onSubmit={handleReopenSubmit} className="space-y-3 text-xs">
+          <p className="text-[var(--text-secondary)]">
+            {t(
+              'بازگشایی رخداد سابقه قبلی را در خط زمانی ممیزی حفظ می‌کند و چرخه پیگیری را از سر می‌گیرد.',
+              'Reopening preserves the prior resolution record in the audit timeline and returns the incident to active triage.'
+            )}
+          </p>
+          <label className="space-y-1 block">
+            <span className="font-bold">{t('وضعیت هدف', 'Target Status')}</span>
+            <select
+              value={reopenTargetStatus}
+              onChange={(e) => setReopenTargetStatus(e.target.value as 'open' | 'investigating')}
+              className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-semibold"
+            >
+              <option value="open">OPEN</option>
+              <option value="investigating">INVESTIGATING</option>
+            </select>
+          </label>
+          <label className="space-y-1 block">
+            <span className="font-bold">{t('دلیل بازگشایی *', 'Reopen Reason *')}</span>
+            <textarea
+              rows={3}
+              required
+              minLength={3}
+              value={reopenReason}
+              onChange={(e) => setReopenReason(e.target.value)}
+              placeholder={t('مثال: خطای ۵۰۴ پس از استقرار مجدد تکرار شد.', 'e.g., Regression observed after canary rollout; latency alerts recurring.')}
+              className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
+            />
+          </label>
+          <div className="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setReopenOpen(false)}
+              className="px-4 py-2 rounded-lg border border-[var(--border-subtle)] font-bold cursor-pointer"
+            >
+              {t('انصراف', 'Cancel')}
+            </button>
+            <button
+              type="submit"
+              disabled={actionBusy || reopenReason.trim().length < 3}
+              className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer disabled:opacity-50"
+            >
+              {t('تایید بازگشایی رخداد', 'Confirm Reopen')}
             </button>
           </div>
         </form>

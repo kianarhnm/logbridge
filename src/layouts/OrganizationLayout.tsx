@@ -12,6 +12,7 @@ import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { useUiPreferences } from '../context/UiPreferencesContext';
 import { useAuthSession } from '../context/AuthSessionContext';
 import { usePlatformStore } from '../context/PlatformStoreContext';
+import { useResolvedOrg } from '../hooks/useResolvedWorkspace';
 import {
   Activity,
   AlertTriangle,
@@ -23,7 +24,7 @@ import {
   CheckCircle2,
   ChevronDown,
   CreditCard,
-  FileSearch,
+  GitBranch,
   HelpCircle,
   KeyRound,
   LayoutDashboard,
@@ -37,6 +38,7 @@ import {
   Shield,
   ShieldCheck,
   Sliders,
+  Target,
   UserPlus,
   Users,
   X,
@@ -57,9 +59,15 @@ export const OrganizationLayout: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const { lang, t, pushToast } = useUiPreferences();
-  const { currentAccount, activeSupportSession, logout } = useAuthSession();
   const {
-    organizations,
+    currentAccount,
+    backendOrgs,
+    isBackendAuthenticated,
+    workspaceMode,
+    activeSupportSession,
+    logout,
+  } = useAuthSession();
+  const {
     notifications,
     alerts,
     incidents,
@@ -70,18 +78,22 @@ export const OrganizationLayout: React.FC = () => {
   const [helpOpen, setHelpOpen] = useState(false);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 
-  const currentOrg = organizations.find((o) => o.slug === orgSlug) || organizations[0];
+  const { org: currentOrg, isDemoOrg, backendEntry } = useResolvedOrg(orgSlug);
   const base = `/org/${currentOrg.slug}`;
 
-  const unreadOrgNotifs = notifications.filter(
-    (n) => n.recipientScope === 'organization' && n.organizationId === currentOrg.id && !n.read
-  ).length;
-  const openAlertsCount = alerts.filter(
-    (a) => a.organizationId === currentOrg.id && !a.acknowledged
-  ).length;
-  const openIncidentsCount = incidents.filter(
-    (i) => i.organizationId === currentOrg.id && !['RESOLVED', 'CLOSED'].includes(i.status)
-  ).length;
+  const unreadOrgNotifs = isDemoOrg
+    ? notifications.filter(
+        (n) => n.recipientScope === 'organization' && n.organizationId === currentOrg.id && !n.read
+      ).length
+    : 0;
+  const openAlertsCount = isDemoOrg
+    ? alerts.filter((a) => a.organizationId === currentOrg.id && !a.acknowledged).length
+    : 0;
+  const openIncidentsCount = isDemoOrg
+    ? incidents.filter(
+        (i) => i.organizationId === currentOrg.id && !['RESOLVED', 'CLOSED'].includes(i.status)
+      ).length
+    : 0;
 
   const resolveHelpKey = () => {
     if (location.pathname.includes('/incidents')) return 'incident_management';
@@ -105,6 +117,7 @@ export const OrganizationLayout: React.FC = () => {
       label: t('پایش فنی', 'Monitoring'),
       matchPrefixes: [`${base}/monitoring`, `${base}/logs`, `${base}/alerts`],
       badge: openAlertsCount > 0 ? String(openAlertsCount) : undefined,
+      secondaryTag: !isDemoOrg ? t('دمو', 'Demo') : undefined,
     },
     {
       to: `${base}/incidents`,
@@ -127,15 +140,17 @@ export const OrganizationLayout: React.FC = () => {
   ];
 
   // Collapsible Secondary Navigation Groups (Supporting & Administration)
+  const demoOnlyTag = !isDemoOrg ? t('دمو', 'Demo') : undefined;
   const secondaryGroups: Array<{ id: string; title: string; items: OrgNavItem[] }> = [
     {
       id: 'org_mgmt',
       title: t('مدیریت سازمان', 'Organization Management'),
       items: [
-        { to: `${base}/services`, icon: Building2, label: t('سرویس‌ها و محیط‌ها', 'Services & Environments') },
-        { to: `${base}/teams`, icon: Users, label: t('دپارتمان‌ها و تیم‌ها', 'Teams & Departments') },
-        { to: `${base}/members`, icon: UserPlus, label: t('اعضا و دعوت‌نامه‌ها', 'Members & Invites') },
-        { to: `${base}/roles`, icon: KeyRound, label: t('نقش‌ها و مجوزها', 'Roles & Permissions') },
+        { to: `${base}/services`, icon: Building2, label: t('سرویس‌ها و محیط‌ها', 'Services & Environments'), secondaryTag: demoOnlyTag },
+        { to: `${base}/dependencies`, icon: GitBranch, label: t('وابستگی سرویس‌ها و اثرگذاری', 'Service Dependencies') },
+        { to: `${base}/teams`, icon: Users, label: t('دپارتمان‌ها و تیم‌ها', 'Teams & Departments'), secondaryTag: demoOnlyTag },
+        { to: `${base}/members`, icon: UserPlus, label: t('اعضا و دعوت‌نامه‌ها', 'Members & Invites'), secondaryTag: demoOnlyTag },
+        { to: `${base}/roles`, icon: KeyRound, label: t('نقش‌ها و مجوزها', 'Roles & Permissions'), secondaryTag: demoOnlyTag },
       ],
     },
     {
@@ -143,16 +158,18 @@ export const OrganizationLayout: React.FC = () => {
       title: t('اتصال‌ها و قوانین', 'Integrations & Policies'),
       items: [
         { to: `${base}/integrations`, icon: Plug, label: t('اتصال‌دهنده‌ها', 'Integrations') },
-        { to: `${base}/policies`, icon: Sliders, label: t('قوانین هشدار', 'Alert Policies') },
-        { to: `${base}/logs`, icon: ScrollText, label: t('لاگ‌های زنده', 'Live Logs') },
-        { to: `${base}/alerts`, icon: Bell, label: t('مرکز هشدارها', 'Alerts Center') },
+        { to: `${base}/slos`, icon: Target, label: t('اهداف SLO و بودجه خطا', 'SLOs & Error Budgets') },
+        { to: `${base}/policies`, icon: Sliders, label: t('قوانین هشدار', 'Alert Policies'), secondaryTag: demoOnlyTag },
+        { to: `${base}/logs`, icon: ScrollText, label: t('لاگ‌های زنده', 'Live Logs'), secondaryTag: demoOnlyTag },
+        { to: `${base}/alerts`, icon: Bell, label: t('مرکز هشدارها', 'Alerts Center'), secondaryTag: demoOnlyTag },
         {
           to: `${base}/onboarding`,
           icon: CheckCircle2,
           label: t('ویزارد راه‌اندازی', 'Setup Wizard'),
-          badge: !currentOrg.onboardingCompleted ? `${currentOrg.onboardingStep}/6` : undefined,
+          badge: isDemoOrg && !currentOrg.onboardingCompleted ? `${currentOrg.onboardingStep}/6` : undefined,
+          secondaryTag: demoOnlyTag,
         },
-        { to: `${base}/sanitization`, icon: Shield, label: t('صف پالایش اسرار', 'Sanitization Gate') },
+        { to: `${base}/sanitization`, icon: Shield, label: t('صف پالایش اسرار', 'Sanitization Gate'), secondaryTag: demoOnlyTag },
         { to: `${base}/collaboration`, icon: MessageSquare, label: t('اتاق‌های همکاری', 'Collaboration Rooms') },
       ],
     },
@@ -166,8 +183,9 @@ export const OrganizationLayout: React.FC = () => {
           icon: Bell,
           label: t('اعلان‌ها', 'Notifications'),
           badge: unreadOrgNotifs > 0 ? String(unreadOrgNotifs) : undefined,
+          secondaryTag: demoOnlyTag,
         },
-        { to: `${base}/settings`, icon: Settings, label: t('تنظیمات سازمان', 'Settings') },
+        { to: `${base}/settings`, icon: Settings, label: t('تنظیمات سازمان', 'Settings'), secondaryTag: demoOnlyTag },
         { to: `${base}/billing`, icon: CreditCard, label: t('اشتراک و مصرف', 'Subscription & Usage'), secondaryTag: t('دمو', 'Demo') },
       ],
     },
@@ -193,8 +211,44 @@ export const OrganizationLayout: React.FC = () => {
     setOpenGroups((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
-  const permittedOrgs = currentAccount?.orgMemberships || [];
-  const membership = permittedOrgs.find((m) => m.organizationId === currentOrg.id);
+  const orgSwitcherOptions = [
+    ...backendOrgs.map((entry) => ({
+      slug: entry.organization.slug,
+      name: entry.organization.name,
+    })),
+    ...(currentAccount?.orgMemberships || [])
+      .filter((m) => !backendOrgs.some((b) => b.organization.slug === m.organizationSlug))
+      .map((m) => ({
+        slug: m.organizationSlug,
+        name: m.organizationName[lang],
+      })),
+  ];
+
+  const demoMembership = currentAccount?.orgMemberships.find(
+    (m) => m.organizationId === currentOrg.id
+  );
+  const roleLabel = backendEntry
+    ? backendEntry.membership.is_owner
+      ? 'org_owner'
+      : 'member'
+    : demoMembership
+    ? demoMembership.role
+    : 'support_session';
+
+  const modeBadge = !isDemoOrg
+    ? {
+        label: t('بکند زنده', 'Live Backend'),
+        classes: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
+      }
+    : workspaceMode === 'hybrid'
+    ? {
+        label: t('ترکیبی: دمو + API زنده', 'Hybrid: Demo + Live API'),
+        classes: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30',
+      }
+    : {
+        label: t('محیط دمو', 'Demo Sandbox'),
+        classes: 'bg-amber-500/12 text-amber-800 dark:text-amber-300 border-amber-500/30',
+      };
 
   const isPrimaryActive = (item: OrgNavItem, routerActive: boolean) => {
     if (routerActive) return true;
@@ -218,15 +272,15 @@ export const OrganizationLayout: React.FC = () => {
         <label className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] block">
           {t('سازمان فعال', 'Organization')}
         </label>
-        {permittedOrgs.length > 1 ? (
+        {orgSwitcherOptions.length > 1 ? (
           <select
             value={currentOrg.slug}
             onChange={(e) => navigate(`/org/${e.target.value}/overview`)}
             className="w-full px-2.5 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs font-bold text-[var(--text-primary)] focus:outline-none focus:border-emerald-500"
           >
-            {permittedOrgs.map((m) => (
-              <option key={m.organizationId} value={m.organizationSlug}>
-                {m.organizationName[lang]}
+            {orgSwitcherOptions.map((item) => (
+              <option key={item.slug} value={item.slug}>
+                {item.name}
               </option>
             ))}
           </select>
@@ -236,8 +290,8 @@ export const OrganizationLayout: React.FC = () => {
           </div>
         )}
         <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] font-mono">
-          <span>{membership ? membership.role : 'support_session'}</span>
-          <span className="uppercase">{currentOrg.planTier}</span>
+          <span>{roleLabel}</span>
+          <span className="uppercase">{isDemoOrg ? currentOrg.planTier : 'LIVE'}</span>
         </div>
       </div>
 
@@ -272,6 +326,9 @@ export const OrganizationLayout: React.FC = () => {
                   <span className="px-1.5 py-0.5 rounded-md bg-black/15 dark:bg-white/15 font-mono text-[10px] tabular-nums">
                     {item.badge}
                   </span>
+                )}
+                {!item.badge && item.secondaryTag && (
+                  <span className="text-[10px] opacity-75">{item.secondaryTag}</span>
                 )}
               </NavLink>
             );
@@ -335,16 +392,18 @@ export const OrganizationLayout: React.FC = () => {
       </nav>
 
       {/* Bottom Footer Actions */}
-      <div className="p-3 border-t border-[var(--border-subtle)] space-y-2">
-        <button
-          type="button"
-          onClick={() => setConfirmResetOpen(true)}
-          className="w-full flex items-center gap-2 px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-amber-500/60 text-xs font-bold text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
-        >
-          <RotateCcw className="w-3.5 h-3.5" />
-          <span>{t('بازنشانی دمو', 'Reset Demo Data')}</span>
-        </button>
-      </div>
+      {isDemoOrg && (
+        <div className="p-3 border-t border-[var(--border-subtle)] space-y-2">
+          <button
+            type="button"
+            onClick={() => setConfirmResetOpen(true)}
+            className="w-full flex items-center gap-2 px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-amber-500/60 text-xs font-bold text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>{t('بازنشانی دمو', 'Reset Demo Data')}</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 
@@ -389,13 +448,16 @@ export const OrganizationLayout: React.FC = () => {
             <span className="text-xs font-bold truncate text-[var(--text-primary)]">
               {currentOrg.name[lang]}
             </span>
-            <span className="hidden sm:inline text-[11px] text-[var(--text-muted)] whitespace-nowrap">
-              · {t('حالت نمایشی دمو', 'Demo Workspace')}
+            <span
+              className={`hidden sm:inline-flex items-center px-2 py-0.5 rounded-md border font-mono text-[10px] font-bold whitespace-nowrap ${modeBadge.classes}`}
+            >
+              {modeBadge.label}
             </span>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {currentAccount && currentAccount.environments.includes('expert') && (
+            {((currentAccount && currentAccount.environments.includes('expert')) ||
+              (!currentAccount && isBackendAuthenticated)) && (
               <button
                 type="button"
                 onClick={() => navigate('/expert')}

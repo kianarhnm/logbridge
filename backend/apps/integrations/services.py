@@ -222,6 +222,7 @@ def list_service_integrations(
     environment_id: uuid.UUID | None = None,
     status_filter: str | None = None,
     definition_code: str | None = None,
+    include_archived: bool = False,
     resource_access_policy: ResourceAccessPolicy | None = None,
 ) -> list[ServiceIntegration]:
     """List ServiceIntegration configurations authorized for actor inside organization."""
@@ -270,6 +271,8 @@ def list_service_integrations(
         if norm_status not in ServiceIntegration.Status.values:
             raise ValidationError({"status": [f"Unsupported integration status '{status_filter}'."]})
         qs = qs.filter(status=norm_status)
+    elif not include_archived:
+        qs = qs.exclude(status=ServiceIntegration.Status.ARCHIVED)
     if definition_code:
         qs = qs.filter(definition__code=definition_code.strip().lower())
 
@@ -627,6 +630,11 @@ def update_service_integration(
                 resource_access_policy=resource_access_policy,
             )
 
+            if integration.status == ServiceIntegration.Status.ARCHIVED:
+                raise ValidationError(
+                    {"status": ["Archived integrations cannot be modified."]},
+                    code="integration_archived",
+                )
             if integration.service.is_archived:
                 raise ValidationError(
                     {"service": ["Integrations on an archived service cannot be modified."]},
@@ -757,6 +765,11 @@ def create_integration_credential(
                 resource_access_policy=resource_access_policy,
             )
 
+            if integration.status == ServiceIntegration.Status.ARCHIVED:
+                raise ValidationError(
+                    {"status": ["Cannot issue credentials for an archived integration."]},
+                    code="integration_archived",
+                )
             if integration.service.is_archived:
                 raise ValidationError(
                     {"service": ["Cannot issue credentials for an archived service."]},
@@ -878,6 +891,11 @@ def rotate_integration_credential(
             if existing.status != IntegrationCredential.Status.ACTIVE or existing.revoked_at is not None:
                 raise ValidationError(
                     {"status": [f"Only unrevoked active credentials can be rotated (current: '{existing.status}')."]}
+                )
+            if integration.status == ServiceIntegration.Status.ARCHIVED:
+                raise ValidationError(
+                    {"status": ["Cannot rotate credentials for an archived integration."]},
+                    code="integration_archived",
                 )
             if integration.service.is_archived:
                 raise ValidationError(
@@ -1051,6 +1069,263 @@ def revoke_integration_credential(
         raise
 
 
+def delete_service_integration(
+    *,
+    organization: Organization,
+    actor: User,
+    integration_id: uuid.UUID,
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> ServiceIntegration:
+    """Soft-archive a ServiceIntegration and revoke all active OTLP credentials atomically."""
+    try:
+        with transaction.atomic():
+            Organization.objects.select_for_update().get(pk=organization.pk)
+            integration = (
+                ServiceIntegration.objects.select_for_update()
+                .select_related("service", "environment", "definition")
+                .filter(organization=organization, pk=integration_id)
+                .first()
+            )
+            if integration is None:
+                raise Http404("Integration not found.")
+
+            Service.objects.select_for_update().get(pk=integration.service_id)
+            Environment.objects.select_for_update().get(pk=integration.environment_id)
+
+            actor_membership = require_permission(
+                actor,
+                "integration.delete",
+                organization,
+                resource=integration.service,
+                environment=integration.environment,
+                require_operational=True,
+                resource_access_policy=resource_access_policy,
+            )
+
+            if integration.status == ServiceIntegration.Status.ARCHIVED:
+                raise ValidationError(
+                    {"status": ["Integration is already archived."]},
+                    code="integration_already_archived",
+                )
+
+            now = timezone.now()
+            active_credentials = list(
+                IntegrationCredential.objects.select_for_update().filter(
+                    organization=organization,
+                    integration=integration,
+                    status=IntegrationCredential.Status.ACTIVE,
+                    revoked_at__isnull=True,
+                )
+            )
+            for cred in active_credentials:
+                cred.status = IntegrationCredential.Status.REVOKED
+                cred.revoked_at = now
+                cred.revoked_by = actor
+                cred.revoked_by_membership = actor_membership
+                cred.save(
+                    update_fields=[
+                        "status",
+                        "revoked_at",
+                        "revoked_by",
+                        "revoked_by_membership",
+                        "updated_at",
+                    ]
+                )
+
+            integration.status = ServiceIntegration.Status.ARCHIVED
+            integration.updated_by = actor
+            integration.updated_by_membership = actor_membership
+            integration.save(
+                update_fields=[
+                    "status",
+                    "updated_by",
+                    "updated_by_membership",
+                    "updated_at",
+                ]
+            )
+
+            record_authorization_audit(
+                organization=organization,
+                actor=actor,
+                action="integration.deleted",
+                target_type="service_integration",
+                target_id=integration.id,
+                correlation_id=correlation_id,
+                metadata={
+                    "definition_code": integration.definition.code,
+                    "service_id": str(integration.service_id),
+                    "environment_id": str(integration.environment_id),
+                    "revoked_credential_count": len(active_credentials),
+                },
+            )
+            return integration
+    except PermissionDenied as exc:
+        _record_denied_if_active_member(
+            organization=organization,
+            actor=actor,
+            action="integration.delete_denied",
+            target_type="service_integration",
+            target_id=integration_id,
+            correlation_id=correlation_id,
+            exc=exc,
+        )
+        raise
+
+
+def restore_service_integration(
+    *,
+    organization: Organization,
+    actor: User,
+    integration_id: uuid.UUID,
+    target_status: str = ServiceIntegration.Status.DISABLED,
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> ServiceIntegration:
+    """Restore an archived ServiceIntegration if no active duplicate occupies its scope.
+
+    Previously revoked credentials remain revoked; operators must issue new credentials
+    explicitly before telemetry ingestion resumes.
+    """
+    try:
+        with transaction.atomic():
+            Organization.objects.select_for_update().get(pk=organization.pk)
+            integration = (
+                ServiceIntegration.objects.select_for_update()
+                .select_related("service", "environment", "definition")
+                .filter(organization=organization, pk=integration_id)
+                .first()
+            )
+            if integration is None:
+                raise Http404("Integration not found.")
+
+            Service.objects.select_for_update().get(pk=integration.service_id)
+            Environment.objects.select_for_update().get(pk=integration.environment_id)
+
+            actor_membership = require_permission(
+                actor,
+                "integration.update",
+                organization,
+                resource=integration.service,
+                environment=integration.environment,
+                require_operational=True,
+                resource_access_policy=resource_access_policy,
+            )
+
+            if integration.status != ServiceIntegration.Status.ARCHIVED:
+                raise ValidationError(
+                    {"status": ["Only archived integrations can be restored."]},
+                    code="integration_not_archived",
+                )
+
+            normalized_target = (target_status or ServiceIntegration.Status.DISABLED).strip().lower()
+            if normalized_target not in {
+                ServiceIntegration.Status.DISABLED,
+                ServiceIntegration.Status.ACTIVE,
+            }:
+                raise ValidationError(
+                    {"status": ["Restored integration status must be 'disabled' or 'active'."]}
+                )
+
+            if integration.service.is_archived:
+                raise ValidationError(
+                    {"service": ["Cannot restore an integration on an archived service."]},
+                    code="service_archived",
+                )
+            if integration.environment.is_archived:
+                raise ValidationError(
+                    {"environment": ["Cannot restore an integration on an archived environment."]},
+                    code="environment_archived",
+                )
+            if not integration.definition.is_active:
+                raise ValidationError(
+                    {"definition": ["Integration definition is currently inactive."]},
+                    code="integration_definition_inactive",
+                )
+
+            require_effective_service_module(
+                service=integration.service,
+                module_code=CanonicalModule.SOFTWARE,
+            )
+
+            conflict_exists = (
+                ServiceIntegration.objects.filter(
+                    organization=organization,
+                    service=integration.service,
+                    environment=integration.environment,
+                    definition=integration.definition,
+                )
+                .exclude(pk=integration.pk)
+                .exclude(status=ServiceIntegration.Status.ARCHIVED)
+                .exists()
+            )
+            if conflict_exists:
+                raise ValidationError(
+                    {
+                        "environment_id": [
+                            "A non-archived integration already exists for this service and environment."
+                        ]
+                    },
+                    code="duplicate_integration",
+                )
+
+            integration.status = normalized_target
+            integration.updated_by = actor
+            integration.updated_by_membership = actor_membership
+            try:
+                integration.full_clean()
+            except DjangoValidationError as exc:
+                _raise_drf_validation(exc)
+
+            try:
+                with transaction.atomic():
+                    integration.save(
+                        update_fields=[
+                            "status",
+                            "updated_by",
+                            "updated_by_membership",
+                            "updated_at",
+                        ]
+                    )
+            except IntegrityError as exc:
+                raise ValidationError(
+                    {
+                        "environment_id": [
+                            "A non-archived integration already exists for this service and environment."
+                        ]
+                    },
+                    code="duplicate_integration",
+                ) from exc
+
+            record_authorization_audit(
+                organization=organization,
+                actor=actor,
+                action="integration.restored",
+                target_type="service_integration",
+                target_id=integration.id,
+                correlation_id=correlation_id,
+                metadata={
+                    "definition_code": integration.definition.code,
+                    "restored_status": integration.status,
+                    "service_id": str(integration.service_id),
+                    "environment_id": str(integration.environment_id),
+                },
+            )
+            return integration
+    except PermissionDenied as exc:
+        _record_denied_if_active_member(
+            organization=organization,
+            actor=actor,
+            action="integration.restore_denied",
+            target_type="service_integration",
+            target_id=integration_id,
+            correlation_id=correlation_id,
+            exc=exc,
+        )
+        raise
+
+
+
 def list_integration_checks(
     *,
     organization: Organization,
@@ -1105,6 +1380,12 @@ def run_integration_connection_check(
                 require_operational=True,
                 resource_access_policy=resource_access_policy,
             )
+
+            if integration.status == ServiceIntegration.Status.ARCHIVED:
+                raise ValidationError(
+                    {"status": ["Cannot run connection checks on an archived integration."]},
+                    code="integration_archived",
+                )
 
             started_at = timezone.now()
             checks: dict[str, bool] = {}

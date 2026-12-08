@@ -12,6 +12,7 @@ class UserPublicSerializer(serializers.ModelSerializer):
     """Safe user projection excluding password hashes and internal staff/superuser flags."""
 
     email_verified = serializers.BooleanField(source="is_email_verified", read_only=True)
+    is_platform_admin = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -21,10 +22,18 @@ class UserPublicSerializer(serializers.ModelSerializer):
             "account_status",
             "email_verified",
             "email_verified_at",
+            "is_platform_admin",
             "created_at",
             "updated_at",
         )
         read_only_fields = fields
+
+    def get_is_platform_admin(self, obj: User) -> bool:
+        return bool(
+            getattr(obj, "is_superuser", False)
+            and getattr(obj, "can_authenticate", False)
+            and getattr(obj, "is_email_verified", False)
+        )
 
 
 class RegisterSerializer(serializers.Serializer):

@@ -4,11 +4,14 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
+  GitBranch,
   KeyRound,
   Plus,
   RefreshCw,
@@ -32,8 +35,10 @@ import {
   IncidentSeverity,
   IncidentStatus,
   OrgMemberSummaryDto,
+  OrganizationCorrelationOverviewDto,
   createIncident,
   getAuthorizationMe,
+  getOrganizationCorrelationOverview,
   listIncidents,
   listOrganizationMembers,
   loginWithBackendCredentials,
@@ -131,6 +136,9 @@ export const LiveIncidentsConsole: React.FC<LiveIncidentsConsoleProps> = ({
   const [createEnvironments, setCreateEnvironments] = useState<ApiEnvironmentSummary[]>([]);
   const [members, setMembers] = useState<OrgMemberSummaryDto[]>([]);
   const [authMe, setAuthMe] = useState<AuthorizationMeDto | null>(null);
+  const [correlationOverview, setCorrelationOverview] =
+    useState<OrganizationCorrelationOverviewDto | null>(null);
+  const [clustersExpanded, setClustersExpanded] = useState<boolean>(true);
 
   // Incident list & pagination state
   const [incidents, setIncidents] = useState<IncidentDto[]>([]);
@@ -184,10 +192,11 @@ export const LiveIncidentsConsole: React.FC<LiveIncidentsConsoleProps> = ({
     : true;
 
   const loadMetadata = useCallback(async () => {
-    const [svcRes, memRes, meRes] = await Promise.allSettled([
+    const [svcRes, memRes, meRes, corrOvRes] = await Promise.allSettled([
       listOrganizationServices(orgSlug, clientOptions),
       listOrganizationMembers(orgSlug, clientOptions),
       getAuthorizationMe(orgSlug, clientOptions),
+      getOrganizationCorrelationOverview(orgSlug, {}, clientOptions),
     ]);
 
     if (svcRes.status === 'fulfilled') {
@@ -211,6 +220,12 @@ export const LiveIncidentsConsole: React.FC<LiveIncidentsConsoleProps> = ({
       setAuthMe(meRes.value);
     } else {
       setAuthMe(null);
+    }
+
+    if (corrOvRes.status === 'fulfilled') {
+      setCorrelationOverview(corrOvRes.value);
+    } else {
+      setCorrelationOverview(null);
     }
   }, [orgSlug, clientOptions]);
 
@@ -750,6 +765,102 @@ export const LiveIncidentsConsole: React.FC<LiveIncidentsConsoleProps> = ({
           </div>
         </div>
       </form>
+
+      {/* Organization Correlation & Root Cause Cluster Summary */}
+      {correlationOverview &&
+        ((correlationOverview.cascade_clusters?.length ?? 0) > 0 ||
+          (correlationOverview.duplicate_clusters?.length ?? 0) > 0 ||
+          (correlationOverview.summary?.incidents_with_confirmed_root_cause ?? 0) > 0) && (
+          <div className="p-4 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <GitBranch className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span className="font-extrabold text-[var(--text-primary)]">
+                  {t('خوشه‌های همبستگی و علت ریشه‌ای سازمان', 'Operational Correlation & Root Cause Clusters')}
+                </span>
+                <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                  {correlationOverview.summary.cascade_cluster_count} {t('آبشار بالادستی', 'cascade(s)')} ·{' '}
+                  {correlationOverview.summary.duplicate_cluster_count} {t('تکراری احتمالی', 'duplicate(s)')} ·{' '}
+                  {correlationOverview.summary.incidents_with_confirmed_root_cause} {t('ریشه تاییدشده', 'confirmed RCA')}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setClustersExpanded((prev) => !prev)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] font-semibold cursor-pointer whitespace-nowrap"
+              >
+                <span>{clustersExpanded ? t('جمع‌کردن', 'Collapse') : t('نمایش خوشه‌ها', 'Expand Clusters')}</span>
+                {clustersExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+
+            {clustersExpanded && (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-1">
+                {correlationOverview.cascade_clusters.length > 0 && (
+                  <div className="p-3 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-2">
+                    <span className="font-bold text-[var(--text-primary)] block">
+                      {t('خوشه‌های اثر آبشاری بالادستی', 'Upstream Cascade Suspected Root Causes')}
+                    </span>
+                    <ul className="space-y-1.5">
+                      {correlationOverview.cascade_clusters.slice(0, 5).map((cl) => (
+                        <li
+                          key={`${cl.incident_id}:${cl.suspected_root_cause_service_id}`}
+                          className="flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <Link
+                              to={`/org/${orgSlug}/incidents/${cl.incident_id}`}
+                              className="font-bold text-emerald-700 dark:text-emerald-300 underline"
+                            >
+                              {cl.incident_title}
+                            </Link>
+                            <span className="block font-mono text-[11px] text-[var(--text-muted)]">
+                              {cl.incident_service_name} ← {cl.suspected_root_cause_service_name}
+                            </span>
+                          </div>
+                          <span className="font-mono text-[11px] font-bold tabular-nums text-[var(--text-secondary)]">
+                            {Math.round(cl.score * 100)}% ({cl.classification === 'confirmed_root_cause' ? 'CONFIRMED' : 'POTENTIAL'})
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {correlationOverview.duplicate_clusters.length > 0 && (
+                  <div className="p-3 rounded-lg bg-[var(--bg-surface)] border border-amber-500/35 space-y-2">
+                    <span className="font-bold text-amber-800 dark:text-amber-200 block">
+                      {t('خوشه‌های رخداد تکراری احتمالی', 'Possible Duplicate Incident Pairs')}
+                    </span>
+                    <ul className="space-y-1.5">
+                      {correlationOverview.duplicate_clusters.slice(0, 5).map((dup) => (
+                        <li
+                          key={`${dup.primary_incident_id}:${dup.duplicate_incident_id}`}
+                          className="flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <Link
+                              to={`/org/${orgSlug}/incidents/${dup.primary_incident_id}`}
+                              className="font-bold text-amber-800 dark:text-amber-200 underline"
+                            >
+                              {dup.primary_incident_title}
+                            </Link>
+                            <span className="block font-mono text-[11px] text-[var(--text-muted)]">
+                              ↔ {dup.duplicate_incident_title} ({dup.service_name})
+                            </span>
+                          </div>
+                          <span className="font-mono text-[11px] font-bold tabular-nums text-amber-700 dark:text-amber-300">
+                            {Math.round(dup.score * 100)}%
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
       {/* API Error Banner */}
       {errorMessage && (

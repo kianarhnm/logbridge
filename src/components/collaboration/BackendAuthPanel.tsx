@@ -22,7 +22,12 @@ export const BackendAuthPanel: React.FC<BackendAuthPanelProps> = ({
   compact = false,
 }) => {
   const { t, pushToast } = useUiPreferences();
-  const { apiBearerToken, setApiBearerToken } = useAuthSession();
+  const {
+    apiBearerToken,
+    setApiBearerToken,
+    backendUser,
+    syncBackendSession,
+  } = useAuthSession();
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -45,7 +50,7 @@ export const BackendAuthPanel: React.FC<BackendAuthPanelProps> = ({
         email: email.trim(),
         password,
       });
-      setApiBearerToken(res.access);
+      await syncBackendSession(res.access, res.user);
       setPassword('');
       pushToast(
         t(`احراز هویت بکند برای ${res.user.email} انجام شد.`, `Authenticated backend session for ${res.user.email}.`),
@@ -83,7 +88,9 @@ export const BackendAuthPanel: React.FC<BackendAuthPanelProps> = ({
           </span>
           {apiBearerToken.trim() ? (
             <span className="font-mono text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
-              {t('· متصل', '· Bearer Active')}
+              {backendUser?.email
+                ? t(`· متصل (${backendUser.email})`, `· Connected (${backendUser.email})`)
+                : t('· متصل', '· Bearer Active')}
             </span>
           ) : (
             <span className="font-mono text-[11px] text-[var(--text-muted)]">

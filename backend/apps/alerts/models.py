@@ -42,6 +42,7 @@ class AlertRule(UUIDTimestampedModel):
         EVENT_THRESHOLD = "event_threshold", "Event Threshold"
         ERROR_RATE = "error_rate", "Error Rate"
         METRIC_THRESHOLD = "metric_threshold", "Metric Threshold"
+        SLO_BURN_RATE = "slo_burn_rate", "SLO Burn Rate"
 
     organization = models.ForeignKey(
         "organizations.Organization",
@@ -146,6 +147,7 @@ class AlertRule(UUIDTimestampedModel):
                         "event_threshold",
                         "error_rate",
                         "metric_threshold",
+                        "slo_burn_rate",
                     ]
                 ),
                 name="chk_alert_rule_valid_type",

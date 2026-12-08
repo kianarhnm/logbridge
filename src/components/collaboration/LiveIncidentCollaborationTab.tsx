@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Ban,
   BookOpen,
@@ -22,6 +22,7 @@ import type { IncidentDto } from '../../services/incidentApiService';
 import {
   CollaborationApiError,
   CollaborationMessageDto,
+  CollaborationProposalOrgDto,
   CollaborationRequestOrgDto,
   EvidenceCategory,
   EvidencePreviewDto,
@@ -29,21 +30,25 @@ import {
   ExpertDiscoveryDto,
   KnowledgeArticleOrgDto,
   KnowledgeArticleVisibility,
+  acceptCollaborationProposal,
   approveCollaborationEvidenceShare,
   approveOrgKnowledgeArticle,
   cancelCollaborationRequest,
   completeCollaborationRequest,
   createOrganizationCollaboration,
   createOrgKnowledgeArticle,
+  declineCollaborationProposal,
   discoverOrganizationExperts,
   getOrganizationCollaboration,
   inviteExpertToCollaboration,
   listCollaborationEvidenceShares,
+  listCollaborationProposals,
   listOrganizationCollaborations,
   listOrgCollaborationMessages,
   listOrgKnowledgeArticles,
   postOrgCollaborationMessage,
   previewCollaborationEvidence,
+  publishCollaborationToMarketplace,
   publishOrgKnowledgeArticle,
   reviewCollaborationResolution,
   revokeCollaborationAccess,
@@ -110,11 +115,16 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
 
   const [collabs, setCollabs] = useState<CollaborationRequestOrgDto[]>([]);
   const [selectedCollabId, setSelectedCollabId] = useState<string>('');
+  const selectedCollabIdRef = useRef<string>('');
+  selectedCollabIdRef.current = selectedCollabId;
   const [experts, setExperts] = useState<ExpertDiscoveryDto[]>([]);
   const [evidenceShares, setEvidenceShares] = useState<EvidenceShareSummaryDto[]>([]);
   const [evidencePreview, setEvidencePreview] = useState<EvidencePreviewDto | null>(null);
+  const [proposals, setProposals] = useState<CollaborationProposalOrgDto[]>([]);
   const [messages, setMessages] = useState<CollaborationMessageDto[]>([]);
   const [kbArticles, setKbArticles] = useState<KnowledgeArticleOrgDto[]>([]);
+  const [marketplaceBudget, setMarketplaceBudget] = useState<string>('$100 - $140 / hr');
+  const [proposalComment, setProposalComment] = useState<string>('');
 
   const [loading, setLoading] = useState<boolean>(true);
   const [busy, setBusy] = useState<boolean>(false);
@@ -163,10 +173,11 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
 
   const loadCollabDetails = useCallback(
     async (collabId: string) => {
-      const [detailRes, sharesRes, msgsRes] = await Promise.allSettled([
+      const [detailRes, sharesRes, msgsRes, propsRes] = await Promise.allSettled([
         getOrganizationCollaboration(orgSlug, collabId, clientOptions),
         listCollaborationEvidenceShares(orgSlug, collabId, clientOptions),
         listOrgCollaborationMessages(orgSlug, collabId, clientOptions),
+        listCollaborationProposals(orgSlug, collabId, clientOptions),
       ]);
       if (detailRes.status === 'fulfilled') {
         setCollabs((prev) =>
@@ -178,6 +189,11 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
       }
       if (msgsRes.status === 'fulfilled') {
         setMessages(msgsRes.value);
+      }
+      if (propsRes.status === 'fulfilled') {
+        setProposals(propsRes.value);
+      } else {
+        setProposals([]);
       }
     },
     [orgSlug, clientOptions]
@@ -207,9 +223,10 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
 
       if (colListRes.status === 'fulfilled') {
         setCollabs(colListRes.value);
+        const currentSelected = selectedCollabIdRef.current;
         const targetId =
-          (selectedCollabId && colListRes.value.some((c) => c.id === selectedCollabId)
-            ? selectedCollabId
+          (currentSelected && colListRes.value.some((c) => c.id === currentSelected)
+            ? currentSelected
             : colListRes.value[0]?.id) || '';
         setSelectedCollabId(targetId);
         if (targetId) {
@@ -235,7 +252,7 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
     } finally {
       setLoading(false);
     }
-  }, [orgSlug, incident.id, clientOptions, selectedCollabId, loadCollabDetails]);
+  }, [orgSlug, incident.id, clientOptions, loadCollabDetails]);
 
   useEffect(() => {
     void loadTabInitial();
@@ -368,6 +385,54 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
       await loadCollabDetails(activeCollab.id);
       await onIncidentOrTimelineUpdated?.();
     }, t('اسنپ‌شات پالایش‌شده تایید و قفل (Immutable) شد.', 'Sanitized evidence snapshot approved and frozen.'));
+  };
+
+  const handlePublishMarketplace = async () => {
+    if (!activeCollab) return;
+    await runAction(async () => {
+      const updated = await publishCollaborationToMarketplace(
+        orgSlug,
+        activeCollab.id,
+        { budget_summary: marketplaceBudget.trim(), invitation_expires_hours: 48 },
+        clientOptions
+      );
+      setCollabs((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      await loadCollabDetails(updated.id);
+      await onIncidentOrTimelineUpdated?.();
+    }, t('درخواست همکاری پس از تایید شواهد در بازار متخصصان منتشر شد.', 'Published sanitized request to the expert marketplace.'));
+  };
+
+  const handleAcceptProposal = async (proposalId: string) => {
+    if (!activeCollab) return;
+    await runAction(async () => {
+      const res = await acceptCollaborationProposal(
+        orgSlug,
+        activeCollab.id,
+        proposalId,
+        { comment: proposalComment.trim(), grant_duration_hours: 48 },
+        clientOptions
+      );
+      setCollabs((prev) =>
+        prev.map((c) => (c.id === res.collaboration.id ? res.collaboration : c))
+      );
+      setProposalComment('');
+      await loadCollabDetails(res.collaboration.id);
+      await onIncidentOrTimelineUpdated?.();
+    }, t('پروپوزال متخصص تایید شد، پیشنهادهای رقیب رد شدند و مجوز دسترسی فعال گردید.', 'Proposal accepted, competing bids declined, and access grant activated.'));
+  };
+
+  const handleDeclineProposal = async (proposalId: string) => {
+    if (!activeCollab) return;
+    await runAction(async () => {
+      await declineCollaborationProposal(
+        orgSlug,
+        activeCollab.id,
+        proposalId,
+        proposalComment.trim() || 'Declined by organization reviewer.',
+        clientOptions
+      );
+      await loadCollabDetails(activeCollab.id);
+    }, t('پروپوزال رد شد.', 'Proposal declined.'));
   };
 
   const handlePostMessage = async (e: React.FormEvent) => {
@@ -708,7 +773,7 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
                           {exp.skills.map((s) => s.slug).join(' / ') || '—'}
                         </p>
                       </div>
-                      {hasPerm('expert_request.invite') &&
+                      {hasPerm('expert_request.manage') &&
                         (activeCollab.status === 'draft' ||
                           activeCollab.status === 'requested' ||
                           activeCollab.status === 'rejected' ||
@@ -826,6 +891,117 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
                       </div>
                     ))}
                   </div>
+                </div>
+              )}
+            </div>
+
+            {/* Step 2.5: Open Marketplace Publishing & Received Proposals */}
+            <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <h4 className="text-sm font-extrabold">
+                  {t('۲.۵ انتشار در بازار و بررسی پروپوزال‌های متخصصان', '2.5 Open Marketplace & Expert Proposals')}
+                </h4>
+                {activeCollab.is_open_marketplace && (
+                  <span className="font-mono text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                    MARKETPLACE LIVE · {proposals.length} {t('پروپوزال', 'proposals')}
+                  </span>
+                )}
+              </div>
+
+              {hasPerm('expert_request.manage') &&
+                !activeCollab.selected_expert &&
+                (activeCollab.status === 'draft' || activeCollab.status === 'requested') && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      aria-label={t('خلاصه بودجه پیشنهادی', 'Marketplace budget summary')}
+                      value={marketplaceBudget}
+                      onChange={(e) => setMarketplaceBudget(e.target.value)}
+                      placeholder="$100 - $140 / hr"
+                      className="flex-1 min-w-[140px] px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono"
+                    />
+                    <button
+                      type="button"
+                      disabled={busy || !activeCollab.active_evidence_share}
+                      onClick={() => void handlePublishMarketplace()}
+                      className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      {activeCollab.is_open_marketplace
+                        ? t('تمدید انتشار بازار', 'Refresh Marketplace Listing')
+                        : t('انتشار در بازار متخصصان', 'Publish to Marketplace')}
+                    </button>
+                  </div>
+                )}
+
+              {!activeCollab.active_evidence_share && (
+                <p className="text-[11px] text-amber-700 dark:text-amber-300 font-semibold">
+                  {t(
+                    'پیش از انتشار در بازار متخصصان، باید اسنپ‌شات شواهد پالایش‌شده را در مرحله ۲ تایید کنید.',
+                    'Approve a sanitized evidence snapshot in Step 2 before publishing to the marketplace.'
+                  )}
+                </p>
+              )}
+
+              {hasPerm('expert_proposal.review') && (
+                <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2.5">
+                  {proposals.length === 0 ? (
+                    <p className="text-[var(--text-muted)]">
+                      {t('هنوز پروپوزالی از سوی متخصصان ثبت نشده است.', 'No expert proposals submitted yet.')}
+                    </p>
+                  ) : (
+                    <>
+                      <input
+                        aria-label={t('نظر بررسی پروپوزال', 'Proposal review note')}
+                        value={proposalComment}
+                        onChange={(e) => setProposalComment(e.target.value)}
+                        placeholder={t('یادداشت اختیاری برای تایید یا رد پروپوزال...', 'Optional review comment for acceptance/decline...')}
+                        className="w-full px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
+                      />
+                      <div className="divide-y divide-[var(--border-subtle)]">
+                        {proposals.map((prop) => (
+                          <div key={prop.id} className="py-2.5 first:pt-0 last:pb-0 space-y-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div>
+                                <span className="font-mono font-bold text-[var(--text-primary)]">
+                                  {prop.expert.expert_handle}
+                                </span>
+                                <span className="text-[var(--text-muted)]"> · {prop.expert.headline}</span>
+                              </div>
+                              <span className={`font-mono text-[11px] ${statusTone(prop.status)}`}>
+                                {prop.status.toUpperCase()}
+                              </span>
+                            </div>
+                            <p className="font-mono text-[11px] text-[var(--text-muted)]">
+                              Rate: {prop.proposed_rate || '—'} · Effort: {prop.estimated_hours || '—'}
+                            </p>
+                            <p className="text-[var(--text-secondary)]">{prop.cover_note}</p>
+                            <pre className="p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono text-[11px] whitespace-pre-wrap">
+                              {prop.proposed_approach}
+                            </pre>
+                            {prop.status === 'submitted' && !activeCollab.selected_expert && (
+                              <div className="flex flex-wrap gap-2 pt-1">
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleAcceptProposal(prop.id)}
+                                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                                >
+                                  {t('انتخاب متخصص و گشایش دسترسی', 'Accept Proposal & Activate Grant')}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleDeclineProposal(prop.id)}
+                                  className="px-3 py-1.5 rounded-lg border border-rose-500/40 text-rose-700 dark:text-rose-300 font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                                >
+                                  {t('رد پیشنهاد', 'Decline')}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -1043,7 +1219,7 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
                 <span>{t('۵. ثبت و انتشار مقاله پایگاه دانش', '5. Knowledge Article Creation & Controlled Publish')}</span>
               </h4>
 
-              {hasPerm('knowledge.create') && (
+              {hasPerm('knowledge.manage') && (
                 <form onSubmit={handleCreateKbArticle} className="space-y-2">
                   <input
                     aria-label={t('عنوان مقاله دانش', 'Knowledge article title')}
@@ -1113,7 +1289,7 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
                           </p>
                         </div>
                         <div className="flex items-center gap-2">
-                          {art.status === 'draft' && hasPerm('knowledge.approve') && (
+                          {art.status === 'draft' && hasPerm('knowledge.manage') && (
                             <button
                               type="button"
                               disabled={busy}

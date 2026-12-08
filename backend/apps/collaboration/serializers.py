@@ -9,6 +9,7 @@ from rest_framework import serializers
 from apps.collaboration.models import (
     CollaborationAccessGrant,
     CollaborationMessage,
+    CollaborationProposal,
     CollaborationRequest,
     EvidenceShare,
     ExpertProfile,
@@ -151,6 +152,7 @@ class CollaborationRequestOrgSerializer(serializers.ModelSerializer):
     requested_by_email = serializers.EmailField(source="requested_by.email", read_only=True)
     active_grant = serializers.SerializerMethodField()
     active_evidence_share = serializers.SerializerMethodField()
+    proposal_count = serializers.SerializerMethodField()
 
     class Meta:
         model = CollaborationRequest
@@ -169,6 +171,9 @@ class CollaborationRequestOrgSerializer(serializers.ModelSerializer):
             "environment_slug",
             "title",
             "problem_description",
+            "is_open_marketplace",
+            "published_to_marketplace_at",
+            "budget_summary",
             "status",
             "required_skills",
             "selected_expert",
@@ -190,6 +195,7 @@ class CollaborationRequestOrgSerializer(serializers.ModelSerializer):
             "resolution_review_comment",
             "active_grant",
             "active_evidence_share",
+            "proposal_count",
             "created_at",
             "updated_at",
         ]
@@ -208,6 +214,9 @@ class CollaborationRequestOrgSerializer(serializers.ModelSerializer):
     def get_active_evidence_share(self, obj: CollaborationRequest) -> dict[str, Any] | None:
         active = next((s for s in obj.evidence_shares.all() if s.is_active), None)
         return EvidenceShareSummarySerializer(active).data if active else None
+
+    def get_proposal_count(self, obj: CollaborationRequest) -> int:
+        return sum(1 for p in obj.proposals.all() if p.status == CollaborationProposal.Status.SUBMITTED)
 
 
 class ExpertCollaborationSerializer(serializers.ModelSerializer):
@@ -238,6 +247,9 @@ class ExpertCollaborationSerializer(serializers.ModelSerializer):
             "environment_type",
             "title",
             "problem_description",
+            "is_open_marketplace",
+            "published_to_marketplace_at",
+            "budget_summary",
             "status",
             "required_skills",
             "invited_at",
@@ -454,3 +466,133 @@ class KnowledgeArticlePublishSerializer(serializers.Serializer):
         required=False,
         default=KnowledgeArticle.Visibility.PRIVATE_ORGANIZATION,
     )
+
+
+class MarketplacePublishSerializer(serializers.Serializer):
+    budget_summary = serializers.CharField(max_length=120, required=False, allow_blank=True, default="")
+    invitation_expires_hours = serializers.IntegerField(
+        required=False,
+        default=48,
+        min_value=1,
+        max_value=168,
+    )
+
+
+class MarketplaceOpportunitySerializer(serializers.ModelSerializer):
+    """Sanitized open marketplace opportunity exposed to eligible verified external experts."""
+
+    required_skills = SkillSerializer(many=True, read_only=True)
+    organization_name = serializers.CharField(source="organization.name", read_only=True)
+    incident_severity = serializers.CharField(source="incident.severity", read_only=True)
+    monitoring_module = serializers.CharField(source="incident.monitoring_module", read_only=True)
+    service_name = serializers.CharField(source="incident.service.name", read_only=True)
+    environment_type = serializers.SerializerMethodField()
+    active_evidence_summary = serializers.SerializerMethodField()
+    submitted_proposal_count = serializers.SerializerMethodField()
+
+    class Meta:
+        model = CollaborationRequest
+        fields = [
+            "id",
+            "organization_name",
+            "incident_severity",
+            "monitoring_module",
+            "service_name",
+            "environment_type",
+            "title",
+            "problem_description",
+            "budget_summary",
+            "required_skills",
+            "published_to_marketplace_at",
+            "invitation_expires_at",
+            "active_evidence_summary",
+            "submitted_proposal_count",
+        ]
+
+    def get_environment_type(self, obj: CollaborationRequest) -> str | None:
+        return obj.incident.environment.environment_type if obj.incident.environment_id else None
+
+    def get_active_evidence_summary(self, obj: CollaborationRequest) -> dict[str, Any] | None:
+        active = next((s for s in obj.evidence_shares.all() if s.is_active), None)
+        if active is None:
+            return None
+        return {
+            "id": str(active.id),
+            "version": active.version,
+            "shared_scope": active.shared_scope,
+            "content_digest": active.content_digest,
+            "approved_at": active.approved_at,
+        }
+
+    def get_submitted_proposal_count(self, obj: CollaborationRequest) -> int:
+        return sum(1 for p in obj.proposals.all() if p.status == CollaborationProposal.Status.SUBMITTED)
+
+
+class CollaborationProposalOrgSerializer(serializers.ModelSerializer):
+    expert = ExpertDiscoverySerializer(read_only=True)
+    reviewed_by_email = serializers.EmailField(source="reviewed_by.email", read_only=True, allow_null=True)
+
+    class Meta:
+        model = CollaborationProposal
+        fields = [
+            "id",
+            "collaboration_request_id",
+            "expert",
+            "proposed_rate",
+            "estimated_hours",
+            "cover_note",
+            "proposed_approach",
+            "status",
+            "reviewed_at",
+            "reviewed_by_email",
+            "review_comment",
+            "created_at",
+            "updated_at",
+        ]
+
+
+class ExpertProposalSubmitSerializer(serializers.Serializer):
+    proposed_rate = serializers.CharField(max_length=80, required=False, allow_blank=True, default="")
+    estimated_hours = serializers.CharField(max_length=60, required=False, allow_blank=True, default="")
+    cover_note = serializers.CharField(max_length=4000)
+    proposed_approach = serializers.CharField(max_length=6000)
+
+
+class ExpertProposalOwnSerializer(serializers.ModelSerializer):
+    organization_name = serializers.CharField(source="organization.name", read_only=True)
+    collaboration_title = serializers.CharField(source="collaboration_request.title", read_only=True)
+    collaboration_status = serializers.CharField(source="collaboration_request.status", read_only=True)
+    incident_severity = serializers.CharField(source="collaboration_request.incident.severity", read_only=True)
+    service_name = serializers.CharField(source="collaboration_request.incident.service.name", read_only=True)
+
+    class Meta:
+        model = CollaborationProposal
+        fields = [
+            "id",
+            "collaboration_request_id",
+            "organization_name",
+            "collaboration_title",
+            "collaboration_status",
+            "incident_severity",
+            "service_name",
+            "proposed_rate",
+            "estimated_hours",
+            "cover_note",
+            "proposed_approach",
+            "status",
+            "reviewed_at",
+            "review_comment",
+            "created_at",
+            "updated_at",
+        ]
+
+
+class OrganizationProposalDecisionSerializer(serializers.Serializer):
+    comment = serializers.CharField(max_length=500, required=False, allow_blank=True, default="")
+    grant_duration_hours = serializers.IntegerField(
+        required=False,
+        default=48,
+        min_value=1,
+        max_value=168,
+    )
+

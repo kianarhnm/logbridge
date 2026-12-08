@@ -116,7 +116,8 @@ def test_permission_active_vs_implemented_consistency_and_history_preservation()
     assert perms_list_resp.status_code == 200
     exposed_codes = {p["code"] for p in perms_list_resp.json()["results"]}
     assert "monitoring.view" not in exposed_codes
-    assert "analytics.view" not in exposed_codes
+    assert "analytics.export" in exposed_codes
+    assert "analytics.view" in exposed_codes
     assert "platform.organizations.manage" not in exposed_codes
     assert "organization.teams.view" in exposed_codes
 
@@ -227,7 +228,8 @@ def test_owner_authorization_consistency_and_security_boundaries() -> None:
     assert owner_effective == implemented_org_codes
     assert "organization.close" in owner_effective
     assert "platform.organizations.manage" not in owner_effective
-    assert "analytics.view" not in owner_effective
+    assert "analytics.export" in owner_effective
+    assert "analytics.view" in owner_effective
 
     me_resp = owner_client.get("/api/v1/organizations/owner-policy-org/authorization/me/")
     assert me_resp.status_code == 200
@@ -266,6 +268,8 @@ def test_owner_authorization_consistency_and_security_boundaries() -> None:
     org.save(update_fields=["status", "updated_at"])
     assert evaluate_permission(owner, "organization.update", org).code == "organization_not_operational"
     assert evaluate_permission(owner, "organization.view", org).allowed is True
+    assert evaluate_permission(owner, "analytics.view", org).allowed is True
+    assert evaluate_permission(owner, "analytics.export", org).code == "organization_not_operational"
     suspended_effective = set(get_effective_permissions(owner, org))
     assert suspended_effective == set(NON_OPERATIONAL_READ_PERMISSION_CODES)
 

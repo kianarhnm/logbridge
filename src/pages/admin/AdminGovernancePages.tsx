@@ -15,6 +15,13 @@ import { StatusBadge, toneFromSeverity } from '../../components/ui/StatusBadge';
 import { DataTable } from '../../components/ui/DataTable';
 import { DemoNotice } from '../../components/ui/DemoNotice';
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog';
+import { DataModeToggle } from '../../components/common/LiveBackendControls';
+import {
+  LiveAdminExpertsPanel,
+  LiveAdminMarketplaceOpsPanel,
+  LiveAdminOrganizationsPanel,
+  LiveAdminOverviewPanel,
+} from '../../components/admin/LivePlatformGovernancePanels';
 import {
   Activity,
   Building2,
@@ -28,6 +35,7 @@ import {
 
 export const PlatformOverviewPage: React.FC = () => {
   const { t } = useUiPreferences();
+  const { currentAccount, apiBearerToken } = useAuthSession();
   const {
     organizations,
     members,
@@ -37,6 +45,11 @@ export const PlatformOverviewPage: React.FC = () => {
     auditEvents,
     supportSessions,
   } = usePlatformStore();
+
+  const isDemoAdminAccount = Boolean(currentAccount?.id && currentAccount.isPlatformAdmin);
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    apiBearerToken.trim() || !isDemoAdminAccount ? 'api' : 'demo'
+  );
 
   const pendingExperts = experts.filter((e) => e.verificationStatus === 'pending');
   const openDisputes = disputes.filter((d) => d.status !== 'resolved');
@@ -53,6 +66,12 @@ export const PlatformOverviewPage: React.FC = () => {
         )}
       />
 
+      <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+
+      {dataSourceMode === 'api' ? (
+        <LiveAdminOverviewPanel onSwitchToDemo={() => setDataSourceMode('demo')} />
+      ) : (
+        <>
       <DemoNotice
         text={t(
           'مدیر کل پلتفرم به طور پیش‌فرض وارد محیط داخلی سازمان‌ها نمی‌شود؛ دسترسی صرفاً از طریق سشن پشتیبانی زمان‌دار با رضایت سازمان انجام می‌شود.',
@@ -145,14 +164,20 @@ export const PlatformOverviewPage: React.FC = () => {
           </div>
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 };
 
 export const AdminOrgsAndUsersPage: React.FC = () => {
   const { lang, t, pushToast } = useUiPreferences();
-  const { currentAccount } = useAuthSession();
+  const { currentAccount, apiBearerToken } = useAuthSession();
   const { organizations, members, incidents, toggleOrganizationStatus } = usePlatformStore();
+  const isDemoAdminAccount = Boolean(currentAccount?.id && currentAccount.isPlatformAdmin);
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    apiBearerToken.trim() || !isDemoAdminAccount ? 'api' : 'demo'
+  );
   const [pendingToggleOrgId, setPendingToggleOrgId] = useState<string | null>(null);
 
   const pendingOrg = organizations.find((o) => o.id === pendingToggleOrgId);
@@ -167,6 +192,13 @@ export const AdminOrgsAndUsersPage: React.FC = () => {
           'Review provisioned organizations, plan tiers, active directory users, and toggle administrative suspension status.'
         )}
       />
+
+      <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+
+      {dataSourceMode === 'api' ? (
+        <LiveAdminOrganizationsPanel onSwitchToDemo={() => setDataSourceMode('demo')} />
+      ) : (
+        <>
 
       <DataTable
         rows={organizations}
@@ -251,15 +283,21 @@ export const AdminOrgsAndUsersPage: React.FC = () => {
         confirmLabel={pendingOrg?.status === 'active' ? t('تایید تعلیق', 'Confirm Suspend') : t('تایید فعال‌سازی', 'Confirm Activate')}
         cancelLabel={t('انصراف', 'Cancel')}
       />
+        </>
+      )}
     </div>
   );
 };
 
 export const AdminExpertVerificationPage: React.FC = () => {
   const { lang, t, pushToast } = useUiPreferences();
-  const { currentAccount } = useAuthSession();
+  const { currentAccount, apiBearerToken } = useAuthSession();
   const { experts, verifyExpertStatus } = usePlatformStore();
 
+  const isDemoAdminAccount = Boolean(currentAccount?.id && currentAccount.isPlatformAdmin);
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    apiBearerToken.trim() || !isDemoAdminAccount ? 'api' : 'demo'
+  );
   const [filter, setFilter] = useState<'all' | ExpertVerificationStatus>('all');
   const [confirmExpertAction, setConfirmExpertAction] = useState<{
     id: string;
@@ -286,22 +324,31 @@ export const AdminExpertVerificationPage: React.FC = () => {
           'Decisions here immediately govern whether an Expert appears in Organization candidate matching and can submit proposals.'
         )}
         actions={
-          <div className="flex items-center gap-1.5 bg-[var(--bg-card)] p-1 rounded-xl border border-[var(--border-subtle)] text-xs">
-            {(['all', 'pending', 'verified', 'rejected', 'suspended'] as const).map((st) => (
-              <button
-                key={st}
-                type="button"
-                onClick={() => setFilter(st)}
-                className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer whitespace-nowrap ${
-                  filter === st ? 'bg-violet-600 text-white' : 'text-[var(--text-secondary)]'
-                }`}
-              >
-                {st.toUpperCase()}
-              </button>
-            ))}
-          </div>
+          dataSourceMode === 'demo' ? (
+            <div className="flex items-center gap-1.5 bg-[var(--bg-card)] p-1 rounded-xl border border-[var(--border-subtle)] text-xs">
+              {(['all', 'pending', 'verified', 'rejected', 'suspended'] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setFilter(st)}
+                  className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer whitespace-nowrap ${
+                    filter === st ? 'bg-violet-600 text-white' : 'text-[var(--text-secondary)]'
+                  }`}
+                >
+                  {st.toUpperCase()}
+                </button>
+              ))}
+            </div>
+          ) : undefined
         }
       />
+
+      <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+
+      {dataSourceMode === 'api' ? (
+        <LiveAdminExpertsPanel onSwitchToDemo={() => setDataSourceMode('demo')} />
+      ) : (
+        <>
 
       <div className="space-y-4">
         {filtered.map((exp) => (
@@ -404,13 +451,21 @@ export const AdminExpertVerificationPage: React.FC = () => {
         confirmLabel={confirmExpertAction?.status === 'rejected' ? t('تایید رد', 'Confirm Reject') : t('تایید تعلیق', 'Confirm Suspend')}
         cancelLabel={t('انصراف', 'Cancel')}
       />
+        </>
+      )}
     </div>
   );
 };
 
 export const AdminMarketplaceOpsPage: React.FC = () => {
   const { lang, t } = useUiPreferences();
+  const { currentAccount, apiBearerToken } = useAuthSession();
   const { expertRequests, proposals, projects } = usePlatformStore();
+
+  const isDemoAdminAccount = Boolean(currentAccount?.id && currentAccount.isPlatformAdmin);
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    apiBearerToken.trim() || !isDemoAdminAccount ? 'api' : 'demo'
+  );
 
   return (
     <div className="space-y-6">
@@ -423,36 +478,44 @@ export const AdminMarketplaceOpsPage: React.FC = () => {
         )}
       />
 
-      <DataTable
-        rows={expertRequests}
-        keyExtractor={(r) => r.id}
-        columns={[
-          { key: 'id', header: 'Request ID', render: (r) => <span className="font-mono font-bold">{r.requestId}</span> },
-          { key: 'org', header: t('سازمان', 'Tenant'), render: (r) => r.organizationName },
-          { key: 'mod', header: t('ماژول', 'Module'), render: (r) => <StatusBadge label={getModuleMeta(r.moduleId).shortTitle[lang]} tone="info" /> },
-          { key: 'san', header: t('دروازه پالایش', 'Sanitization Gate'), render: (r) => <StatusBadge label={r.sanitizationApproved ? `APPROVED v${r.sanitizedVersion}` : 'BLOCKED / DRAFT'} tone={r.sanitizationApproved ? 'success' : 'warning'} /> },
-          { key: 'prop', header: t('پروپوزال‌ها', 'Proposals'), render: (r) => <span className="font-mono">{proposals.filter((p) => p.requestId === r.id).length}</span> },
-          { key: 'status', header: t('وضعیت', 'Lifecycle'), render: (r) => <StatusBadge label={r.status.toUpperCase()} tone={toneFromSeverity(r.status)} /> },
-        ]}
-      />
+      <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
 
-      <div className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-2">
-        <h3 className="text-xs font-extrabold flex items-center gap-2">
-          <Activity className="w-4 h-4 text-violet-500" />
-          <span>{t(`پروژه‌های همکاری در جریان: ${projects.length}`, `Active & Completed Collaboration Rooms: ${projects.length}`)}</span>
-        </h3>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-          {projects.map((p) => (
-            <div key={p.id} className="p-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-center justify-between">
-              <div>
-                <p className="font-bold">{p.incidentTicket} — {p.organizationName}</p>
-                <p className="text-[11px] text-[var(--text-muted)]">Expert: {p.expertName} • {p.agreedRate}</p>
-              </div>
-              <StatusBadge label={p.status.toUpperCase()} tone={toneFromSeverity(p.status)} />
+      {dataSourceMode === 'api' ? (
+        <LiveAdminMarketplaceOpsPanel onSwitchToDemo={() => setDataSourceMode('demo')} />
+      ) : (
+        <>
+          <DataTable
+            rows={expertRequests}
+            keyExtractor={(r) => r.id}
+            columns={[
+              { key: 'id', header: 'Request ID', render: (r) => <span className="font-mono font-bold">{r.requestId}</span> },
+              { key: 'org', header: t('سازمان', 'Tenant'), render: (r) => r.organizationName },
+              { key: 'mod', header: t('ماژول', 'Module'), render: (r) => <StatusBadge label={getModuleMeta(r.moduleId).shortTitle[lang]} tone="info" /> },
+              { key: 'san', header: t('دروازه پالایش', 'Sanitization Gate'), render: (r) => <StatusBadge label={r.sanitizationApproved ? `APPROVED v${r.sanitizedVersion}` : 'BLOCKED / DRAFT'} tone={r.sanitizationApproved ? 'success' : 'warning'} /> },
+              { key: 'prop', header: t('پروپوزال‌ها', 'Proposals'), render: (r) => <span className="font-mono">{proposals.filter((p) => p.requestId === r.id).length}</span> },
+              { key: 'status', header: t('وضعیت', 'Lifecycle'), render: (r) => <StatusBadge label={r.status.toUpperCase()} tone={toneFromSeverity(r.status)} /> },
+            ]}
+          />
+
+          <div className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-2">
+            <h3 className="text-xs font-extrabold flex items-center gap-2">
+              <Activity className="w-4 h-4 text-violet-500" />
+              <span>{t(`پروژه‌های همکاری در جریان: ${projects.length}`, `Active & Completed Collaboration Rooms: ${projects.length}`)}</span>
+            </h3>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              {projects.map((p) => (
+                <div key={p.id} className="p-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-center justify-between">
+                  <div>
+                    <p className="font-bold">{p.incidentTicket} — {p.organizationName}</p>
+                    <p className="text-[11px] text-[var(--text-muted)]">Expert: {p.expertName} • {p.agreedRate}</p>
+                  </div>
+                  <StatusBadge label={p.status.toUpperCase()} tone={toneFromSeverity(p.status)} />
+                </div>
+              ))}
             </div>
-          ))}
-        </div>
-      </div>
+          </div>
+        </>
+      )}
     </div>
   );
 };

@@ -792,3 +792,35 @@ def test_cross_origin_cors_and_prod_cookie_configurations(
     monkeypatch.setenv("AUTH_REFRESH_COOKIE_SAMESITE", "Invalid")
     with pytest.raises(ImproperlyConfigured, match="AUTH_REFRESH_COOKIE_SAMESITE"):
         importlib.reload(prod_mod)
+
+
+@pytest.mark.django_db
+def test_platform_admin_flag_exposed_safely_without_internal_flags() -> None:
+    """Verified superusers receive is_platform_admin=True while is_staff and is_superuser stay hidden."""
+    raw_password = "PlatformAdminSecret!2026"
+    normal_user = _create_verified_user(email="regular.member@example.com", password=raw_password)
+    admin_user = User.objects.create_user(
+        email="root.operator@example.com",
+        password=raw_password,
+        account_status=AccountUser.AccountStatus.ACTIVE,
+        is_email_verified=True,
+        email_verified_at=timezone.now(),
+        is_superuser=True,
+        is_staff=True,
+    )
+
+    client = APIClient()
+    normal_token, _, _ = issue_token_pair_for_user(normal_user)
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {normal_token}")
+    normal_me = client.get("/api/v1/auth/me/").json()["user"]
+    assert normal_me["is_platform_admin"] is False
+    assert "is_superuser" not in normal_me
+    assert "is_staff" not in normal_me
+
+    admin_token, _, _ = issue_token_pair_for_user(admin_user)
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {admin_token}")
+    admin_me = client.get("/api/v1/auth/me/").json()["user"]
+    assert admin_me["is_platform_admin"] is True
+    assert "is_superuser" not in admin_me
+    assert "is_staff" not in admin_me
+

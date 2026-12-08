@@ -23,6 +23,7 @@ from apps.integrations.serializers import (
     IntegrationCredentialSecretEnvelopeSerializer,
     IntegrationCredentialSerializer,
     OpenTelemetryIntegrationCreateSerializer,
+    OpenTelemetryIntegrationRestoreSerializer,
     OpenTelemetryIntegrationUpdateSerializer,
     ServiceIntegrationSerializer,
 )
@@ -31,12 +32,14 @@ from apps.integrations.services import (
     assert_can_update_service_integration,
     create_integration_credential,
     create_opentelemetry_integration,
+    delete_service_integration,
     get_service_integration,
     ingest_otlp_logs,
     ingest_otlp_metrics,
     list_integration_checks,
     list_integration_credentials,
     list_service_integrations,
+    restore_service_integration,
     revoke_integration_credential,
     rotate_integration_credential,
     run_integration_connection_check,
@@ -91,11 +94,21 @@ class ServiceIntegrationListView(APIView):
             OpenApiParameter(name="environment_id", type=str, required=False),
             OpenApiParameter(name="status", type=str, required=False),
             OpenApiParameter(name="definition_code", type=str, required=False),
+            OpenApiParameter(name="include_archived", type=bool, required=False),
         ],
         responses={200: ServiceIntegrationSerializer(many=True)},
     )
     def get(self, request: Request, slug: str) -> Response:
         org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        raw_include_archived = request.query_params.get("include_archived", "").strip().lower()
+        if raw_include_archived in {"", "0", "false", "no"}:
+            include_archived = False
+        elif raw_include_archived in {"1", "true", "yes"}:
+            include_archived = True
+        else:
+            raise ValidationError(
+                {"include_archived": ["Query parameter 'include_archived' must be a boolean."]}
+            )
         integrations = list_service_integrations(
             organization=org,
             actor=request.user,
@@ -109,6 +122,7 @@ class ServiceIntegrationListView(APIView):
             ),
             status_filter=request.query_params.get("status"),
             definition_code=request.query_params.get("definition_code"),
+            include_archived=include_archived,
         )
         paginator = StandardResultsSetPagination()
         page = paginator.paginate_queryset(integrations, request, view=self)
@@ -244,6 +258,53 @@ class ServiceIntegrationDetailView(APIView):
             {"integration": ServiceIntegrationSerializer(integration).data},
             status=status.HTTP_200_OK,
         )
+
+    @extend_schema(
+        tags=["OpenTelemetry Integrations"],
+        summary="Disconnect and archive an OpenTelemetry integration",
+        responses={200: ServiceIntegrationSerializer()},
+    )
+    def delete(self, request: Request, slug: str, integration_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        integration = delete_service_integration(
+            organization=org,
+            actor=request.user,
+            integration_id=integration_id,
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {"integration": ServiceIntegrationSerializer(integration).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class ServiceIntegrationRestoreView(APIView):
+    """Restore an archived ServiceIntegration without re-enabling previously revoked keys."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["OpenTelemetry Integrations"],
+        summary="Restore an archived OpenTelemetry integration",
+        request=OpenTelemetryIntegrationRestoreSerializer,
+        responses={200: ServiceIntegrationSerializer()},
+    )
+    def post(self, request: Request, slug: str, integration_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = OpenTelemetryIntegrationRestoreSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        integration = restore_service_integration(
+            organization=org,
+            actor=request.user,
+            integration_id=integration_id,
+            target_status=serializer.validated_data.get("status", "disabled"),
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {"integration": ServiceIntegrationSerializer(integration).data},
+            status=status.HTTP_200_OK,
+        )
+
 
 
 class IntegrationCredentialListCreateView(APIView):

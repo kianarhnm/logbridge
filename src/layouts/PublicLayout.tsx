@@ -23,7 +23,14 @@ import {
 
 export const PublicLayout: React.FC = () => {
   const { t } = useUiPreferences();
-  const { currentAccount, logout } = useAuthSession();
+  const {
+    currentAccount,
+    backendUser,
+    backendOrgs,
+    isAuthenticated,
+    isBackendAuthenticated,
+    logout,
+  } = useAuthSession();
   const navigate = useNavigate();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [envMenuOpen, setEnvMenuOpen] = useState(false);
@@ -36,6 +43,27 @@ export const PublicLayout: React.FC = () => {
     { to: '/experts', label: t('متخصصان', 'Experts') },
     { to: '/pricing', label: t('تعرفه‌ها', 'Pricing') },
     { to: '/docs', label: t('مستندات', 'Docs') },
+  ];
+
+  const accountName =
+    currentAccount?.name || backendUser?.email || (isBackendAuthenticated ? t('کاربر بکند', 'Backend User') : '');
+  const accountEmail = currentAccount?.email || backendUser?.email || '';
+  const accountAvatar =
+    currentAccount?.avatar || (accountName ? accountName.slice(0, 2).toUpperCase() : 'LB');
+
+  const orgLinks = [
+    ...backendOrgs.map((entry) => ({
+      id: entry.organization.id,
+      slug: entry.organization.slug,
+      name: entry.organization.name,
+    })),
+    ...(currentAccount?.orgMemberships || [])
+      .filter((m) => !backendOrgs.some((b) => b.organization.slug === m.organizationSlug))
+      .map((m) => ({
+        id: m.organizationId,
+        slug: m.organizationSlug,
+        name: m.organizationName.en,
+      })),
   ];
 
   return (
@@ -71,14 +99,14 @@ export const PublicLayout: React.FC = () => {
           <div className="flex items-center gap-2 shrink-0">
             <ThemeLangControls />
 
-            {!currentAccount ? (
+            {!isAuthenticated ? (
               <div className="hidden sm:flex items-center gap-2">
                 <Link
                   to="/login"
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:border-emerald-500 text-xs font-bold whitespace-nowrap transition"
                 >
                   <LogIn className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                  <span>{t('ورود دمو', 'Demo Sign In')}</span>
+                  <span>{t('ورود', 'Sign In')}</span>
                 </Link>
                 <Link
                   to="/register-organization"
@@ -96,32 +124,32 @@ export const PublicLayout: React.FC = () => {
                   className="flex items-center gap-2 px-3 py-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 text-xs font-bold text-[var(--text-primary)] cursor-pointer"
                 >
                   <span className="w-6 h-6 rounded-lg bg-emerald-600 text-white text-[10px] font-mono flex items-center justify-center">
-                    {currentAccount.avatar}
+                    {accountAvatar}
                   </span>
-                  <span className="hidden md:inline max-w-[120px] truncate">{currentAccount.name}</span>
+                  <span className="hidden md:inline max-w-[140px] truncate">{accountName}</span>
                   <ChevronDown className="w-3.5 h-3.5 opacity-70" />
                 </button>
 
                 {envMenuOpen && (
                   <div className="absolute end-0 mt-2 w-64 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-strong)] shadow-xl p-2 z-50 space-y-1">
                     <div className="px-3 py-2 border-b border-[var(--border-subtle)]">
-                      <p className="text-xs font-bold">{currentAccount.name}</p>
-                      <p className="text-[10px] text-[var(--text-muted)] font-mono">{currentAccount.email}</p>
+                      <p className="text-xs font-bold truncate">{accountName}</p>
+                      <p className="text-[10px] text-[var(--text-muted)] font-mono truncate">{accountEmail}</p>
                     </div>
-                    {currentAccount.orgMemberships.map((m) => (
+                    {orgLinks.map((m) => (
                       <button
-                        key={m.organizationId}
+                        key={m.id}
                         onClick={() => {
                           setEnvMenuOpen(false);
-                          navigate(`/org/${m.organizationSlug}/overview`);
+                          navigate(`/org/${m.slug}/overview`);
                         }}
                         className="w-full flex items-center gap-2 px-3 py-2 rounded-xl hover:bg-[var(--bg-surface)] text-xs font-bold text-start cursor-pointer"
                       >
                         <Activity className="w-4 h-4 text-emerald-500 shrink-0" />
-                        <span className="truncate">{m.organizationName.en}</span>
+                        <span className="truncate">{m.name}</span>
                       </button>
                     ))}
-                    {currentAccount.environments.includes('expert') && (
+                    {(currentAccount?.environments.includes('expert') || (!currentAccount && isBackendAuthenticated)) && (
                       <button
                         onClick={() => {
                           setEnvMenuOpen(false);
@@ -133,7 +161,7 @@ export const PublicLayout: React.FC = () => {
                         <span>{t('میزکار متخصص', 'Expert Workspace')}</span>
                       </button>
                     )}
-                    {currentAccount.isPlatformAdmin && (
+                    {currentAccount?.isPlatformAdmin && (
                       <button
                         onClick={() => {
                           setEnvMenuOpen(false);
@@ -193,7 +221,7 @@ export const PublicLayout: React.FC = () => {
                 </NavLink>
               ))}
             </div>
-            {!currentAccount && (
+            {!isAuthenticated && (
               <div className="flex gap-2 pt-2 border-t border-[var(--border-subtle)]">
                 <Link
                   to="/login"
@@ -231,8 +259,8 @@ export const PublicLayout: React.FC = () => {
                 'Incident-Centric IT Operations & Expert Collaboration Platform. Connects your existing monitoring tools, correlates events into incidents, enforces sanitization review gates before specialist sharing, and turns approved resolutions into runbooks.'
               )}
             </p>
-            <span className="inline-block font-mono text-[10px] px-2.5 py-1 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-300">
-              {t('نمایش رابط کاربری تعاملی (حالت دمو / بدون بک‌اند فعال)', 'Frontend Demonstration Build — Isolated Demo Data & Session')}
+            <span className="inline-block font-mono text-[10px] px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-800 dark:text-emerald-300">
+              {t('پشتیبانی از API بکند زنده + محیط دموی تعاملی', 'Live Backend API + Isolated Demo Sandbox Ready')}
             </span>
           </div>
           <div className="space-y-2">
@@ -247,7 +275,7 @@ export const PublicLayout: React.FC = () => {
           <div className="space-y-2">
             <h4 className="font-extrabold text-[var(--text-primary)]">{t('شروع به کار', 'Get Started')}</h4>
             <div className="flex flex-col gap-1.5 text-[var(--text-secondary)]">
-              <Link to="/login" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('ورود به محیط‌های دمو', 'Demo Sign In')}</Link>
+              <Link to="/login" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('ورود به پنل', 'Sign In')}</Link>
               <Link to="/register-organization" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('ثبت‌نام سازمان جدید', 'Register Organization')}</Link>
               <Link to="/experts/apply" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('درخواست عضویت متخصصان', 'Apply as Expert')}</Link>
               <Link to="/pricing" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('طرح‌ها و تعرفه', 'Plans & Pricing')}</Link>

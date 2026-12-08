@@ -121,6 +121,19 @@ class OpenTelemetryIntegrationUpdateSerializer(serializers.Serializer):
     config = serializers.DictField(required=False)
 
 
+class OpenTelemetryIntegrationRestoreSerializer(serializers.Serializer):
+    """Validated POST payload to restore an archived OpenTelemetry integration."""
+
+    status = serializers.ChoiceField(
+        choices=[
+            (ServiceIntegration.Status.DISABLED, "Disabled"),
+            (ServiceIntegration.Status.ACTIVE, "Active"),
+        ],
+        default=ServiceIntegration.Status.DISABLED,
+        required=False,
+    )
+
+
 class IntegrationCredentialSerializer(serializers.ModelSerializer):
     """Read serializer for IntegrationCredential metadata (never discloses secrets)."""
 

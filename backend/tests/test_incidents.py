@@ -154,7 +154,7 @@ def _setup_org_stack(*, prefix: str):
 @pytest.mark.django_db
 def test_incident_crud_lifecycle_filtering_and_terminal_immutability() -> None:
     """Manual creation, query filters, strict transitions, resolution_summary, and CLOSED immutability."""
-    owner, owner_client, org, svc, staging, prod, _ = _setup_org_stack(prefix="inc-life")
+    _, owner_client, org, svc, staging, prod, _ = _setup_org_stack(prefix="inc-life")
 
     # Create service-level & environment-scoped incidents
     create_resp = owner_client.post(
@@ -823,7 +823,7 @@ def test_metric_alert_correlation_and_safe_evidence_health_context_redacts_raw_p
         dependency_type=ServiceDependency.DependencyType.HARD,
         created_by=owner,
     )
-    integration, cred, secret = create_opentelemetry_integration(
+    _, cred, secret = create_opentelemetry_integration(
         organization=org,
         actor=owner,
         service_id=svc.id,
@@ -979,7 +979,7 @@ def test_metric_alert_correlation_and_safe_evidence_health_context_redacts_raw_p
 @pytest.mark.django_db
 def test_incident_timeline_immutability_secret_rejection_and_hard_delete_blocked() -> None:
     """Timeline is append-only, rejects secret metadata keys, and hard-delete is blocked across all Incident models."""
-    owner, owner_client, org, svc, staging, _, _ = _setup_org_stack(prefix="inc-immut")
+    _, owner_client, org, svc, staging, _, _ = _setup_org_stack(prefix="inc-immut")
     inc_id = owner_client.post(
         f"/api/v1/organizations/{org.slug}/incidents/",
         {"service_id": str(svc.id), "environment_id": str(staging.id), "title": "Immutability check"},
@@ -1081,3 +1081,131 @@ def test_concurrent_alert_evaluation_correlates_single_incident_cleanly() -> Non
     assert Incident.objects.filter(organization=org, source_rule=rule).count() == 1
     inc = Incident.objects.get(organization=org, source_rule=rule)
     assert inc.occurrence_count == 4
+
+
+@pytest.mark.django_db
+def test_incident_reopen_lifecycle_rbac_and_correlation_guard() -> None:
+    """Authorized members can reopen resolved or closed incidents with reason; RBAC & correlation uniqueness hold."""
+    owner, owner_client, org, svc, staging, _, _ = _setup_org_stack(prefix="inc-reopen")
+    responder = _create_verified_user(email="reopen.responder@logbridge.dev")
+    responder_rel = _add_member(org, responder)
+    responder_client = _auth_client(responder)
+
+    view_only_role = create_custom_role(
+        organization=org,
+        actor=owner,
+        name="Incident Viewer Only",
+        scope_type=ScopeType.SERVICE,
+        permission_codes=["incident.view", "incident.timeline.view"],
+    )
+    svc_grant = grant_service_access(
+        organization=org,
+        actor=owner,
+        organization_membership_id=responder_rel.id,
+        service_id=svc.id,
+    )
+    assign_role_to_service_grant(
+        organization=org,
+        actor=owner,
+        service_id=svc.id,
+        grant_id=svc_grant.id,
+        role_id=view_only_role.id,
+    )
+
+    inc_id = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(staging.id),
+            "title": "Regression test incident",
+            "severity": LogEvent.Severity.ERROR,
+        },
+        format="json",
+    ).json()["incident"]["id"]
+
+    assert (
+        owner_client.post(
+            f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/resolve/",
+            {"resolution_summary": "Initial mitigation deployed."},
+            format="json",
+        ).status_code
+        == 200
+    )
+    assert (
+        owner_client.post(
+            f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/close/",
+            {"note": "Closed cleanly"},
+            format="json",
+        ).status_code
+        == 200
+    )
+
+    # User without incident.reopen gets 403 and audit trail
+    deny_resp = responder_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/reopen/",
+        {"reason": "Unauthorized reopen"},
+        format="json",
+    )
+    assert deny_resp.status_code == 403
+    assert AuthorizationAuditLog.objects.filter(
+        organization=org,
+        actor=responder,
+        action="incident.reopen_denied",
+        outcome=AuthorizationAuditLog.Outcome.DENIED,
+    ).exists()
+
+    # Missing or short reason fails 400
+    assert (
+        owner_client.post(
+            f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/reopen/",
+            {"reason": "no"},
+            format="json",
+        ).status_code
+        == 400
+    )
+
+    # Owner reopens closed incident directly into investigating
+    reopen_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/reopen/",
+        {"reason": "Error rate spiked again after deploy", "target_status": "investigating"},
+        format="json",
+    )
+    assert reopen_resp.status_code == 200
+    reopened = reopen_resp.json()["incident"]
+    assert reopened["status"] == Incident.Status.INVESTIGATING
+    assert reopened["closed_at"] is None
+    assert reopened["resolved_at"] is None
+    assert reopened["resolution_summary"] == ""
+
+    # Correlation uniqueness collision guard prevents 500 IntegrityError
+    corr_key = "a" * 64
+    closed_inc = Incident.objects.create(
+        organization=org,
+        service=svc,
+        environment=staging,
+        title="Older correlated incident",
+        severity=LogEvent.Severity.ERROR,
+        status=Incident.Status.CLOSED,
+        correlation_key=corr_key,
+        resolved_at=timezone.now(),
+        resolved_by=owner,
+        resolution_summary="Resolved earlier",
+        closed_at=timezone.now(),
+        closed_by=owner,
+    )
+    Incident.objects.create(
+        organization=org,
+        service=svc,
+        environment=staging,
+        title="Current active correlated incident",
+        severity=LogEvent.Severity.ERROR,
+        status=Incident.Status.OPEN,
+        correlation_key=corr_key,
+    )
+    conflict_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{closed_inc.id}/reopen/",
+        {"reason": "Check duplicate active correlation conflict"},
+        format="json",
+    )
+    assert conflict_resp.status_code == 400
+

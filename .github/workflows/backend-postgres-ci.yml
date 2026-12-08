@@ -96,47 +96,17 @@ jobs:
                   time.sleep(2)
           EOF
 
+      - name: Run Python bytecode compilation check
+        run: python -m compileall -q .
+
       - name: Run Ruff static checks
         run: ruff check .
 
       - name: Run Django system checks
         run: python manage.py check
 
-      - name: Check or generate Django initial migrations
-        id: migration_state
-        run: |
-          shopt -s nullglob
-          existing_migrations=(apps/*/migrations/0*.py)
-          if [ ${#existing_migrations[@]} -eq 0 ]; then
-            echo "migrations_generated=true" >> "$GITHUB_OUTPUT"
-            echo "No committed migrations found; generating initial migrations for review artifact..."
-            python manage.py makemigrations --noinput \
-              accounts \
-              organizations \
-              rbac \
-              services \
-              monitoring \
-              telemetry \
-              integrations \
-              alerts \
-              incidents
-            python manage.py makemigrations --check --dry-run
-          else
-            echo "migrations_generated=false" >> "$GITHUB_OUTPUT"
-            echo "Verifying committed migrations match models..."
-            python manage.py makemigrations --check --dry-run
-          fi
-
-      - name: Upload generated migrations artifact (for human review & commit)
-        if: always() && steps.migration_state.outputs.migrations_generated == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: generated-initial-django-migrations
-          path: |
-            backend/apps/*/migrations/*.py
-            !backend/apps/*/migrations/__pycache__/**
-          if-no-files-found: error
-          retention-days: 30
+      - name: Verify committed migrations match models
+        run: python manage.py makemigrations --check --dry-run
 
       - name: Apply migrations to fresh PostgreSQL database
         run: |
@@ -147,4 +117,16 @@ jobs:
         run: python scripts/verify_postgres_schema.py
 
       - name: Run full pytest suite against PostgreSQL
-        run: pytest -v --tb=short -ra
+        run: |
+          mkdir -p test-results
+          pytest -v --tb=short -ra --junitxml=test-results/pytest-postgres.xml
+
+      - name: Upload pytest verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-postgres-pytest-report
+          path: backend/test-results/pytest-postgres.xml
+          if-no-files-found: warn
+          retention-days: 14
+

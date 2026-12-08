@@ -3,13 +3,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
 import { useAuthSession } from '../../context/AuthSessionContext';
 import { usePlatformStore } from '../../context/PlatformStoreContext';
+import { useResolvedExpert } from '../../hooks/useResolvedWorkspace';
 import { CANONICAL_MODULES, getModuleMeta } from '../../demo/modulesMeta';
 import { calculateExpertMatch } from '../../services/expertService';
+import {
+  CollaborationApiError,
+  getExpertOpportunityDetail,
+  submitExpertOpportunityProposal,
+  type EvidenceShareDetailDto,
+  type ExpertProposalOwnDto,
+  type MarketplaceOpportunityDto,
+} from '../../services/collaborationApiService';
+import { isUuid } from '../../services/incidentApiService';
 import { MonitoringModuleId } from '../../types';
 import { PageHeader } from '../../components/ui/PageHeader';
 import { FilterBar } from '../../components/ui/FilterBar';
@@ -27,27 +37,25 @@ import {
   FolderKanban,
   Lock,
   MessageSquare,
+  RefreshCw,
   Send,
   ShieldCheck,
   Star,
 } from 'lucide-react';
 import { LiveExpertWorkspacePanel } from '../../components/collaboration/LiveExpertWorkspacePanel';
+import { DataModeToggle, LiveBackendErrorGate } from '../../components/common/LiveBackendControls';
 
-function useCurrentExpert() {
-  const { currentAccount } = useAuthSession();
-  const { experts } = usePlatformStore();
-  return experts.find((e) => e.id === currentAccount?.expertProfileId) || experts[0];
-}
+
 
 export const ExpertOpportunitiesPage: React.FC = () => {
   const { lang, t } = useUiPreferences();
   const { apiBearerToken } = useAuthSession();
   const { expertRequests } = usePlatformStore();
-  const currentExpert = useCurrentExpert();
+  const { expert: currentExpert, isDemoExpert } = useResolvedExpert();
   const navigate = useNavigate();
 
   const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
-    apiBearerToken.trim() ? 'api' : 'demo'
+    !isDemoExpert || apiBearerToken.trim() ? 'api' : 'demo'
   );
   const [query, setQuery] = useState('');
   const [moduleFilter, setModuleFilter] = useState<'all' | MonitoringModuleId>('all');
@@ -115,7 +123,7 @@ export const ExpertOpportunitiesPage: React.FC = () => {
       </div>
 
       {dataSourceMode === 'api' ? (
-        <LiveExpertWorkspacePanel defaultFocus="invitations" />
+        <LiveExpertWorkspacePanel defaultFocus="opportunities" />
       ) : (
         <>
       {currentExpert.verificationStatus !== 'verified' && (
@@ -205,12 +213,221 @@ export const ExpertOpportunitiesPage: React.FC = () => {
   );
 };
 
+const LiveExpertRequestDetailView: React.FC<{
+  collabId: string;
+  onSwitchToDemo: () => void;
+}> = ({ collabId, onSwitchToDemo }) => {
+  const { t, pushToast } = useUiPreferences();
+  const { apiBearerToken } = useAuthSession();
+  const navigate = useNavigate();
+
+  const clientOptions = useMemo(
+    () => ({ bearerToken: apiBearerToken.trim() || undefined }),
+    [apiBearerToken]
+  );
+
+  const [detail, setDetail] = useState<{
+    opportunity: MarketplaceOpportunityDto;
+    evidence_share: EvidenceShareDetailDto;
+    own_proposal: ExpertProposalOwnDto | null;
+  } | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [errorStatus, setErrorStatus] = useState<number | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const [proposedRate, setProposedRate] = useState('$120/hr');
+  const [estimatedHours, setEstimatedHours] = useState('4–6 hrs');
+  const [coverNote, setCoverNote] = useState('');
+  const [proposedApproach, setProposedApproach] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  const fetchDetail = useCallback(async () => {
+    setLoading(true);
+    setErrorStatus(null);
+    setErrorMessage(null);
+    try {
+      const res = await getExpertOpportunityDetail(collabId, clientOptions);
+      setDetail(res);
+    } catch (err) {
+      if (err instanceof CollaborationApiError) {
+        setErrorStatus(err.status);
+        setErrorMessage(err.message);
+      } else {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [collabId, clientOptions]);
+
+  useEffect(() => {
+    void fetchDetail();
+  }, [fetchDetail]);
+
+  if (errorMessage) {
+    return (
+      <LiveBackendErrorGate
+        errorStatus={errorStatus}
+        errorMessage={errorMessage}
+        onAuthenticated={fetchDetail}
+        onRetry={fetchDetail}
+        onSwitchToDemo={onSwitchToDemo}
+      />
+    );
+  }
+
+  if (loading || !detail) {
+    return (
+      <div className="p-6 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)]">
+        {t('در حال دریافت جزئیات پرونده پالایش‌شده...', 'Loading sanitized opportunity details...')}
+      </div>
+    );
+  }
+
+  const { opportunity, evidence_share, own_proposal } = detail;
+
+  const handleSubmitLiveProposal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!coverNote.trim() || !proposedApproach.trim()) return;
+    setSubmitting(true);
+    try {
+      const created = await submitExpertOpportunityProposal(
+        opportunity.id,
+        {
+          proposed_rate: proposedRate.trim(),
+          estimated_hours: estimatedHours.trim(),
+          cover_note: coverNote.trim(),
+          proposed_approach: proposedApproach.trim(),
+        },
+        clientOptions
+      );
+      setDetail((prev) => (prev ? { ...prev, own_proposal: created } : prev));
+      pushToast(t('پروپوزال شما در بکند ثبت شد.', 'Proposal submitted to organization.'), 'success');
+      navigate('/expert/proposals');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div>
+          <span className="font-mono text-xs font-bold text-emerald-600 dark:text-emerald-400">
+            {opportunity.organization_name} · {opportunity.monitoring_module} · {opportunity.service_name}
+          </span>
+          <h2 className="text-lg font-extrabold mt-0.5">{opportunity.title}</h2>
+        </div>
+        <button
+          type="button"
+          onClick={() => void fetchDetail()}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] text-xs font-bold cursor-pointer"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+          <span>{t('بروزرسانی', 'Refresh')}</span>
+        </button>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-7 space-y-4">
+          <div className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <div className="flex items-center gap-2">
+                <StatusBadge label={opportunity.incident_severity.toUpperCase()} tone={toneFromSeverity(opportunity.incident_severity)} />
+                <StatusBadge label={`Sanitized v${evidence_share.version}`} tone="success" mono />
+              </div>
+              {opportunity.budget_summary && (
+                <span className="text-xs font-mono text-[var(--text-muted)]">{opportunity.budget_summary}</span>
+              )}
+            </div>
+            <p className="text-xs text-[var(--text-secondary)] leading-relaxed">{opportunity.problem_description}</p>
+            {opportunity.required_skills.length > 0 && (
+              <p className="font-mono text-[11px] text-[var(--text-muted)]">
+                Required skills: {opportunity.required_skills.map((s) => s.name).join(', ')}
+              </p>
+            )}
+          </div>
+
+          <div className="p-5 rounded-2xl bg-[var(--bg-card)] border border-emerald-500/35 space-y-3">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <h3 className="text-xs font-extrabold flex items-center gap-2">
+                <Lock className="w-4 h-4 text-emerald-500" />
+                <span>{t('شواهد پالایش‌شده تاییدشده توسط سازمان', 'Approved Sanitized Evidence Snapshot')}</span>
+              </h3>
+              <span className="text-[11px] font-mono text-emerald-600 dark:text-emerald-400">
+                Digest: {evidence_share.content_digest.slice(0, 14)}
+              </span>
+            </div>
+            {evidence_share.redaction_summary && (
+              <p className="text-[11px] font-mono text-[var(--text-secondary)]">
+                Redacted keys: {evidence_share.redaction_summary.redacted_key_count ?? 0}
+              </p>
+            )}
+            <pre className="p-4 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono text-[11px] whitespace-pre-wrap overflow-x-auto max-h-96">
+              {JSON.stringify(evidence_share.shared_payload, null, 2)}
+            </pre>
+          </div>
+        </div>
+
+        <div className="lg:col-span-5">
+          <div className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
+            <h3 className="text-sm font-extrabold">{t('ارسال پروپوزال حل مسئله', 'Submit Remediation Proposal')}</h3>
+
+            {own_proposal ? (
+              <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 space-y-2 text-xs">
+                <p className="font-bold text-emerald-700 dark:text-emerald-300">
+                  {t('پروپوزال شما برای این فرصت ثبت شده است.', 'You have already submitted a proposal for this opportunity.')}
+                </p>
+                <StatusBadge label={own_proposal.status.toUpperCase()} tone={toneFromSeverity(own_proposal.status)} />
+                <p className="text-[var(--text-secondary)]">{own_proposal.proposed_approach}</p>
+              </div>
+            ) : (
+              <form onSubmit={handleSubmitLiveProposal} className="space-y-3 text-xs">
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="space-y-1 block">
+                    <span className="font-bold">{t('نرخ پیشنهادی', 'Proposed Rate')}</span>
+                    <input value={proposedRate} onChange={(e) => setProposedRate(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono" />
+                  </label>
+                  <label className="space-y-1 block">
+                    <span className="font-bold">{t('زمان تخمینی', 'Est. Effort')}</span>
+                    <input value={estimatedHours} onChange={(e) => setEstimatedHours(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono" />
+                  </label>
+                </div>
+                <label className="space-y-1 block">
+                  <span className="font-bold">{t('یادداشت تخصصی *', 'Cover Note *')}</span>
+                  <textarea required rows={3} value={coverNote} onChange={(e) => setCoverNote(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]" />
+                </label>
+                <label className="space-y-1 block">
+                  <span className="font-bold">{t('رویکرد پیشنهادی گام‌به‌گام *', 'Proposed Diagnostic Approach *')}</span>
+                  <textarea required rows={3} value={proposedApproach} onChange={(e) => setProposedApproach(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]" />
+                </label>
+                <button type="submit" disabled={submitting} className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50">
+                  <Send className="w-4 h-4" />
+                  <span>{submitting ? t('در حال ارسال...', 'Submitting...') : t('ثبت و ارسال پروپوزال', 'Submit Proposal')}</span>
+                </button>
+              </form>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 export const ExpertRequestDetailPage: React.FC = () => {
   const { requestId } = useParams<{ requestId: string }>();
   const { lang, t, pushToast } = useUiPreferences();
+  const { apiBearerToken } = useAuthSession();
   const { expertRequests, proposals, submitExpertProposal } = usePlatformStore();
-  const currentExpert = useCurrentExpert();
+  const { expert: currentExpert, isDemoExpert } = useResolvedExpert();
   const navigate = useNavigate();
+
+  const matchesDemoRequest = Boolean(requestId && expertRequests.some((r) => r.id === requestId));
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    !isDemoExpert || apiBearerToken.trim() || (!matchesDemoRequest && isUuid(requestId)) ? 'api' : 'demo'
+  );
 
   const req = expertRequests.find((r) => r.id === requestId);
   const existingProposal = proposals.find((p) => p.requestId === requestId && p.expertId === currentExpert.id);
@@ -220,20 +437,43 @@ export const ExpertRequestDetailPage: React.FC = () => {
   const [coverNote, setCoverNote] = useState('');
   const [proposedApproach, setProposedApproach] = useState('');
 
+  if (dataSourceMode === 'api' && requestId) {
+    return (
+      <div className="space-y-6">
+        <PageHeader
+          eyebrow={t('جزئیات درخواست پالایش‌شده', 'Sanitized Request Detail')}
+          title={t('پرونده فرصت همکاری متخصص', 'Marketplace Collaboration Opportunity')}
+          breadcrumbs={[
+            { label: t('فرصت‌ها', 'Opportunities'), onClick: () => navigate('/expert/opportunities') },
+            { label: requestId.slice(0, 8) },
+          ]}
+          actions={<DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />}
+        />
+        <LiveExpertRequestDetailView
+          collabId={requestId}
+          onSwitchToDemo={() => setDataSourceMode('demo')}
+        />
+      </div>
+    );
+  }
+
   if (!req || !req.sanitizationApproved) {
     return (
-      <EmptyState
-        title={t('درخواست در دسترس نیست', 'Request Unavailable or Pending Sanitization')}
-        description={t(
-          'این پرونده یا وجود ندارد یا هنوز مجوز انتشار شواهد پالایش‌شده توسط سازمان صادر نشده است.',
-          'This request does not exist or has not cleared organization sanitization approval.'
-        )}
-        action={
-          <Link to="/expert/opportunities" className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold">
-            {t('بازگشت به فرصت‌ها', 'Back to Opportunities')}
-          </Link>
-        }
-      />
+      <div className="space-y-4">
+        <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+        <EmptyState
+          title={t('درخواست در دسترس نیست', 'Request Unavailable or Pending Sanitization')}
+          description={t(
+            'این پرونده یا وجود ندارد یا هنوز مجوز انتشار شواهد پالایش‌شده توسط سازمان صادر نشده است.',
+            'This request does not exist or has not cleared organization sanitization approval.'
+          )}
+          action={
+            <Link to="/expert/opportunities" className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold">
+              {t('بازگشت به فرصت‌ها', 'Back to Opportunities')}
+            </Link>
+          }
+        />
+      </div>
     );
   }
 
@@ -275,6 +515,7 @@ export const ExpertRequestDetailPage: React.FC = () => {
           { label: t('فرصت‌ها', 'Opportunities'), onClick: () => navigate('/expert/opportunities') },
           { label: req.requestId },
         ]}
+        actions={<DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />}
       />
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -402,9 +643,14 @@ export const ExpertRequestDetailPage: React.FC = () => {
 
 export const ExpertProposalsPage: React.FC = () => {
   const { t } = useUiPreferences();
+  const { apiBearerToken } = useAuthSession();
   const { proposals, projects } = usePlatformStore();
-  const currentExpert = useCurrentExpert();
+  const { expert: currentExpert, isDemoExpert } = useResolvedExpert();
   const navigate = useNavigate();
+
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    !isDemoExpert || apiBearerToken.trim() ? 'api' : 'demo'
+  );
 
   const myProposals = proposals.filter((p) => p.expertId === currentExpert.id);
 
@@ -415,45 +661,61 @@ export const ExpertProposalsPage: React.FC = () => {
         title={t('پروپوزال‌های ارسالی من', 'My Submitted Proposals')}
         subtitle={t('پروپوزال‌ها منحصراً متعلق به حساب فعلی شما هستند و وضعیت پذیرش یا رد خودکار سازمان را نشان می‌دهند.', 'Scoped strictly to your Expert profile. Accepted proposals unlock dedicated Collaboration Rooms.')}
       />
+      <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
 
-      {myProposals.length === 0 ? (
-        <EmptyState
-          title={t('هنوز پروپوزالی ارسال نکرده‌اید', 'No Proposals Submitted Yet')}
-          description={t('برای ارسال پروپوزال، وارد بخش فرصت‌های باز پالایش‌شده شوید.', 'Browse approved sanitized opportunities to submit your first proposal.')}
-          action={
-            <Link to="/expert/opportunities" className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold">
-              {t('مشاهده فرصت‌ها', 'Browse Opportunities')}
-            </Link>
-          }
-        />
+      {dataSourceMode === 'api' ? (
+        <LiveExpertWorkspacePanel defaultFocus="proposals" />
       ) : (
-        <div className="space-y-3">
-          {myProposals.map((p) => {
-            const linkedProj = projects.find((pj) => pj.requestId === p.requestId && pj.expertId === currentExpert.id);
-            return (
-              <div key={p.id} className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col md:flex-row md:items-center justify-between gap-4">
-                <div className="space-y-1.5">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-mono text-xs font-bold text-emerald-600 dark:text-emerald-400">{p.incidentTicket}</span>
-                    <StatusBadge label={p.status.toUpperCase()} tone={toneFromSeverity(p.status)} />
-                    <span className="text-[11px] font-mono text-[var(--text-muted)]">{p.submittedAt}</span>
-                  </div>
-                  <h3 className="text-sm font-extrabold">{p.caseTitle}</h3>
-                  <p className="text-xs text-[var(--text-secondary)]">{p.proposedRate} • {p.estimatedHours}</p>
-                </div>
+        <>
+          {!isDemoExpert && (
+            <DemoNotice
+              text={t(
+                'در حال نمایش داده‌های دمو هستید. برای مدیریت پروپوزال‌های واقعی به حالت API زنده بکند بروید.',
+                'Viewing browser demo sandbox. Switch to Live Backend API for persisted proposals.'
+              )}
+            />
+          )}
 
-                {linkedProj && (
-                  <button
-                    onClick={() => navigate(`/expert/collaboration/${linkedProj.id}`)}
-                    className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold shrink-0 cursor-pointer"
-                  >
-                    {t('ورود به اتاق همکاری →', 'Open Collaboration Room →')}
-                  </button>
-                )}
-              </div>
-            );
-          })}
-        </div>
+          {myProposals.length === 0 ? (
+            <EmptyState
+              title={t('هنوز پروپوزالی ارسال نکرده‌اید', 'No Proposals Submitted Yet')}
+              description={t('برای ارسال پروپوزال، وارد بخش فرصت‌های باز پالایش‌شده شوید.', 'Browse approved sanitized opportunities to submit your first proposal.')}
+              action={
+                <Link to="/expert/opportunities" className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold">
+                  {t('مشاهده فرصت‌ها', 'Browse Opportunities')}
+                </Link>
+              }
+            />
+          ) : (
+            <div className="space-y-3">
+              {myProposals.map((p) => {
+                const linkedProj = projects.find((pj) => pj.requestId === p.requestId && pj.expertId === currentExpert.id);
+                return (
+                  <div key={p.id} className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col md:flex-row md:items-center justify-between gap-4">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-mono text-xs font-bold text-emerald-600 dark:text-emerald-400">{p.incidentTicket}</span>
+                        <StatusBadge label={p.status.toUpperCase()} tone={toneFromSeverity(p.status)} />
+                        <span className="text-[11px] font-mono text-[var(--text-muted)]">{p.submittedAt}</span>
+                      </div>
+                      <h3 className="text-sm font-extrabold">{p.caseTitle}</h3>
+                      <p className="text-xs text-[var(--text-secondary)]">{p.proposedRate} • {p.estimatedHours}</p>
+                    </div>
+
+                    {linkedProj && (
+                      <button
+                        onClick={() => navigate(`/expert/collaboration/${linkedProj.id}`)}
+                        className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold shrink-0 cursor-pointer"
+                      >
+                        {t('ورود به اتاق همکاری →', 'Open Collaboration Room →')}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </>
       )}
     </div>
   );
@@ -461,10 +723,14 @@ export const ExpertProposalsPage: React.FC = () => {
 
 export const ExpertProjectsPage: React.FC = () => {
   const { t } = useUiPreferences();
+  const { apiBearerToken } = useAuthSession();
   const { projects } = usePlatformStore();
-  const currentExpert = useCurrentExpert();
+  const { expert: currentExpert, isDemoExpert } = useResolvedExpert();
   const navigate = useNavigate();
 
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    !isDemoExpert || apiBearerToken.trim() ? 'api' : 'demo'
+  );
   const myProjects = projects.filter((p) => p.expertId === currentExpert.id);
 
   return (
@@ -474,6 +740,20 @@ export const ExpertProjectsPage: React.FC = () => {
         title={t('پروژه‌های منتخب من', 'My Selected Collaboration Projects')}
         subtitle={t('فقط پروژه‌هایی که سازمان پروپوزال شما را در آن انتخاب کرده است اینجا نمایش داده می‌شوند.', 'Isolated list of engagements where your proposal was selected by the organization.')}
       />
+      <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+
+      {dataSourceMode === 'api' ? (
+        <LiveExpertWorkspacePanel defaultFocus="room" />
+      ) : (
+        <>
+      {!isDemoExpert && (
+        <DemoNotice
+          text={t(
+            'اطلاعات زیر برای فضای دمو است؛ برای مدیریت پروژه‌های واقعی به حالت API زنده بکند بروید.',
+            'Entries below reflect the Demo Sandbox. Switch to Live Backend API mode above for persisted engagements.'
+          )}
+        />
+      )}
 
       {myProjects.length === 0 ? (
         <EmptyState
@@ -509,6 +789,8 @@ export const ExpertProjectsPage: React.FC = () => {
           })}
         </div>
       )}
+        </>
+      )}
     </div>
   );
 };
@@ -518,11 +800,11 @@ export const ExpertCollaborationPage: React.FC = () => {
   const { lang, t, pushToast } = useUiPreferences();
   const { apiBearerToken } = useAuthSession();
   const { projects, expertRequests, sendCollaborationMessage, toggleMilestone } = usePlatformStore();
-  const currentExpert = useCurrentExpert();
+  const { expert: currentExpert, isDemoExpert } = useResolvedExpert();
   const navigate = useNavigate();
 
   const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
-    apiBearerToken.trim() ? 'api' : 'demo'
+    !isDemoExpert || apiBearerToken.trim() ? 'api' : 'demo'
   );
   const myProjects = projects.filter((p) => p.expertId === currentExpert.id);
   const project = myProjects.find((p) => p.id === projectId) || myProjects[0];
@@ -737,10 +1019,14 @@ export const ExpertCollaborationPage: React.FC = () => {
 
 export const ExpertMessagesPage: React.FC = () => {
   const { t } = useUiPreferences();
+  const { apiBearerToken } = useAuthSession();
   const { projects } = usePlatformStore();
-  const currentExpert = useCurrentExpert();
+  const { expert: currentExpert, isDemoExpert } = useResolvedExpert();
   const navigate = useNavigate();
 
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    !isDemoExpert || apiBearerToken.trim() ? 'api' : 'demo'
+  );
   const myProjects = projects.filter((p) => p.expertId === currentExpert.id);
 
   return (
@@ -750,6 +1036,20 @@ export const ExpertMessagesPage: React.FC = () => {
         title={t('پیام‌ها و پیوست‌های پالایش‌شده', 'Messages & Sanitized Attachments')}
         subtitle={t('تمامی گفتگوهای شما در چارچوب پروژه‌های منتخب و کاملاً ایزوله از داده‌های خام سازمان انجام می‌شود.', 'All conversations remain strictly bound to active selected projects.')}
       />
+      <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+
+      {dataSourceMode === 'api' ? (
+        <LiveExpertWorkspacePanel defaultFocus="room" />
+      ) : (
+        <>
+      {!isDemoExpert && (
+        <DemoNotice
+          text={t(
+            'رشته‌پیام‌های این بخش متعلق به فضای دمو هستند؛ برای گفتگوهای واقعی به حالت API زنده بکند بروید.',
+            'Threads below reflect the Demo Sandbox. Switch to Live Backend API mode above for persisted collaboration messages.'
+          )}
+        />
+      )}
 
       {myProjects.length === 0 ? (
         <EmptyState
@@ -785,6 +1085,8 @@ export const ExpertMessagesPage: React.FC = () => {
           })}
         </div>
       )}
+        </>
+      )}
     </div>
   );
 };
@@ -793,10 +1095,10 @@ export const ExpertResolutionReportsPage: React.FC = () => {
   const { t, pushToast } = useUiPreferences();
   const { apiBearerToken } = useAuthSession();
   const { projects, resolutionReports, submitResolutionReport } = usePlatformStore();
-  const currentExpert = useCurrentExpert();
+  const { expert: currentExpert, isDemoExpert } = useResolvedExpert();
 
   const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
-    apiBearerToken.trim() ? 'api' : 'demo'
+    !isDemoExpert || apiBearerToken.trim() ? 'api' : 'demo'
   );
   const myProjects = projects.filter((p) => p.expertId === currentExpert.id);
   const submittableProjects = myProjects.filter((p) => p.status === 'in_collaboration');
@@ -969,7 +1271,7 @@ export const ExpertResolutionReportsPage: React.FC = () => {
 export const ExpertReviewsPage: React.FC = () => {
   const { lang, t } = useUiPreferences();
   const { expertReviews } = usePlatformStore();
-  const currentExpert = useCurrentExpert();
+  const { expert: currentExpert, isDemoExpert } = useResolvedExpert();
 
   const myReviews = expertReviews.filter((r) => r.expertId === currentExpert.id);
 
@@ -980,6 +1282,14 @@ export const ExpertReviewsPage: React.FC = () => {
         title={t('بازخورد سازمان‌ها و سابقه عملکرد', 'Activity & Organization Reviews')}
         subtitle={`${t('میانگین امتیاز:', 'Average Rating:')} ${currentExpert.rating}/5 • ${currentExpert.completedCases} ${t('پرونده تکمیل‌شده', 'Completed Cases')}`}
       />
+      {!isDemoExpert && (
+        <DemoNotice
+          text={t(
+            'نظرات و امتیازهای این صفحه مربوط به پرونده‌های فضای دمو هستند.',
+            'Reviews shown here reflect isolated browser sandbox cases.'
+          )}
+        />
+      )}
 
       {myReviews.length === 0 ? (
         <EmptyState
@@ -1011,7 +1321,7 @@ export const ExpertReviewsPage: React.FC = () => {
 export const ExpertEarningsPage: React.FC = () => {
   const { t } = useUiPreferences();
   const { expertEarnings } = usePlatformStore();
-  const currentExpert = useCurrentExpert();
+  const { expert: currentExpert } = useResolvedExpert();
 
   const myEarnings = expertEarnings.filter((e) => e.expertId === currentExpert.id);
 

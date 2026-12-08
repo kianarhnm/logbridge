@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { executeApiRequest, extractApiErrorMessage } from './authApiService';
+
 export interface ApiServiceSummary {
   id: string;
   organization: string;
@@ -36,7 +38,8 @@ export type IntegrationHealthState =
   | 'healthy'
   | 'configured_no_telemetry'
   | 'failing'
-  | 'disabled';
+  | 'disabled'
+  | 'archived';
 
 export interface ServiceIntegrationDto {
   id: string;
@@ -51,7 +54,7 @@ export interface ServiceIntegrationDto {
   supported_signals: string[];
   monitoring_module: string;
   name: string;
-  status: 'active' | 'disabled' | 'error';
+  status: 'active' | 'disabled' | 'error' | 'archived';
   health_state?: IntegrationHealthState;
   config: OpenTelemetryConfigDto;
   config_version: number;
@@ -219,11 +222,6 @@ export class OtelApiError extends Error {
   }
 }
 
-function normalizeBaseUrl(baseUrl?: string): string {
-  if (!baseUrl) return '';
-  return baseUrl.trim().replace(/\/+$/, '');
-}
-
 function buildQuery(params: Record<string, string | number | boolean | undefined | null>): string {
   const sp = new URLSearchParams();
   Object.entries(params).forEach(([key, value]) => {
@@ -235,68 +233,17 @@ function buildQuery(params: Record<string, string | number | boolean | undefined
   return encoded ? `?${encoded}` : '';
 }
 
-function extractErrorMessage(status: number, payload: unknown): string {
-  if (typeof payload === 'string' && payload.trim()) {
-    return payload.trim();
-  }
-  if (payload && typeof payload === 'object') {
-    const obj = payload as Record<string, unknown>;
-    if (typeof obj.detail === 'string' && obj.detail.trim()) {
-      return obj.detail.trim();
-    }
-    const messages: string[] = [];
-    for (const [key, val] of Object.entries(obj)) {
-      if (Array.isArray(val) && val.length > 0) {
-        messages.push(`${key}: ${val.map(String).join(', ')}`);
-      } else if (typeof val === 'string' && val.trim()) {
-        messages.push(`${key}: ${val.trim()}`);
-      }
-    }
-    if (messages.length > 0) {
-      return messages.join(' | ');
-    }
-  }
-  return `HTTP ${status}`;
-}
-
 async function requestJson<T>(
   path: string,
   options: OtelClientOptions = {},
   init: RequestInit = {}
 ): Promise<T> {
-  const base = normalizeBaseUrl(options.apiBaseUrl);
-  const url = `${base}${path}`;
-  const headers = new Headers(init.headers);
-  if (!headers.has('Accept')) {
-    headers.set('Accept', 'application/json');
-  }
-  if (init.body && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
-  }
-  if (options.bearerToken && options.bearerToken.trim()) {
-    headers.set('Authorization', `Bearer ${options.bearerToken.trim()}`);
-  }
-
-  const response = await fetch(url, {
-    credentials: 'include',
-    ...init,
-    headers,
-  });
-
-  const text = await response.text();
-  let parsed: unknown = null;
-  if (text) {
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = text;
-    }
-  }
+  const { response, parsed } = await executeApiRequest(path, options, init);
 
   if (!response.ok) {
     throw new OtelApiError(
       response.status,
-      extractErrorMessage(response.status, parsed),
+      extractApiErrorMessage(response.status, parsed),
       parsed
     );
   }
@@ -347,10 +294,17 @@ export async function listServiceIntegrations(
     environment_id?: string;
     status?: string;
     definition_code?: string;
+    include_archived?: boolean;
   } = {},
   options: OtelClientOptions = {}
 ): Promise<ServiceIntegrationDto[]> {
-  const query = buildQuery(filters);
+  const query = buildQuery({
+    service_id: filters.service_id,
+    environment_id: filters.environment_id,
+    status: filters.status,
+    definition_code: filters.definition_code,
+    include_archived: filters.include_archived ? 'true' : undefined,
+  });
   const data = await requestJson<unknown>(
     `/api/v1/organizations/${encodeURIComponent(orgSlug)}/integrations/${query}`,
     options
@@ -385,6 +339,38 @@ export async function updateServiceIntegration(
     {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    }
+  );
+  return data.integration;
+}
+
+export async function deleteServiceIntegration(
+  orgSlug: string,
+  integrationId: string,
+  options: OtelClientOptions = {}
+): Promise<ServiceIntegrationDto> {
+  const data = await requestJson<{ integration: ServiceIntegrationDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/integrations/${encodeURIComponent(integrationId)}/`,
+    options,
+    {
+      method: 'DELETE',
+    }
+  );
+  return data.integration;
+}
+
+export async function restoreServiceIntegration(
+  orgSlug: string,
+  integrationId: string,
+  statusTarget: 'disabled' | 'active' = 'disabled',
+  options: OtelClientOptions = {}
+): Promise<ServiceIntegrationDto> {
+  const data = await requestJson<{ integration: ServiceIntegrationDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/integrations/${encodeURIComponent(integrationId)}/restore/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify({ status: statusTarget }),
     }
   );
   return data.integration;

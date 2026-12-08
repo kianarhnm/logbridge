@@ -71,7 +71,7 @@ def _sanitize_audit_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
 
 def record_authorization_audit(
     *,
-    organization: Organization,
+    organization: Organization | None,
     actor: User | None,
     action: str,
     target_type: str,

@@ -173,6 +173,9 @@ INSTALLED_APPS = [
     "apps.alerts.apps.AlertsConfig",
     "apps.incidents.apps.IncidentsConfig",
     "apps.collaboration.apps.CollaborationConfig",
+    "apps.analytics.apps.AnalyticsConfig",
+    "apps.slos.apps.SlosConfig",
+    "apps.platform_admin.apps.PlatformAdminConfig",
 ]
 
 MIDDLEWARE = [

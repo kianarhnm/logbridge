@@ -9,6 +9,7 @@ export const STORAGE_KEYS = {
   SESSION_ACCOUNT_ID: 'logbridge_v3_account_id',
   ACTIVE_ORG_SLUG: 'logbridge_v3_active_org_slug',
   STORE_SNAPSHOT: 'logbridge_v3_store_snapshot',
+  BACKEND_SESSION_HINT: 'logbridge_v3_backend_hint',
 } as const;
 
 export function loadFromStorage<T>(key: string, fallback: T): T {

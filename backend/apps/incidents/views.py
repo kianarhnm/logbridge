@@ -18,8 +18,11 @@ from apps.alerts.serializers import AlertSerializer
 from apps.core.pagination import StandardResultsSetPagination
 from apps.incidents.serializers import (
     IncidentAssignSerializer,
+    IncidentCorrelationDecisionSerializer,
+    IncidentCorrelationReevaluateSerializer,
     IncidentCreateSerializer,
     IncidentNoteActionSerializer,
+    IncidentReopenSerializer,
     IncidentResolveSerializer,
     IncidentSerializer,
     IncidentSeveritySerializer,
@@ -35,10 +38,15 @@ from apps.incidents.services import (
     close_incident,
     create_incident,
     get_incident,
+    get_incident_correlation_and_rca,
     get_incident_evidence_and_health_context,
+    get_organization_correlation_overview,
     list_incident_alerts,
     list_incident_timeline,
     list_incidents,
+    record_incident_correlation_decision,
+    reevaluate_incident_correlation,
+    reopen_incident,
     resolve_incident,
     start_investigation,
     update_incident_metadata,
@@ -457,3 +465,141 @@ class IncidentCloseView(APIView):
             correlation_id=_get_correlation_id(request),
         )
         return Response({"incident": IncidentSerializer(incident).data}, status=status.HTTP_200_OK)
+
+
+class IncidentReopenView(APIView):
+    """Reopen a RESOLVED or CLOSED Incident on verified regression."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(tags=["Incidents"], summary="Reopen resolved or closed incident", request=IncidentReopenSerializer)
+    def post(self, request: Request, slug: str, incident_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = IncidentReopenSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        incident = reopen_incident(
+            organization=org,
+            actor=request.user,
+            incident_id=incident_id,
+            reason=serializer.validated_data["reason"],
+            target_status=serializer.validated_data["target_status"],
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response({"incident": IncidentSerializer(incident).data}, status=status.HTTP_200_OK)
+
+
+def _parse_optional_window_minutes(raw_value: str | None) -> int | None:
+    if raw_value is None or not raw_value.strip():
+        return None
+    try:
+        parsed = int(raw_value.strip())
+    except ValueError as exc:
+        raise ValidationError(
+            {"window_minutes": ["Query parameter 'window_minutes' must be an integer between 5 and 240."]}
+        ) from exc
+    if parsed < 5 or parsed > 240:
+        raise ValidationError(
+            {"window_minutes": ["Query parameter 'window_minutes' must be between 5 and 240."]}
+        )
+    return parsed
+
+
+class IncidentCorrelationOverviewView(APIView):
+    """Organization-wide RBAC-filtered correlation clusters, duplicate warnings, and suspected root causes."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Incidents"],
+        summary="Organization incident correlation & root cause overview",
+        parameters=[
+            OpenApiParameter(name="window_minutes", type=int, required=False),
+            OpenApiParameter(name="include_resolved", type=bool, required=False),
+        ],
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        window_minutes = _parse_optional_window_minutes(
+            request.query_params.get("window_minutes")
+        )
+        include_resolved_raw = (request.query_params.get("include_resolved") or "").strip().lower()
+        include_resolved = include_resolved_raw in {"1", "true", "yes"}
+        overview = get_organization_correlation_overview(
+            organization=org,
+            actor=request.user,
+            window_minutes=window_minutes or 30,
+            include_resolved=include_resolved,
+        )
+        return Response(overview, status=status.HTTP_200_OK)
+
+
+class IncidentCorrelationDetailView(APIView):
+    """Retrieve deterministic correlation links, ranked RCA candidates, SLO impact & decision history."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Incidents"],
+        summary="Retrieve incident correlation & root cause assessment",
+        parameters=[OpenApiParameter(name="window_minutes", type=int, required=False)],
+    )
+    def get(self, request: Request, slug: str, incident_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        window_minutes = _parse_optional_window_minutes(
+            request.query_params.get("window_minutes")
+        )
+        payload = get_incident_correlation_and_rca(
+            organization=org,
+            actor=request.user,
+            incident_id=incident_id,
+            window_minutes=window_minutes,
+        )
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class IncidentCorrelationReevaluateView(APIView):
+    """Trigger deterministic correlation & RCA re-evaluation for an unclosed Incident."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Incidents"],
+        summary="Re-evaluate incident correlation & RCA",
+        request=IncidentCorrelationReevaluateSerializer,
+    )
+    def post(self, request: Request, slug: str, incident_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = IncidentCorrelationReevaluateSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        payload = reevaluate_incident_correlation(
+            organization=org,
+            actor=request.user,
+            incident_id=incident_id,
+            window_minutes=serializer.validated_data.get("window_minutes"),
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class IncidentCorrelationDecisionView(APIView):
+    """Record an append-only operator decision on a root cause candidate, correlation link, or duplicate warning."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Incidents"],
+        summary="Record operator decision on correlation or RCA candidate",
+        request=IncidentCorrelationDecisionSerializer,
+    )
+    def post(self, request: Request, slug: str, incident_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = IncidentCorrelationDecisionSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        payload = record_incident_correlation_decision(
+            organization=org,
+            actor=request.user,
+            incident_id=incident_id,
+            correlation_id=_get_correlation_id(request),
+            **serializer.validated_data,
+        )
+        return Response(payload, status=status.HTTP_201_CREATED)

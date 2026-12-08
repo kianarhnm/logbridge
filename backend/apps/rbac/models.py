@@ -312,6 +312,8 @@ class AuthorizationAuditLog(UUIDTimestampedModel):
 
     organization = models.ForeignKey(
         "organizations.Organization",
+        null=True,
+        blank=True,
         on_delete=models.PROTECT,
         related_name="authorization_audit_logs",
     )
@@ -355,7 +357,8 @@ class AuthorizationAuditLog(UUIDTimestampedModel):
         )
 
     def __str__(self) -> str:
-        return f"{self.organization_id}:{self.action} ({self.outcome})"
+        scope = self.organization_id or "platform"
+        return f"{scope}:{self.action} ({self.outcome})"
 
 
 class ServiceAccessGrant(UUIDTimestampedModel):

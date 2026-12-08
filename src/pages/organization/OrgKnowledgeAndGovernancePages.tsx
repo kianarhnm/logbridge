@@ -3,11 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
-import { useParams } from 'react-router-dom';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link, useParams } from 'react-router-dom';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
 import { useAuthSession } from '../../context/AuthSessionContext';
 import { usePlatformStore } from '../../context/PlatformStoreContext';
+import { useResolvedOrg } from '../../hooks/useResolvedWorkspace';
 import { CANONICAL_MODULES } from '../../demo/modulesMeta';
 import { checkPlanEntitlement } from '../../services/rbacService';
 import { MonitoringModuleId, UserRole } from '../../types';
@@ -16,22 +17,54 @@ import { StatusBadge, toneFromSeverity } from '../../components/ui/StatusBadge';
 import { FilterBar } from '../../components/ui/FilterBar';
 import { Modal } from '../../components/ui/Modal';
 import { DemoNotice } from '../../components/ui/DemoNotice';
+import { EmptyState } from '../../components/ui/EmptyState';
 import { OtelIntegrationPanel } from '../../components/integrations/OtelIntegrationPanel';
 import { OtelTelemetryExplorer } from '../../components/integrations/OtelTelemetryExplorer';
 import type { ApiServiceSummary } from '../../services/otelApiService';
 import { LiveOrgKnowledgeWorkspace } from '../../components/collaboration/LiveOrgKnowledgeWorkspace';
-import { BookOpen, CheckCircle2, Lock, Plus, ShieldCheck } from 'lucide-react';
+import { LiveOrgAnalyticsDashboard } from '../../components/analytics/LiveOrgAnalyticsDashboard';
+import { DataModeToggle, LiveBackendErrorGate } from '../../components/common/LiveBackendControls';
+import { LiveOrgServicesPanel } from '../../components/operations/LiveOrgServicesPanel';
+import {
+  listAlerts,
+  OperationsApiError,
+  type AlertDto,
+} from '../../services/operationsApiService';
+import {
+  getAuthorizationMe,
+  IncidentApiError,
+  listIncidents,
+  type AuthorizationMeDto,
+  type IncidentDto,
+} from '../../services/incidentApiService';
+import {
+  listOrgSupportSessions,
+  PlatformApiError,
+  type SupportAccessSessionDto,
+} from '../../services/platformApiService';
+import {
+  listOrganizationCollaborations,
+  type CollaborationRequestOrgDto,
+} from '../../services/collaborationApiService';
+import {
+  LiveOrgMembersPanel,
+  LiveOrgRolesPanel,
+  LiveOrgSettingsPanel,
+  LiveOrgTeamsPanel,
+} from '../../components/governance/LiveOrgGovernancePanels';
+import { Bell, BookOpen, CheckCircle2, Lock, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
 
 export const OrgKnowledgeBasePage: React.FC = () => {
   const { orgSlug } = useParams<{ orgSlug: string }>();
   const { lang, t, pushToast } = useUiPreferences();
   const { currentAccount, apiBearerToken } = useAuthSession();
-  const { organizations, knowledgeArticles, createKnowledgeArticle } = usePlatformStore();
+  const { knowledgeArticles, organizations, createKnowledgeArticle } = usePlatformStore();
 
+  const { org, isDemoOrg } = useResolvedOrg(orgSlug);
+  const matchesKnownDemoOrg = Boolean(orgSlug && organizations.some((o) => o.slug === orgSlug));
   const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
-    apiBearerToken.trim() ? 'api' : 'demo'
+    !matchesKnownDemoOrg || !isDemoOrg || apiBearerToken.trim() ? 'api' : 'demo'
   );
-  const org = organizations.find((o) => o.slug === orgSlug) || organizations[0];
   const orgArticles = knowledgeArticles.filter((a) => a.organizationId === org.id);
   const [search, setSearch] = useState('');
   const [openModal, setOpenModal] = useState(false);
@@ -204,10 +237,14 @@ export const OrgKnowledgeBasePage: React.FC = () => {
 export const OrgServicesPage: React.FC = () => {
   const { orgSlug } = useParams<{ orgSlug: string }>();
   const { lang, t, pushToast } = useUiPreferences();
-  const { can } = useAuthSession();
+  const { can, apiBearerToken } = useAuthSession();
   const { organizations, services, createService, toggleServiceModule } = usePlatformStore();
 
-  const org = organizations.find((o) => o.slug === orgSlug) || organizations[0];
+  const { org, isDemoOrg } = useResolvedOrg(orgSlug);
+  const matchesKnownDemoOrg = Boolean(orgSlug && organizations.some((o) => o.slug === orgSlug));
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    !matchesKnownDemoOrg || !isDemoOrg || apiBearerToken.trim() ? 'api' : 'demo'
+  );
   const orgServices = services.filter((s) => s.organizationId === org.id);
   const [name, setName] = useState('');
 
@@ -243,6 +280,24 @@ export const OrgServicesPage: React.FC = () => {
           'Configure which of the 6 canonical monitoring modules are active on each service.'
         )}
       />
+
+      <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+
+      {dataSourceMode === 'api' ? (
+        <LiveOrgServicesPanel
+          orgSlug={orgSlug || org.slug}
+          onSwitchToDemo={() => setDataSourceMode('demo')}
+        />
+      ) : (
+        <>
+      {!isDemoOrg && (
+        <DemoNotice
+          text={t(
+            'کنترل‌های این تب مربوط به فضای دموی مرورگر هستند.',
+            'Controls in this tab manage the isolated browser Demo Sandbox topology.'
+          )}
+        />
+      )}
 
       {can('org:manage_services', org) && (
         <form onSubmit={handleAdd} className="flex gap-2">
@@ -294,6 +349,8 @@ export const OrgServicesPage: React.FC = () => {
           </div>
         ))}
       </div>
+        </>
+      )}
     </div>
   );
 };
@@ -301,21 +358,53 @@ export const OrgServicesPage: React.FC = () => {
 export const OrgIntegrationsPage: React.FC = () => {
   const { orgSlug } = useParams<{ orgSlug: string }>();
   const { lang, t, pushToast } = useUiPreferences();
-  const { can } = useAuthSession();
-  const { organizations, integrations, toggleIntegrationStatus } = usePlatformStore();
+  const { can, apiBearerToken, setApiBearerToken } = useAuthSession();
+  const { integrations, toggleIntegrationStatus } = usePlatformStore();
 
-  const org = organizations.find((o) => o.slug === orgSlug) || organizations[0];
+  const { org } = useResolvedOrg(orgSlug);
   const orgInts = integrations.filter((i) => i.organizationId === org.id);
-  const canManageIntegrations = can('org:manage_integrations', org);
+  const fallbackManageIntegrations = can('org:manage_integrations', org);
 
-  // Kept strictly in React state (never stored in localStorage).
-  const [bearerToken, setBearerToken] = useState<string>('');
   const [apiServices, setApiServices] = useState<ApiServiceSummary[]>([]);
+  const [authMe, setAuthMe] = useState<AuthorizationMeDto | null>(null);
 
   const clientOptions = React.useMemo(
-    () => ({ bearerToken: bearerToken.trim() || undefined }),
-    [bearerToken]
+    () => ({ bearerToken: apiBearerToken.trim() || undefined }),
+    [apiBearerToken]
   );
+
+  useEffect(() => {
+    let cancelled = false;
+    getAuthorizationMe(org.slug, clientOptions)
+      .then((data) => {
+        if (!cancelled) setAuthMe(data);
+      })
+      .catch(() => {
+        if (!cancelled) setAuthMe(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [org.slug, clientOptions]);
+
+  const permissionSet = useMemo(
+    () => new Set(authMe?.effective_permissions || []),
+    [authMe]
+  );
+  const canCreateIntegrations = authMe
+    ? authMe.is_owner || permissionSet.has('integration.create')
+    : fallbackManageIntegrations;
+  const canUpdateIntegrations = authMe
+    ? authMe.is_owner || permissionSet.has('integration.update')
+    : fallbackManageIntegrations;
+  const canManageIntegrationSecrets = authMe
+    ? authMe.is_owner || permissionSet.has('integration.secret.manage')
+    : fallbackManageIntegrations;
+  const canDeleteIntegrations = authMe
+    ? authMe.is_owner || permissionSet.has('integration.delete')
+    : fallbackManageIntegrations;
+  const canManageIntegrations =
+    canCreateIntegrations || canUpdateIntegrations || canManageIntegrationSecrets;
 
   return (
     <div className="space-y-6">
@@ -331,8 +420,12 @@ export const OrgIntegrationsPage: React.FC = () => {
       <OtelIntegrationPanel
         orgSlug={org.slug}
         canManage={canManageIntegrations}
+        canCreate={canCreateIntegrations}
+        canUpdate={canUpdateIntegrations}
+        canManageSecrets={canManageIntegrationSecrets}
+        canDelete={canDeleteIntegrations}
         clientOptions={clientOptions}
-        onBearerTokenChange={setBearerToken}
+        onBearerTokenChange={setApiBearerToken}
         onServicesLoaded={setApiServices}
       />
 
@@ -387,9 +480,14 @@ export const OrgIntegrationsPage: React.FC = () => {
 export const OrgTeamsPage: React.FC = () => {
   const { orgSlug } = useParams<{ orgSlug: string }>();
   const { lang, t, pushToast } = useUiPreferences();
-  const { organizations, departments, teams, createDepartment, createTeam } = usePlatformStore();
+  const { apiBearerToken } = useAuthSession();
+  const { organizations, departments, teams, createTeam } = usePlatformStore();
 
-  const org = organizations.find((o) => o.slug === orgSlug) || organizations[0];
+  const { org, isDemoOrg } = useResolvedOrg(orgSlug);
+  const matchesKnownDemoOrg = Boolean(orgSlug && organizations.some((o) => o.slug === orgSlug));
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    !matchesKnownDemoOrg || !isDemoOrg || apiBearerToken.trim() ? 'api' : 'demo'
+  );
   const orgDepts = departments.filter((d) => d.organizationId === org.id);
   const orgTeams = teams.filter((tm) => tm.organizationId === org.id);
   const [newTeam, setNewTeam] = useState('');
@@ -400,6 +498,23 @@ export const OrgTeamsPage: React.FC = () => {
         eyebrow={t('ساختار سازمانی', 'Organization Structure')}
         title={t('دپارتمان‌ها و تیم‌های عملیاتی', 'Departments & Teams')}
       />
+      <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+
+      {dataSourceMode === 'api' ? (
+        <LiveOrgTeamsPanel
+          orgSlug={orgSlug || org.slug}
+          onSwitchToDemo={() => setDataSourceMode('demo')}
+        />
+      ) : (
+        <>
+      {!isDemoOrg && (
+        <DemoNotice
+          text={t(
+            'مدیریت تیم‌ها و دپارتمان‌ها در این تب برای ارزیابی دمو پیاده‌سازی شده است.',
+            'Departments and teams management in this tab runs against the browser demo sandbox.'
+          )}
+        />
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
@@ -454,6 +569,8 @@ export const OrgTeamsPage: React.FC = () => {
           </form>
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 };
@@ -461,10 +578,14 @@ export const OrgTeamsPage: React.FC = () => {
 export const OrgMembersPage: React.FC = () => {
   const { orgSlug } = useParams<{ orgSlug: string }>();
   const { t, pushToast } = useUiPreferences();
-  const { currentAccount, can } = useAuthSession();
+  const { currentAccount, can, apiBearerToken } = useAuthSession();
   const { organizations, members, invitations, inviteMember, updateMemberRole } = usePlatformStore();
 
-  const org = organizations.find((o) => o.slug === orgSlug) || organizations[0];
+  const { org, isDemoOrg } = useResolvedOrg(orgSlug);
+  const matchesKnownDemoOrg = Boolean(orgSlug && organizations.some((o) => o.slug === orgSlug));
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    !matchesKnownDemoOrg || !isDemoOrg || apiBearerToken.trim() ? 'api' : 'demo'
+  );
   const orgMembers = members.filter((m) => m.organizationId === org.id);
   const orgInvites = invitations.filter((i) => i.organizationId === org.id);
 
@@ -485,6 +606,23 @@ export const OrgMembersPage: React.FC = () => {
         eyebrow={t('هویت و اعضا', 'Identity & Access')}
         title={t('اعضای سازمان و دعوت‌نامه‌ها', 'Members & Invitations')}
       />
+      <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+
+      {dataSourceMode === 'api' ? (
+        <LiveOrgMembersPanel
+          orgSlug={orgSlug || org.slug}
+          onSwitchToDemo={() => setDataSourceMode('demo')}
+        />
+      ) : (
+        <>
+      {!isDemoOrg && (
+        <DemoNotice
+          text={t(
+            'فهرست اعضا و دعوت‌نامه‌های این تب برای حالت دمو است.',
+            'Member invitations in this tab run against the browser demo sandbox.'
+          )}
+        />
+      )}
 
       {can('org:manage_members', org) && (
         <form onSubmit={handleInvite} className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-wrap gap-2 items-center text-xs">
@@ -563,12 +701,23 @@ export const OrgMembersPage: React.FC = () => {
           ))}
         </div>
       )}
+        </>
+      )}
     </div>
   );
 };
 
 export const OrgRolesPage: React.FC = () => {
+  const { orgSlug } = useParams<{ orgSlug: string }>();
   const { t } = useUiPreferences();
+  const { apiBearerToken } = useAuthSession();
+  const { organizations } = usePlatformStore();
+  const { org, isDemoOrg } = useResolvedOrg(orgSlug);
+  const matchesKnownDemoOrg = Boolean(orgSlug && organizations.some((o) => o.slug === orgSlug));
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    !matchesKnownDemoOrg || !isDemoOrg || apiBearerToken.trim() ? 'api' : 'demo'
+  );
+
   const matrix = [
     { role: 'org_owner / org_admin', modules: 'All 6 Modules', approvePrivacy: true, billing: true },
     { role: 'privacy_reviewer', modules: 'security + Artifacts', approvePrivacy: true, billing: false },
@@ -584,18 +733,27 @@ export const OrgRolesPage: React.FC = () => {
         eyebrow={t('ماتریس دسترسی', 'RBAC Matrix')}
         title={t('نقش‌ها و ماتریس مجوزهای سازمان', 'Organization Roles & Permissions Matrix')}
       />
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-        {matrix.map((row) => (
-          <div key={row.role} className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] text-xs space-y-2">
-            <span className="font-mono font-bold text-emerald-600 dark:text-emerald-400">{row.role}</span>
-            <p>{t('محدوده ماژول‌ها:', 'Module Scope:')} <span className="font-mono">{row.modules}</span></p>
-            <div className="flex gap-2">
-              <StatusBadge label={row.approvePrivacy ? 'CAN APPROVE SANITIZATION' : 'CANNOT APPROVE SANITIZATION'} tone={row.approvePrivacy ? 'success' : 'neutral'} />
-              <StatusBadge label={row.billing ? 'BILLING ADMIN' : 'NO BILLING'} tone={row.billing ? 'info' : 'neutral'} />
+      <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+
+      {dataSourceMode === 'api' ? (
+        <LiveOrgRolesPanel
+          orgSlug={orgSlug || org.slug}
+          onSwitchToDemo={() => setDataSourceMode('demo')}
+        />
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {matrix.map((row) => (
+            <div key={row.role} className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] text-xs space-y-2">
+              <span className="font-mono font-bold text-emerald-600 dark:text-emerald-400">{row.role}</span>
+              <p>{t('محدوده ماژول‌ها:', 'Module Scope:')} <span className="font-mono">{row.modules}</span></p>
+              <div className="flex gap-2">
+                <StatusBadge label={row.approvePrivacy ? 'CAN APPROVE SANITIZATION' : 'CANNOT APPROVE SANITIZATION'} tone={row.approvePrivacy ? 'success' : 'neutral'} />
+                <StatusBadge label={row.billing ? 'BILLING ADMIN' : 'NO BILLING'} tone={row.billing ? 'info' : 'neutral'} />
+              </div>
             </div>
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 };
@@ -603,69 +761,373 @@ export const OrgRolesPage: React.FC = () => {
 export const OrgAnalyticsPage: React.FC = () => {
   const { orgSlug } = useParams<{ orgSlug: string }>();
   const { lang, t } = useUiPreferences();
-  const { organizations, incidents, knowledgeArticles } = usePlatformStore();
+  const { apiBearerToken } = useAuthSession();
+  const { incidents, knowledgeArticles, organizations } = usePlatformStore();
 
-  const org = organizations.find((o) => o.slug === orgSlug) || organizations[0];
-  const hasAnalytics = checkPlanEntitlement(org, 'advanced_analytics');
+  const { org, isDemoOrg } = useResolvedOrg(orgSlug);
+  const matchesKnownDemoOrg = Boolean(orgSlug && organizations.some((o) => o.slug === orgSlug));
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    !matchesKnownDemoOrg || !isDemoOrg || apiBearerToken.trim() ? 'api' : 'demo'
+  );
   const orgIncidents = incidents.filter((i) => i.organizationId === org.id);
+  const resolvedCount = orgIncidents.filter(
+    (i) => i.status === 'RESOLVED' || i.status === 'CLOSED'
+  ).length;
+  const avgMttrMinutes = useMemo(() => {
+    const samples = orgIncidents
+      .filter((i) => i.status === 'RESOLVED' || i.status === 'CLOSED')
+      .map((i) => {
+        const start = Date.parse(i.createdAt);
+        const end = Date.parse(i.updatedAt);
+        return Number.isFinite(start) && Number.isFinite(end) && end >= start
+          ? Math.round((end - start) / 60000)
+          : null;
+      })
+      .filter((v): v is number => v !== null);
+    if (samples.length === 0) return null;
+    return Math.round(samples.reduce((acc, n) => acc + n, 0) / samples.length);
+  }, [orgIncidents]);
 
   return (
     <div className="space-y-6">
       <PageHeader
-        eyebrow={t('تحلیل عملکرد · قابلیت دمو', 'Operational Analytics · Demo')}
-        title={t('تحلیل عملکرد و توزیع رخدادها (دمو)', 'Incident & MTTR Analytics (Demo)')}
-        actions={<StatusBadge label={t('قابلیت دمو / آینده', 'Demo / Planned Capability')} tone="neutral" />}
+        eyebrow={t('هوش عملیاتی و تحلیل', 'Operational Intelligence')}
+        title={t('تحلیل عملکرد و سلامت رخدادها', 'Incident Analytics & Operational Intelligence')}
+        subtitle={t(
+          'شاخص‌های قطعی MTTA/MTTR، روند رخدادها، سرویس‌های پراثر، الگوهای تکرارشونده و بهره‌گیری از پایگاه دانش.',
+          'Deterministic MTTA/MTTR metrics, trend series, 6-module distribution, top impacted services, and incident learning coverage.'
+        )}
       />
-      <DemoNotice
-        text={
-          hasAnalytics
-            ? t(
-                'این نما داده‌های نمونه همین سازمان را خلاصه می‌کند؛ نمودارهای روند تاریخی پیشرفته برای نسخه تولید برنامه‌ریزی شده‌اند.',
-                'Demo summary calculated from in-browser sample incidents; historical trend exports are planned for production releases.'
-              )
-            : t(
-                'تحلیل‌های پیشرفته در طرح Starter محدود است؛ برای مشاهده کامل، سازمان با طرح Growth یا Enterprise را بررسی کنید.',
-                'Starter plan entitlement restricts advanced export analytics — upgrade to Growth/Enterprise for full trend reporting.'
-              )
-        }
-      />
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <div className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)]">
-          <span className="text-xs text-[var(--text-secondary)]">{t('کل رخدادهای ثبت‌شده', 'Total Org Incidents')}</span>
-          <p className="text-3xl font-mono font-extrabold mt-1 tabular-nums">{orgIncidents.length}</p>
-        </div>
-        <div className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)]">
-          <span className="text-xs text-[var(--text-secondary)]">{t('مقالات دانش ذخیره‌شده', 'Runbooks Archived')}</span>
-          <p className="text-3xl font-mono font-extrabold text-emerald-600 mt-1 tabular-nums">
-            {knowledgeArticles.filter((k) => k.organizationId === org.id).length}
-          </p>
-        </div>
-        <div className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)]">
-          <span className="text-xs text-[var(--text-secondary)]">{t('سیاست نگهداری لاگ', 'Log Retention')}</span>
-          <p className="text-3xl font-mono font-extrabold mt-1 tabular-nums">{org.retentionDays}d</p>
-        </div>
+
+      <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)]">
+        <button
+          type="button"
+          onClick={() => setDataSourceMode('api')}
+          className={`px-3 py-1 rounded-md text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer ${
+            dataSourceMode === 'api'
+              ? 'bg-emerald-600 text-white'
+              : 'text-[var(--text-secondary)]'
+          }`}
+        >
+          {t('API زنده بکند', 'Live Backend API')}
+        </button>
+        <button
+          type="button"
+          onClick={() => setDataSourceMode('demo')}
+          className={`px-3 py-1 rounded-md text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer ${
+            dataSourceMode === 'demo'
+              ? 'bg-emerald-600 text-white'
+              : 'text-[var(--text-secondary)]'
+          }`}
+        >
+          {t('دموی تعاملی', 'Demo Sandbox')}
+        </button>
       </div>
 
-      <div className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
-        <h3 className="text-sm font-extrabold">{t('توزیع رخدادها در ۶ ماژول', 'Incident Distribution by 6 Modules')}</h3>
+      {dataSourceMode === 'api' ? (
+        <LiveOrgAnalyticsDashboard
+          orgSlug={orgSlug || org.slug}
+          onSwitchToDemo={() => setDataSourceMode('demo')}
+        />
+      ) : (
+        <>
+          <DemoNotice
+            text={t(
+              'این نما از داده‌های دمو درون مرورگر محاسبه می‌شود. برای تحلیل واقعی از API زنده استفاده کنید.',
+              'Interactive Demo Sandbox summary computed from in-browser sample incidents. Switch to Live Backend API for real organizational analytics.'
+            )}
+          />
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+            <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)]">
+              <span className="text-xs text-[var(--text-secondary)]">{t('کل رخدادهای ثبت‌شده', 'Total Org Incidents')}</span>
+              <p className="text-3xl font-mono font-extrabold mt-1 tabular-nums">{orgIncidents.length}</p>
+            </div>
+            <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)]">
+              <span className="text-xs text-[var(--text-secondary)]">{t('میانگین MTTR', 'Mean MTTR')}</span>
+              <p className="text-3xl font-mono font-extrabold text-emerald-600 mt-1 tabular-nums">
+                {avgMttrMinutes !== null ? `${avgMttrMinutes}m` : '—'}
+              </p>
+            </div>
+            <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)]">
+              <span className="text-xs text-[var(--text-secondary)]">{t('نرخ رفع', 'Resolved Share')}</span>
+              <p className="text-3xl font-mono font-extrabold mt-1 tabular-nums">
+                {orgIncidents.length > 0 ? Math.round((resolvedCount / orgIncidents.length) * 100) : 0}%
+              </p>
+            </div>
+            <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)]">
+              <span className="text-xs text-[var(--text-secondary)]">{t('مقالات دانش ذخیره‌شده', 'Runbooks Archived')}</span>
+              <p className="text-3xl font-mono font-extrabold text-emerald-600 mt-1 tabular-nums">
+                {knowledgeArticles.filter((k) => k.organizationId === org.id).length}
+              </p>
+            </div>
+          </div>
+
+          <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
+            <h3 className="text-sm font-extrabold">{t('توزیع رخدادها در ۶ ماژول', 'Incident Distribution by 6 Modules')}</h3>
+            <div className="space-y-2">
+              {CANONICAL_MODULES.map((m) => {
+                const count = orgIncidents.filter((i) => i.moduleId === m.id).length;
+                const pct = orgIncidents.length > 0 ? Math.round((count / orgIncidents.length) * 100) : 0;
+                return (
+                  <div key={m.id} className="space-y-1 text-xs">
+                    <div className="flex justify-between">
+                      <span>{m.shortTitle[lang]}</span>
+                      <span className="font-mono tabular-nums">{count} ({pct}%)</span>
+                    </div>
+                    <div className="h-2 rounded-full bg-[var(--bg-surface)] overflow-hidden">
+                      <div className="h-full bg-emerald-500" style={{ width: `${pct}%` }} />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+};
+
+interface LiveInboxEntry {
+  id: string;
+  category: 'alert' | 'incident' | 'support' | 'collaboration';
+  severity: string;
+  title: string;
+  body: string;
+  timestamp: string;
+  to: string;
+}
+
+const LiveOrgNotificationsInbox: React.FC<{
+  orgSlug: string;
+  onSwitchToDemo: () => void;
+}> = ({ orgSlug, onSwitchToDemo }) => {
+  const { t } = useUiPreferences();
+  const { apiBearerToken } = useAuthSession();
+
+  const clientOptions = useMemo(
+    () => ({ bearerToken: apiBearerToken.trim() || undefined }),
+    [apiBearerToken]
+  );
+
+  const [alerts, setAlerts] = useState<AlertDto[]>([]);
+  const [incidents, setIncidents] = useState<IncidentDto[]>([]);
+  const [supportSessions, setSupportSessions] = useState<SupportAccessSessionDto[]>([]);
+  const [collaborations, setCollaborations] = useState<CollaborationRequestOrgDto[]>([]);
+  const [dismissedIds, setDismissedIds] = useState<string[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [errorStatus, setErrorStatus] = useState<number | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const fetchInbox = useCallback(async () => {
+    setLoading(true);
+    setErrorStatus(null);
+    setErrorMessage(null);
+    const ignoreForbidden = <T,>(fallback: T) => (err: unknown): T => {
+      const status =
+        typeof err === 'object' &&
+        err !== null &&
+        'status' in err &&
+        typeof (err as { status: unknown }).status === 'number'
+          ? (err as { status: number }).status
+          : null;
+      if (status === 401) throw err;
+      if (status === 403) return fallback;
+      throw err;
+    };
+
+    try {
+      const [alertList, incRes, supportList, collabList] = await Promise.all([
+        listAlerts(orgSlug, {}, clientOptions).catch(ignoreForbidden<AlertDto[]>([])),
+        listIncidents(orgSlug, { page_size: 25 }, clientOptions).catch(
+          ignoreForbidden({ count: 0, next: null, previous: null, results: [] })
+        ),
+        listOrgSupportSessions(orgSlug, clientOptions).catch(
+          ignoreForbidden<SupportAccessSessionDto[]>([])
+        ),
+        listOrganizationCollaborations(orgSlug, {}, clientOptions).catch(
+          ignoreForbidden<CollaborationRequestOrgDto[]>([])
+        ),
+      ]);
+      setAlerts(alertList);
+      setIncidents(incRes.results);
+      setSupportSessions(supportList);
+      setCollaborations(collabList);
+    } catch (err) {
+      const status =
+        typeof err === 'object' &&
+        err !== null &&
+        'status' in err &&
+        typeof (err as { status: unknown }).status === 'number'
+          ? (err as { status: number }).status
+          : null;
+      setErrorStatus(status);
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [orgSlug, clientOptions]);
+
+  useEffect(() => {
+    void fetchInbox();
+  }, [fetchInbox]);
+
+  if (errorMessage) {
+    return (
+      <LiveBackendErrorGate
+        errorStatus={errorStatus}
+        errorMessage={errorMessage}
+        onAuthenticated={fetchInbox}
+        onRetry={fetchInbox}
+        onSwitchToDemo={onSwitchToDemo}
+      />
+    );
+  }
+
+  const entries: LiveInboxEntry[] = [];
+
+  alerts
+    .filter((a) => a.status === 'open' || a.status === 'reopened')
+    .forEach((a) => {
+      entries.push({
+        id: `alert-${a.id}`,
+        category: 'alert',
+        severity: a.severity,
+        title: `${a.title} (${a.status.toUpperCase()})`,
+        body: `${a.service_slug} · ${a.monitoring_module} · ×${a.occurrence_count} occurrences`,
+        timestamp: a.last_detected_at,
+        to: `/org/${orgSlug}/alerts`,
+      });
+    });
+
+  incidents
+    .filter((i) => i.status !== 'resolved' && i.status !== 'closed')
+    .forEach((i) => {
+      entries.push({
+        id: `inc-${i.id}`,
+        category: 'incident',
+        severity: i.severity,
+        title: `${i.title} [${i.status.toUpperCase()}]`,
+        body: `${i.service_name} · ${i.monitoring_module}${i.assigned_to_email ? ` · ${i.assigned_to_email}` : ' · Unassigned'}`,
+        timestamp: i.updated_at,
+        to: `/org/${orgSlug}/incidents/${i.id}`,
+      });
+    });
+
+  supportSessions
+    .filter((s) => s.status === 'requested')
+    .forEach((s) => {
+      entries.push({
+        id: `sup-${s.id}`,
+        category: 'support',
+        severity: 'warning',
+        title: `Platform Support Consent Request from ${s.requested_by_email}`,
+        body: s.reason || s.scope_summary,
+        timestamp: s.created_at,
+        to: `/org/${orgSlug}/settings`,
+      });
+    });
+
+  collaborations
+    .filter(
+      (c) =>
+        c.resolution_status === 'submitted' ||
+        ((c.proposal_count ?? 0) > 0 && !c.selected_expert)
+    )
+    .forEach((c) => {
+      entries.push({
+        id: `collab-${c.id}`,
+        category: 'collaboration',
+        severity: 'info',
+        title:
+          c.resolution_status === 'submitted'
+            ? `Resolution awaiting review: ${c.title}`
+            : `${c.proposal_count ?? 0} Expert Proposal(s) received: ${c.title}`,
+        body: `${c.service_name} · ${c.status}`,
+        timestamp: c.updated_at,
+        to:
+          c.resolution_status === 'submitted'
+            ? `/org/${orgSlug}/collaboration`
+            : `/org/${orgSlug}/expert-requests`,
+      });
+    });
+
+  entries.sort((a, b) => (a.timestamp < b.timestamp ? 1 : -1));
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-mono text-[var(--text-muted)] tabular-nums">
+          {entries.length} {t('مورد نیازمند توجه عملیاتی', 'active operational inbox items')}
+        </span>
+        <button
+          type="button"
+          onClick={() => void fetchInbox()}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs font-bold cursor-pointer"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <span>{t('بروزرسانی', 'Refresh')}</span>
+        </button>
+      </div>
+
+      {loading ? (
         <div className="space-y-2">
-          {CANONICAL_MODULES.map((m) => {
-            const count = orgIncidents.filter((i) => i.moduleId === m.id).length;
-            const pct = orgIncidents.length > 0 ? Math.round((count / orgIncidents.length) * 100) : 0;
+          {[1, 2, 3].map((idx) => (
+            <div key={idx} className="h-16 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] animate-pulse" />
+          ))}
+        </div>
+      ) : entries.length === 0 ? (
+        <EmptyState
+          icon={Bell}
+          title={t('صندوق عملیات سازمان پاک است', 'Operational Inbox Clear')}
+          description={t(
+            'هشدار باز، رخداد فعال، درخواست پشتیبانی معلق یا پروپوزال در انتظار بررسی وجود ندارد.',
+            'No open alerts, active incidents, pending support consent requests, or expert actions require attention.'
+          )}
+        />
+      ) : (
+        <div className="space-y-2.5">
+          {entries.map((entry) => {
+            const acknowledged = dismissedIds.includes(entry.id);
             return (
-              <div key={m.id} className="space-y-1 text-xs">
-                <div className="flex justify-between">
-                  <span>{m.shortTitle[lang]}</span>
-                  <span className="font-mono tabular-nums">{count} ({pct}%)</span>
+              <div
+                key={entry.id}
+                className={`p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
+                  acknowledged ? 'opacity-60' : ''
+                }`}
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <StatusBadge label={entry.category.toUpperCase()} tone={toneFromSeverity(entry.severity)} />
+                    <span className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">{entry.timestamp}</span>
+                  </div>
+                  <Link to={entry.to} className="font-bold hover:text-emerald-600 dark:hover:text-emerald-400 block">
+                    {entry.title}
+                  </Link>
+                  <p className="text-[var(--text-secondary)]">{entry.body}</p>
                 </div>
-                <div className="h-2 rounded-full bg-[var(--bg-surface)] overflow-hidden">
-                  <div className="h-full bg-emerald-500" style={{ width: `${pct}%` }} />
+                <div className="flex items-center gap-2 shrink-0">
+                  <Link
+                    to={entry.to}
+                    className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-[11px] font-bold"
+                  >
+                    {t('بررسی', 'Inspect')}
+                  </Link>
+                  {!acknowledged && (
+                    <button
+                      type="button"
+                      onClick={() => setDismissedIds((prev) => [...prev, entry.id])}
+                      className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] text-[11px] font-bold cursor-pointer"
+                    >
+                      {t('خوانده شد', 'Mark Read')}
+                    </button>
+                  )}
                 </div>
               </div>
             );
           })}
         </div>
-      </div>
+      )}
     </div>
   );
 };
@@ -673,34 +1135,59 @@ export const OrgAnalyticsPage: React.FC = () => {
 export const OrgNotificationsPage: React.FC = () => {
   const { orgSlug } = useParams<{ orgSlug: string }>();
   const { lang, t } = useUiPreferences();
+  const { apiBearerToken } = useAuthSession();
   const { organizations, notifications, markNotificationRead } = usePlatformStore();
 
-  const org = organizations.find((o) => o.slug === orgSlug) || organizations[0];
+  const { org, isDemoOrg } = useResolvedOrg(orgSlug);
+  const effectiveOrgSlug = orgSlug || org.slug;
+  const matchesKnownDemoOrg = Boolean(orgSlug && organizations.some((o) => o.slug === orgSlug));
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    !matchesKnownDemoOrg || !isDemoOrg || apiBearerToken.trim() ? 'api' : 'demo'
+  );
   const list = notifications.filter((n) => n.recipientScope === 'organization' && n.organizationId === org.id);
 
   return (
     <div className="space-y-6">
       <PageHeader eyebrow="INBOX" title={t('مرکز اعلان‌های سازمان', 'Organization Notifications')} />
-      <div className="space-y-2.5">
-        {list.map((n) => (
-          <div key={n.id} className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex items-center justify-between gap-3 text-xs">
-            <div>
-              <p className="font-bold">{n.title[lang]}</p>
-              <p className="text-[var(--text-secondary)]">{n.body[lang]}</p>
-              <span className="font-mono text-[10px] text-[var(--text-muted)]">{n.createdAt}</span>
-            </div>
-            {!n.read && (
-              <button
-                type="button"
-                onClick={() => markNotificationRead(n.id)}
-                className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-[11px] font-bold cursor-pointer"
-              >
-                {t('خوانده شد', 'Mark Read')}
-              </button>
-            )}
+      <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+
+      {dataSourceMode === 'api' ? (
+        <LiveOrgNotificationsInbox
+          orgSlug={effectiveOrgSlug}
+          onSwitchToDemo={() => setDataSourceMode('demo')}
+        />
+      ) : (
+        <>
+          {!isDemoOrg && (
+            <DemoNotice
+              text={t(
+                'اعلان‌های این بخش از داده‌های شبیه‌سازی دمو خوانده می‌شوند.',
+                'Notification inbox entries in this screen reflect isolated browser demo events.'
+              )}
+            />
+          )}
+          <div className="space-y-2.5">
+            {list.map((n) => (
+              <div key={n.id} className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex items-center justify-between gap-3 text-xs">
+                <div>
+                  <p className="font-bold">{n.title[lang]}</p>
+                  <p className="text-[var(--text-secondary)]">{n.body[lang]}</p>
+                  <span className="font-mono text-[10px] text-[var(--text-muted)]">{n.createdAt}</span>
+                </div>
+                {!n.read && (
+                  <button
+                    type="button"
+                    onClick={() => markNotificationRead(n.id)}
+                    className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-[11px] font-bold cursor-pointer"
+                  >
+                    {t('خوانده شد', 'Mark Read')}
+                  </button>
+                )}
+              </div>
+            ))}
           </div>
-        ))}
-      </div>
+        </>
+      )}
     </div>
   );
 };
@@ -708,15 +1195,36 @@ export const OrgNotificationsPage: React.FC = () => {
 export const OrgSettingsPage: React.FC = () => {
   const { orgSlug } = useParams<{ orgSlug: string }>();
   const { t, pushToast } = useUiPreferences();
-  const { can } = useAuthSession();
+  const { can, apiBearerToken } = useAuthSession();
   const { organizations, updateOrganizationSettings } = usePlatformStore();
 
-  const org = organizations.find((o) => o.slug === orgSlug) || organizations[0];
+  const { org, isDemoOrg } = useResolvedOrg(orgSlug);
+  const matchesKnownDemoOrg = Boolean(orgSlug && organizations.some((o) => o.slug === orgSlug));
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    !matchesKnownDemoOrg || !isDemoOrg || apiBearerToken.trim() ? 'api' : 'demo'
+  );
   const [retention, setRetention] = useState(org.retentionDays);
 
   return (
     <div className="space-y-6">
       <PageHeader eyebrow="TENANT CONFIGURATION" title={t('تنظیمات سازمان و حریم خصوصی', 'Organization Settings')} />
+      <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+
+      {dataSourceMode === 'api' ? (
+        <LiveOrgSettingsPanel
+          orgSlug={orgSlug || org.slug}
+          onSwitchToDemo={() => setDataSourceMode('demo')}
+        />
+      ) : (
+        <>
+      {!isDemoOrg && (
+        <DemoNotice
+          text={t(
+            'تغییر تنظیمات نگهداری و حریم خصوصی در این تب فقط در حالت دمو ذخیره می‌شود.',
+            'Organization retention and sharing preferences in this tab are stored locally in demo mode.'
+          )}
+        />
+      )}
       <div className="p-6 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-4 max-w-xl text-xs">
         <label className="space-y-1 block">
           <span className="font-bold">{t('دوره نگهداری رویدادها (روز)', 'Telemetry Retention Days')}</span>
@@ -750,6 +1258,8 @@ export const OrgSettingsPage: React.FC = () => {
           </button>
         )}
       </div>
+        </>
+      )}
     </div>
   );
 };
@@ -758,9 +1268,9 @@ export const OrgBillingPage: React.FC = () => {
   const { orgSlug } = useParams<{ orgSlug: string }>();
   const { t, pushToast } = useUiPreferences();
   const { can } = useAuthSession();
-  const { organizations, invoices, updateOrganizationSettings } = usePlatformStore();
+  const { invoices, updateOrganizationSettings } = usePlatformStore();
 
-  const org = organizations.find((o) => o.slug === orgSlug) || organizations[0];
+  const { org } = useResolvedOrg(orgSlug);
   const orgInvoices = invoices.filter((i) => i.organizationId === org.id);
 
   return (

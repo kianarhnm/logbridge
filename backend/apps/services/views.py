@@ -6,6 +6,7 @@ import uuid
 
 from drf_spectacular.utils import OpenApiResponse, extend_schema
 from rest_framework import status
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -18,25 +19,39 @@ from apps.services.serializers import (
     EnvironmentCreateSerializer,
     EnvironmentSerializer,
     EnvironmentUpdateSerializer,
+    ObservedSyncRequestSerializer,
+    OrgDependencyCreateSerializer,
+    OrgDependencyUpdateSerializer,
     ServiceCreateSerializer,
     ServiceDependencyCreateSerializer,
+    ServiceDependencyHistorySerializer,
     ServiceDependencySerializer,
     ServiceSerializer,
     ServiceUpdateSerializer,
 )
 from apps.services.services import (
     archive_environment,
+    archive_org_dependency,
     archive_service,
     create_environment,
+    create_org_dependency,
     create_service,
     create_service_dependency,
     delete_service_dependency,
+    get_dependency_topology,
     get_environment,
+    get_org_dependency_detail,
     get_service,
+    inspect_observed_dependencies,
+    list_dependency_history,
     list_environments,
+    list_org_dependencies,
     list_service_dependencies,
     list_services,
+    run_dependency_impact_analysis,
+    sync_observed_dependencies,
     update_environment,
+    update_org_dependency,
     update_service,
 )
 
@@ -332,12 +347,15 @@ class ServiceDependencyListCreateView(APIView):
         org, _ = resolve_organization_for_user(user=request.user, slug=slug)
         serializer = ServiceDependencyCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        payload = dict(serializer.validated_data)
+        status_value = payload.pop("status", "active")
         dependency = create_service_dependency(
             organization=org,
             actor=request.user,
             source_service_id=service_id,
+            status_value=status_value,
             correlation_id=_get_correlation_id(request),
-            **serializer.validated_data,
+            **payload,
         )
         return Response(
             {"dependency": ServiceDependencySerializer(dependency).data},
@@ -371,3 +389,317 @@ class ServiceDependencyDeleteView(APIView):
             correlation_id=_get_correlation_id(request),
         )
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+def _parse_optional_uuid(raw_value: str | None, *, field_name: str) -> uuid.UUID | None:
+    if not raw_value:
+        return None
+    try:
+        return uuid.UUID(raw_value)
+    except ValueError as exc:
+        raise ValidationError({field_name: [f"Invalid UUID for {field_name}."]}) from exc
+
+
+def _parse_bounded_int(
+    raw_value: str | None,
+    *,
+    field_name: str,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    if raw_value is None or raw_value == "":
+        return default
+    try:
+        parsed = int(raw_value)
+    except ValueError as exc:
+        raise ValidationError({field_name: [f"{field_name} must be an integer."]}) from exc
+    if parsed < minimum or parsed > maximum:
+        raise ValidationError(
+            {field_name: [f"{field_name} must be between {minimum} and {maximum}."]}
+        )
+    return parsed
+
+
+class OrgDependencyListCreateView(APIView):
+    """List organization-wide dependencies or create a manual directed dependency."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Dependencies"],
+        summary="List organization service dependencies",
+        responses={200: ServiceDependencySerializer(many=True)},
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        service_id = _parse_optional_uuid(
+            request.query_params.get("service_id"), field_name="service_id"
+        )
+        include_archived = request.query_params.get("include_archived", "").lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        deps = list_org_dependencies(
+            organization=org,
+            actor=request.user,
+            service_id=service_id,
+            direction=(request.query_params.get("direction") or "all").strip().lower(),
+            status_filter=(request.query_params.get("status") or "").strip().lower() or None,
+            dependency_type=(request.query_params.get("dependency_type") or "").strip().lower()
+            or None,
+            protocol=(request.query_params.get("protocol") or "").strip().lower() or None,
+            source_mode=(request.query_params.get("source_mode") or "").strip().lower() or None,
+            include_archived=include_archived,
+        )
+        paginator = StandardResultsSetPagination()
+        page = paginator.paginate_queryset(deps, request, view=self)
+        serializer = ServiceDependencySerializer(page if page is not None else deps, many=True)
+        if page is not None:
+            return paginator.get_paginated_response(serializer.data)
+        return Response({"results": serializer.data}, status=status.HTTP_200_OK)
+
+    @extend_schema(
+        tags=["Dependencies"],
+        summary="Create manual service dependency",
+        request=OrgDependencyCreateSerializer,
+        responses={201: ServiceDependencySerializer()},
+    )
+    def post(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = OrgDependencyCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        payload = dict(serializer.validated_data)
+        status_value = payload.pop("status", "active")
+        dep = create_org_dependency(
+            organization=org,
+            actor=request.user,
+            status_value=status_value,
+            correlation_id=_get_correlation_id(request),
+            **payload,
+        )
+        return Response(
+            {"dependency": ServiceDependencySerializer(dep).data},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class OrgDependencyDetailView(APIView):
+    """Retrieve or update a ServiceDependency within an Organization."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Dependencies"],
+        summary="Retrieve dependency detail",
+        responses={200: ServiceDependencySerializer()},
+    )
+    def get(self, request: Request, slug: str, dependency_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        dep = get_org_dependency_detail(
+            organization=org,
+            actor=request.user,
+            dependency_id=dependency_id,
+        )
+        return Response(
+            {"dependency": ServiceDependencySerializer(dep).data},
+            status=status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        tags=["Dependencies"],
+        summary="Update service dependency",
+        request=OrgDependencyUpdateSerializer,
+        responses={200: ServiceDependencySerializer()},
+    )
+    def patch(self, request: Request, slug: str, dependency_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = OrgDependencyUpdateSerializer(data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        dep = update_org_dependency(
+            organization=org,
+            actor=request.user,
+            dependency_id=dependency_id,
+            data=serializer.validated_data,
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {"dependency": ServiceDependencySerializer(dep).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class OrgDependencyArchiveView(APIView):
+    """Archive a ServiceDependency while preserving history."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Dependencies"],
+        summary="Archive service dependency",
+        request=None,
+        responses={200: ServiceDependencySerializer()},
+    )
+    def post(self, request: Request, slug: str, dependency_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        dep = archive_org_dependency(
+            organization=org,
+            actor=request.user,
+            dependency_id=dependency_id,
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {"dependency": ServiceDependencySerializer(dep).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class OrgDependencyHistoryView(APIView):
+    """List append-only change history for a ServiceDependency."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Dependencies"],
+        summary="List service dependency history",
+        responses={200: ServiceDependencyHistorySerializer(many=True)},
+    )
+    def get(self, request: Request, slug: str, dependency_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        entries = list_dependency_history(
+            organization=org,
+            actor=request.user,
+            dependency_id=dependency_id,
+        )
+        return Response(
+            {"results": ServiceDependencyHistorySerializer(entries, many=True).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class DependencyTopologyView(APIView):
+    """Return dependency topology graph nodes, edges, and factual service health."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Dependencies"],
+        summary="Get dependency topology graph",
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        include_archived = request.query_params.get("include_archived", "").lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        service_id = _parse_optional_uuid(
+            request.query_params.get("service_id"), field_name="service_id"
+        )
+        search = request.query_params.get("search") or ""
+        topology = get_dependency_topology(
+            organization=org,
+            actor=request.user,
+            include_archived=include_archived,
+            service_id=service_id,
+            search=search,
+        )
+        return Response(topology, status=status.HTTP_200_OK)
+
+
+class ObservedDependencyView(APIView):
+    """Inspect telemetry-derived dependency candidates or promote verified edges."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Dependencies"],
+        summary="Inspect observed dependency candidates from telemetry",
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        lookback_days = _parse_bounded_int(
+            request.query_params.get("lookback_days"),
+            field_name="lookback_days",
+            default=7,
+            minimum=1,
+            maximum=30,
+        )
+        min_evidence_count = _parse_bounded_int(
+            request.query_params.get("min_evidence_count"),
+            field_name="min_evidence_count",
+            default=3,
+            minimum=1,
+            maximum=100,
+        )
+        result = inspect_observed_dependencies(
+            organization=org,
+            actor=request.user,
+            lookback_days=lookback_days,
+            min_evidence_count=min_evidence_count,
+        )
+        return Response(result, status=status.HTTP_200_OK)
+
+    @extend_schema(
+        tags=["Dependencies"],
+        summary="Sync verified observed dependencies from telemetry",
+        request=ObservedSyncRequestSerializer,
+    )
+    def post(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = ObservedSyncRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        outcome = sync_observed_dependencies(
+            organization=org,
+            actor=request.user,
+            lookback_days=serializer.validated_data["lookback_days"],
+            min_evidence_count=serializer.validated_data["min_evidence_count"],
+            pairs=serializer.validated_data["pairs"],
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {
+                "telemetry_events_scanned": outcome["telemetry_events_scanned"],
+                "created": ServiceDependencySerializer(outcome["created"], many=True).data,
+                "refreshed": ServiceDependencySerializer(outcome["refreshed"], many=True).data,
+                "skipped_manual": outcome["skipped_manual"],
+                "skipped_cycle": outcome["skipped_cycle"],
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class DependencyImpactAnalysisView(APIView):
+    """Run deterministic upstream/downstream impact analysis for a Service or Incident."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Dependencies"],
+        summary="Run dependency impact analysis",
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        service_id = _parse_optional_uuid(
+            request.query_params.get("service_id"), field_name="service_id"
+        )
+        incident_id = _parse_optional_uuid(
+            request.query_params.get("incident_id"), field_name="incident_id"
+        )
+        max_depth = _parse_bounded_int(
+            request.query_params.get("max_depth"),
+            field_name="max_depth",
+            default=8,
+            minimum=1,
+            maximum=12,
+        )
+        analysis = run_dependency_impact_analysis(
+            organization=org,
+            actor=request.user,
+            service_id=service_id,
+            incident_id=incident_id,
+            max_depth=max_depth,
+        )
+        return Response(analysis, status=status.HTTP_200_OK)
+

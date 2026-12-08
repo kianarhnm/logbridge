@@ -733,7 +733,7 @@ describe('Phase 5.6 Incident Management Frontend Integration (Mocked Fetch)', ()
 
     fireEvent.click(screen.getByRole('button', { name: /Close Incident/i }));
     await waitFor(() => {
-      expect(screen.getByText(/permanently CLOSED and immutable/i)).toBeTruthy();
+      expect(screen.getByText(/This incident is CLOSED; direct metadata edits and notes are locked\./i)).toBeTruthy();
     });
   });
 

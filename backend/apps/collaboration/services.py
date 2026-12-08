@@ -31,6 +31,7 @@ from apps.alerts.models import Alert
 from apps.collaboration.models import (
     CollaborationAccessGrant,
     CollaborationMessage,
+    CollaborationProposal,
     CollaborationRequest,
     EvidenceShare,
     ExpertProfile,
@@ -501,7 +502,13 @@ def list_collaboration_requests(
             "selected_expert__user",
             "requested_by",
         )
-        .prefetch_related("required_skills", "selected_expert__skills", "access_grants", "evidence_shares")
+        .prefetch_related(
+            "required_skills",
+            "selected_expert__skills",
+            "access_grants",
+            "evidence_shares",
+            "proposals",
+        )
         .filter(organization=organization)
         .order_by("-created_at")
     )
@@ -559,7 +566,13 @@ def get_collaboration_request_for_org(
             "selected_expert__user",
             "requested_by",
         )
-        .prefetch_related("required_skills", "selected_expert__skills", "access_grants", "evidence_shares")
+        .prefetch_related(
+            "required_skills",
+            "selected_expert__skills",
+            "access_grants",
+            "evidence_shares",
+            "proposals",
+        )
         .filter(organization=organization, pk=collab_id)
         .first()
     )
@@ -2689,3 +2702,743 @@ def get_public_knowledge_article(*, article_id: uuid.UUID) -> KnowledgeArticle:
     if article is None:
         raise Http404("Public knowledge article not found.")
     return article
+
+
+# ---------------------------------------------------------------------------
+# Phase 3.1 — Open Expert Marketplace, Proposals & Winner Selection Services
+# ---------------------------------------------------------------------------
+
+
+def publish_collaboration_to_marketplace(
+    *,
+    organization: Organization,
+    actor: User,
+    collab_id: uuid.UUID,
+    budget_summary: str = "",
+    invitation_expires_hours: int = DEFAULT_INVITATION_EXPIRES_HOURS,
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> CollaborationRequest:
+    """Publish a sanitized collaboration request to verified marketplace experts."""
+    if invitation_expires_hours < 1 or invitation_expires_hours > MAX_INVITATION_EXPIRES_HOURS:
+        raise ValidationError(
+            {
+                "invitation_expires_hours": [
+                    f"Marketplace listing TTL must be between 1 and {MAX_INVITATION_EXPIRES_HOURS} hours."
+                ]
+            }
+        )
+
+    with transaction.atomic():
+        locked_org, locked_inc, locked_collab = _lock_collab_in_canonical_order(
+            collab_id=collab_id,
+            expected_organization=organization,
+        )
+        actor_membership = _assert_incident_collaboration_permission(
+            actor=actor,
+            organization=locked_org,
+            incident=locked_inc,
+            permission_code="expert_request.manage",
+            denied_action="collaboration.marketplace_publish_denied",
+            require_operational=True,
+            correlation_id=correlation_id,
+            resource_access_policy=resource_access_policy,
+        )
+
+        if locked_inc.status == Incident.Status.CLOSED:
+            raise ConflictError(
+                detail="Cannot publish marketplace request for a closed incident.",
+                code="incident_closed",
+            )
+        if locked_collab.status not in {
+            CollaborationRequest.Status.DRAFT,
+            CollaborationRequest.Status.REQUESTED,
+        } or locked_collab.selected_expert_id is not None:
+            raise ConflictError(
+                detail="Only unassigned draft or open requests can be published to the marketplace.",
+                code="invalid_marketplace_publish_state",
+            )
+        if CollaborationRequest.objects.filter(
+            incident=locked_inc,
+            status__in=[CollaborationRequest.Status.ACCEPTED, CollaborationRequest.Status.ACTIVE],
+        ).exists():
+            raise ConflictError(
+                detail="This incident already has an active collaboration session.",
+                code="active_collaboration_exists",
+            )
+        if not EvidenceShare.objects.filter(
+            collaboration_request=locked_collab,
+            is_active=True,
+        ).exists():
+            raise ConflictError(
+                detail="Sanitized evidence snapshot must be approved before publishing to the expert marketplace.",
+                code="evidence_approval_required",
+            )
+
+        now = timezone.now()
+        locked_collab.is_open_marketplace = True
+        locked_collab.published_to_marketplace_at = locked_collab.published_to_marketplace_at or now
+        locked_collab.status = CollaborationRequest.Status.REQUESTED
+        locked_collab.invited_at = locked_collab.invited_at or now
+        locked_collab.invitation_expires_at = now + timedelta(hours=invitation_expires_hours)
+        if budget_summary is not None and budget_summary.strip():
+            locked_collab.budget_summary = budget_summary.strip()[:120]
+
+        try:
+            locked_collab.full_clean()
+            locked_collab.save()
+        except DjangoValidationError as exc:
+            _raise_drf_validation(exc)
+
+        _record_incident_collaboration_timeline(
+            organization=locked_org,
+            incident=locked_inc,
+            actor=actor,
+            actor_membership=actor_membership,
+            summary=f"Published collaboration '{locked_collab.title}' to verified expert marketplace.",
+            metadata={
+                "collaboration_request_id": str(locked_collab.id),
+                "invitation_expires_at": locked_collab.invitation_expires_at.isoformat(),
+            },
+        )
+        record_authorization_audit(
+            organization=locked_org,
+            actor=actor,
+            action="collaboration.marketplace_published",
+            target_type="collaboration_request",
+            target_id=locked_collab.id,
+            correlation_id=correlation_id,
+            metadata={
+                "incident_id": str(locked_inc.id),
+                "expires_at": locked_collab.invitation_expires_at.isoformat(),
+            },
+        )
+        return get_collaboration_request_for_org(
+            organization=locked_org,
+            actor=actor,
+            collab_id=locked_collab.id,
+            resource_access_policy=resource_access_policy,
+        )
+
+
+def list_marketplace_opportunities_for_expert(
+    *,
+    user: User,
+    module: str | None = None,
+    skill_slug: str | None = None,
+    search: str | None = None,
+) -> list[CollaborationRequest]:
+    """Return open marketplace requests that have an active approved sanitized EvidenceShare."""
+    _require_eligible_expert_profile(user)
+    now = timezone.now()
+    qs = (
+        CollaborationRequest.objects.select_related(
+            "organization",
+            "incident",
+            "incident__service",
+            "incident__environment",
+        )
+        .prefetch_related("required_skills", "evidence_shares", "proposals")
+        .filter(
+            is_open_marketplace=True,
+            status=CollaborationRequest.Status.REQUESTED,
+            selected_expert__isnull=True,
+            organization__status__in=[
+                Organization.Status.ONBOARDING,
+                Organization.Status.ACTIVE,
+            ],
+            evidence_shares__is_active=True,
+        )
+        .exclude(incident__service__lifecycle_status=Service.LifecycleStatus.ARCHIVED)
+        .exclude(incident__status=Incident.Status.CLOSED)
+        .filter(Q(invitation_expires_at__isnull=True) | Q(invitation_expires_at__gt=now))
+        .distinct()
+        .order_by("-published_to_marketplace_at", "-created_at")
+    )
+
+    if module and module.strip():
+        qs = qs.filter(incident__monitoring_module=module.strip().lower())
+    if skill_slug and skill_slug.strip():
+        normalized = _normalize_skill_slug(skill_slug)
+        if normalized:
+            qs = qs.filter(required_skills__slug=normalized)
+    if search and search.strip():
+        q = search.strip()
+        qs = qs.filter(
+            Q(title__icontains=q)
+            | Q(problem_description__icontains=q)
+            | Q(required_skills__name__icontains=q)
+        )
+
+    return list(qs.distinct()[:50])
+
+
+def get_marketplace_opportunity_detail_for_expert(
+    *,
+    user: User,
+    collab_id: uuid.UUID,
+) -> tuple[CollaborationRequest, EvidenceShare, CollaborationProposal | None]:
+    """Retrieve sanitized open marketplace opportunity + approved EvidenceShare snapshot."""
+    expert = _require_eligible_expert_profile(user)
+    now = timezone.now()
+    collab = (
+        CollaborationRequest.objects.select_related(
+            "organization",
+            "incident",
+            "incident__service",
+            "incident__environment",
+        )
+        .prefetch_related("required_skills", "evidence_shares", "proposals")
+        .filter(
+            pk=collab_id,
+            is_open_marketplace=True,
+            status=CollaborationRequest.Status.REQUESTED,
+            selected_expert__isnull=True,
+            organization__status__in=[
+                Organization.Status.ONBOARDING,
+                Organization.Status.ACTIVE,
+            ],
+            evidence_shares__is_active=True,
+        )
+        .exclude(incident__service__lifecycle_status=Service.LifecycleStatus.ARCHIVED)
+        .exclude(incident__status=Incident.Status.CLOSED)
+        .filter(Q(invitation_expires_at__isnull=True) | Q(invitation_expires_at__gt=now))
+        .distinct()
+        .first()
+    )
+    if collab is None:
+        raise Http404("Marketplace opportunity not found.")
+
+    active_share = (
+        EvidenceShare.objects.filter(collaboration_request=collab, is_active=True)
+        .order_by("-version")
+        .first()
+    )
+    if active_share is None:
+        raise Http404("Marketplace opportunity not found.")
+
+    own_proposal = (
+        CollaborationProposal.objects.select_related(
+            "organization",
+            "collaboration_request",
+            "collaboration_request__incident",
+            "collaboration_request__incident__service",
+            "collaboration_request__incident__environment",
+            "expert",
+            "expert__user",
+        )
+        .prefetch_related("expert__skills")
+        .filter(collaboration_request=collab, expert=expert)
+        .order_by("-created_at")
+        .first()
+    )
+    return collab, active_share, own_proposal
+
+
+def submit_expert_proposal(
+    *,
+    user: User,
+    collab_id: uuid.UUID,
+    cover_note: str,
+    proposed_approach: str,
+    proposed_rate: str = "",
+    estimated_hours: str = "",
+    correlation_id: str = "",
+) -> CollaborationProposal:
+    """Submit an expert proposal against an approved open-marketplace CollaborationRequest."""
+    expert = _require_eligible_expert_profile(user)
+    exists = CollaborationRequest.objects.filter(pk=collab_id, is_open_marketplace=True).exists()
+    if not exists:
+        raise Http404("Marketplace opportunity not found.")
+
+    with transaction.atomic():
+        locked_org, locked_inc, locked_collab = _lock_collab_in_canonical_order(collab_id=collab_id)
+        if not locked_collab.is_open_marketplace:
+            raise Http404("Marketplace opportunity not found.")
+        if not locked_org.is_operational or locked_inc.service.is_archived:
+            raise PermissionDenied(
+                detail="Organization or service is not operational.",
+                code="marketplace_scope_unavailable",
+            )
+        if locked_inc.status == Incident.Status.CLOSED:
+            raise ConflictError(
+                detail="Cannot submit a proposal for a closed incident.",
+                code="incident_closed",
+            )
+        now = timezone.now()
+        if (
+            locked_collab.status != CollaborationRequest.Status.REQUESTED
+            or locked_collab.selected_expert_id is not None
+        ):
+            raise ConflictError(
+                detail="This opportunity is no longer accepting proposals.",
+                code="opportunity_closed",
+            )
+        if locked_collab.invitation_expires_at is not None and now >= locked_collab.invitation_expires_at:
+            raise ConflictError(
+                detail="This marketplace opportunity has expired.",
+                code="opportunity_expired",
+            )
+        if not EvidenceShare.objects.filter(collaboration_request=locked_collab, is_active=True).exists():
+            raise ConflictError(
+                detail="Sanitized evidence approval is required before submitting proposals.",
+                code="evidence_approval_required",
+            )
+        if CollaborationProposal.objects.filter(
+            collaboration_request=locked_collab,
+            expert=expert,
+            status=CollaborationProposal.Status.SUBMITTED,
+        ).exists():
+            raise ConflictError(
+                detail="You already have an active submitted proposal for this opportunity.",
+                code="proposal_already_submitted",
+            )
+
+        proposal = CollaborationProposal(
+            organization=locked_org,
+            collaboration_request=locked_collab,
+            expert=expert,
+            proposed_rate=proposed_rate,
+            estimated_hours=estimated_hours,
+            cover_note=cover_note,
+            proposed_approach=proposed_approach,
+            status=CollaborationProposal.Status.SUBMITTED,
+        )
+        try:
+            with transaction.atomic():
+                proposal.full_clean()
+                proposal.save()
+        except IntegrityError as exc:
+            raise ConflictError(
+                detail="You already have an active submitted proposal for this opportunity.",
+                code="proposal_already_submitted",
+            ) from exc
+        except DjangoValidationError as exc:
+            _raise_drf_validation(exc)
+
+        record_authorization_audit(
+            organization=locked_org,
+            actor=user,
+            action="collaboration.proposal_submitted",
+            target_type="collaboration_proposal",
+            target_id=proposal.id,
+            correlation_id=correlation_id,
+            metadata={
+                "collaboration_request_id": str(locked_collab.id),
+                "incident_id": str(locked_inc.id),
+                "expert_profile_id": str(expert.id),
+            },
+        )
+        return (
+            CollaborationProposal.objects.select_related(
+                "organization",
+                "collaboration_request",
+                "collaboration_request__incident",
+                "collaboration_request__incident__service",
+                "collaboration_request__incident__environment",
+                "expert",
+                "expert__user",
+            )
+            .prefetch_related("expert__skills")
+            .get(pk=proposal.pk)
+        )
+
+
+def list_own_expert_proposals(*, user: User) -> list[CollaborationProposal]:
+    expert = _require_eligible_expert_profile(user)
+    return list(
+        CollaborationProposal.objects.select_related(
+            "organization",
+            "collaboration_request",
+            "collaboration_request__incident",
+            "collaboration_request__incident__service",
+            "collaboration_request__incident__environment",
+            "expert",
+            "expert__user",
+        )
+        .prefetch_related("expert__skills")
+        .filter(expert=expert)
+        .order_by("-created_at")
+    )
+
+
+def withdraw_expert_proposal(
+    *,
+    user: User,
+    proposal_id: uuid.UUID,
+    correlation_id: str = "",
+) -> CollaborationProposal:
+    expert = _require_eligible_expert_profile(user)
+    meta = (
+        CollaborationProposal.objects.filter(pk=proposal_id, expert=expert)
+        .values("id", "collaboration_request_id")
+        .first()
+    )
+    if meta is None:
+        raise Http404("Proposal not found.")
+
+    with transaction.atomic():
+        locked_org, _, locked_collab = _lock_collab_in_canonical_order(
+            collab_id=meta["collaboration_request_id"]
+        )
+        proposal = (
+            CollaborationProposal.objects.select_for_update(of=("self",), no_key=True)
+            .filter(pk=proposal_id, expert=expert, collaboration_request=locked_collab)
+            .first()
+        )
+        if proposal is None:
+            raise Http404("Proposal not found.")
+        if proposal.status != CollaborationProposal.Status.SUBMITTED:
+            raise ConflictError(
+                detail=f"Cannot withdraw proposal in status '{proposal.status}'.",
+                code="proposal_not_withdrawable",
+            )
+        proposal.status = CollaborationProposal.Status.WITHDRAWN
+        proposal.reviewed_at = timezone.now()
+        proposal.full_clean()
+        proposal.save()
+
+        record_authorization_audit(
+            organization=locked_org,
+            actor=user,
+            action="collaboration.proposal_withdrawn",
+            target_type="collaboration_proposal",
+            target_id=proposal.id,
+            correlation_id=correlation_id,
+            metadata={"collaboration_request_id": str(locked_collab.id)},
+        )
+        return (
+            CollaborationProposal.objects.select_related(
+                "organization",
+                "collaboration_request",
+                "collaboration_request__incident",
+                "collaboration_request__incident__service",
+                "collaboration_request__incident__environment",
+                "expert",
+                "expert__user",
+            )
+            .prefetch_related("expert__skills")
+            .get(pk=proposal.pk)
+        )
+
+
+def list_collaboration_proposals_for_org(
+    *,
+    organization: Organization,
+    actor: User,
+    collab_id: uuid.UUID,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> list[CollaborationProposal]:
+    collab = get_collaboration_request_for_org(
+        organization=organization,
+        actor=actor,
+        collab_id=collab_id,
+        resource_access_policy=resource_access_policy,
+    )
+    _assert_incident_collaboration_permission(
+        actor=actor,
+        organization=organization,
+        incident=collab.incident,
+        permission_code="expert_proposal.review",
+        denied_action="collaboration.proposals_view_denied",
+        resource_access_policy=resource_access_policy,
+    )
+    return list(
+        CollaborationProposal.objects.select_related(
+            "organization",
+            "collaboration_request",
+            "expert",
+            "expert__user",
+            "reviewed_by",
+        )
+        .prefetch_related("expert__skills")
+        .filter(organization=organization, collaboration_request=collab)
+        .order_by("-created_at")
+    )
+
+
+def accept_collaboration_proposal(
+    *,
+    organization: Organization,
+    actor: User,
+    collab_id: uuid.UUID,
+    proposal_id: uuid.UUID,
+    comment: str = "",
+    grant_duration_hours: int = DEFAULT_GRANT_DURATION_HOURS,
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> tuple[CollaborationRequest, CollaborationProposal, CollaborationAccessGrant]:
+    """Atomically select one winning proposal, decline competitors, and issue CollaborationAccessGrant."""
+    if grant_duration_hours < 1 or grant_duration_hours > MAX_GRANT_DURATION_HOURS:
+        raise ValidationError(
+            {
+                "grant_duration_hours": [
+                    f"Grant duration must be between 1 and {MAX_GRANT_DURATION_HOURS} hours."
+                ]
+            }
+        )
+
+    with transaction.atomic():
+        locked_org, locked_inc, locked_collab = _lock_collab_in_canonical_order(
+            collab_id=collab_id,
+            expected_organization=organization,
+        )
+        reviewer_membership = _assert_incident_collaboration_permission(
+            actor=actor,
+            organization=locked_org,
+            incident=locked_inc,
+            permission_code="expert_proposal.review",
+            denied_action="collaboration.proposal_accept_denied",
+            require_operational=True,
+            correlation_id=correlation_id,
+            resource_access_policy=resource_access_policy,
+        )
+
+        proposal = (
+            CollaborationProposal.objects.select_for_update(of=("self",), no_key=True)
+            .select_related("expert", "expert__user")
+            .filter(
+                pk=proposal_id,
+                collaboration_request=locked_collab,
+                organization=locked_org,
+            )
+            .first()
+        )
+        if proposal is None:
+            raise Http404("Proposal not found.")
+        if locked_inc.status == Incident.Status.CLOSED:
+            raise ConflictError(
+                detail="Cannot accept a proposal for a closed incident.",
+                code="incident_closed",
+            )
+        if proposal.status != CollaborationProposal.Status.SUBMITTED:
+            raise ConflictError(
+                detail=f"Proposal cannot be accepted in status '{proposal.status}'.",
+                code="proposal_not_acceptable",
+            )
+        if locked_collab.status != CollaborationRequest.Status.REQUESTED:
+            raise ConflictError(
+                detail=f"Collaboration cannot accept proposals in status '{locked_collab.status}'.",
+                code="collaboration_not_accepting_proposals",
+            )
+        if not EvidenceShare.objects.filter(
+            collaboration_request=locked_collab,
+            is_active=True,
+        ).exists():
+            raise ConflictError(
+                detail="Sanitized evidence snapshot must be approved before activating external access.",
+                code="evidence_approval_required",
+            )
+        if not proposal.expert.is_eligible_for_collaboration:
+            raise ValidationError(
+                {"proposal": ["Selected expert profile is no longer eligible for collaboration."]},
+                code="expert_ineligible",
+            )
+        if CollaborationRequest.objects.filter(
+            incident=locked_inc,
+            status__in=[CollaborationRequest.Status.ACCEPTED, CollaborationRequest.Status.ACTIVE],
+        ).exclude(pk=locked_collab.pk).exists():
+            raise ConflictError(
+                detail="Another active collaboration already exists for this incident.",
+                code="active_collaboration_exists",
+            )
+
+        now = timezone.now()
+        locked_collab.selected_expert = proposal.expert
+        locked_collab.status = CollaborationRequest.Status.ACTIVE
+        locked_collab.accepted_at = now
+        locked_collab.activated_at = now
+        try:
+            with transaction.atomic():
+                locked_collab.full_clean()
+                locked_collab.save()
+        except IntegrityError as exc:
+            raise ConflictError(
+                detail="Another active collaboration already exists for this incident.",
+                code="active_collaboration_conflict",
+            ) from exc
+        except DjangoValidationError as exc:
+            _raise_drf_validation(exc)
+
+        grant = CollaborationAccessGrant(
+            organization=locked_org,
+            collaboration_request=locked_collab,
+            expert=proposal.expert,
+            incident=locked_inc,
+            approved_scope={
+                "incident_id": str(locked_inc.id),
+                "service_id": str(locked_inc.service_id),
+                "environment_id": str(locked_inc.environment_id) if locked_inc.environment_id else None,
+                "actions": ["view_evidence", "send_message", "submit_resolution"],
+            },
+            approved_by=actor,
+            approved_by_membership=reviewer_membership,
+            starts_at=now,
+            expires_at=now + timedelta(hours=grant_duration_hours),
+            status=CollaborationAccessGrant.Status.ACTIVE,
+        )
+        try:
+            grant.full_clean()
+            grant.save()
+        except IntegrityError as exc:
+            raise ConflictError(
+                detail="An active grant already exists for this collaboration.",
+                code="active_grant_conflict",
+            ) from exc
+
+        proposal.status = CollaborationProposal.Status.ACCEPTED
+        proposal.reviewed_at = now
+        proposal.reviewed_by = actor
+        proposal.reviewed_by_membership = reviewer_membership
+        proposal.review_comment = (comment or "").strip()[:500]
+        proposal.full_clean()
+        proposal.save()
+
+        competing_proposals = list(
+            CollaborationProposal.objects.select_for_update(of=("self",), no_key=True)
+            .filter(
+                collaboration_request=locked_collab,
+                status=CollaborationProposal.Status.SUBMITTED,
+            )
+            .exclude(pk=proposal.pk)
+        )
+        declined_count = 0
+        for competitor in competing_proposals:
+            competitor.status = CollaborationProposal.Status.DECLINED
+            competitor.reviewed_at = now
+            competitor.reviewed_by = actor
+            competitor.reviewed_by_membership = reviewer_membership
+            competitor.review_comment = "Another expert proposal was selected by the organization."
+            competitor.full_clean()
+            competitor.save()
+            declined_count += 1
+
+        CollaborationMessage.objects.create(
+            organization=locked_org,
+            collaboration_request=locked_collab,
+            sender=actor,
+            sender_role=CollaborationMessage.SenderRole.SYSTEM,
+            message_type=CollaborationMessage.MessageType.SYSTEM,
+            content=(
+                f"Proposal from '{proposal.expert.headline}' accepted by {actor.email}. "
+                "Time-bounded incident collaboration grant activated."
+            ),
+        )
+        _record_incident_collaboration_timeline(
+            organization=locked_org,
+            incident=locked_inc,
+            actor=actor,
+            actor_membership=reviewer_membership,
+            summary=f"Accepted expert proposal from '{proposal.expert.headline}' for '{locked_collab.title}'.",
+            metadata={
+                "collaboration_request_id": str(locked_collab.id),
+                "proposal_id": str(proposal.id),
+                "grant_id": str(grant.id),
+                "declined_competing_proposals": declined_count,
+            },
+        )
+        record_authorization_audit(
+            organization=locked_org,
+            actor=actor,
+            action="collaboration.proposal_accepted",
+            target_type="collaboration_proposal",
+            target_id=proposal.id,
+            correlation_id=correlation_id,
+            metadata={
+                "collaboration_request_id": str(locked_collab.id),
+                "incident_id": str(locked_inc.id),
+                "expert_profile_id": str(proposal.expert_id),
+                "declined_competing_proposals": declined_count,
+            },
+        )
+        refreshed_collab = get_collaboration_request_for_org(
+            organization=locked_org,
+            actor=actor,
+            collab_id=locked_collab.id,
+            resource_access_policy=resource_access_policy,
+        )
+        refreshed_proposal = (
+            CollaborationProposal.objects.select_related(
+                "organization",
+                "collaboration_request",
+                "expert",
+                "expert__user",
+                "reviewed_by",
+            )
+            .prefetch_related("expert__skills")
+            .get(pk=proposal.pk)
+        )
+        return refreshed_collab, refreshed_proposal, grant
+
+
+def decline_collaboration_proposal(
+    *,
+    organization: Organization,
+    actor: User,
+    collab_id: uuid.UUID,
+    proposal_id: uuid.UUID,
+    comment: str = "",
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> CollaborationProposal:
+    with transaction.atomic():
+        locked_org, locked_inc, locked_collab = _lock_collab_in_canonical_order(
+            collab_id=collab_id,
+            expected_organization=organization,
+        )
+        reviewer_membership = _assert_incident_collaboration_permission(
+            actor=actor,
+            organization=locked_org,
+            incident=locked_inc,
+            permission_code="expert_proposal.review",
+            denied_action="collaboration.proposal_decline_denied",
+            require_operational=True,
+            correlation_id=correlation_id,
+            resource_access_policy=resource_access_policy,
+        )
+        proposal = (
+            CollaborationProposal.objects.select_for_update(of=("self",), no_key=True)
+            .filter(
+                pk=proposal_id,
+                collaboration_request=locked_collab,
+                organization=locked_org,
+            )
+            .first()
+        )
+        if proposal is None:
+            raise Http404("Proposal not found.")
+        if proposal.status != CollaborationProposal.Status.SUBMITTED:
+            raise ConflictError(
+                detail=f"Proposal cannot be declined in status '{proposal.status}'.",
+                code="proposal_not_declinable",
+            )
+
+        proposal.status = CollaborationProposal.Status.DECLINED
+        proposal.reviewed_at = timezone.now()
+        proposal.reviewed_by = actor
+        proposal.reviewed_by_membership = reviewer_membership
+        proposal.review_comment = (comment or "").strip()[:500]
+        proposal.full_clean()
+        proposal.save()
+
+        record_authorization_audit(
+            organization=locked_org,
+            actor=actor,
+            action="collaboration.proposal_declined",
+            target_type="collaboration_proposal",
+            target_id=proposal.id,
+            correlation_id=correlation_id,
+            metadata={"collaboration_request_id": str(locked_collab.id)},
+        )
+        return (
+            CollaborationProposal.objects.select_related(
+                "organization",
+                "collaboration_request",
+                "expert",
+                "expert__user",
+                "reviewed_by",
+            )
+            .prefetch_related("expert__skills")
+            .get(pk=proposal.pk)
+        )
+

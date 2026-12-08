@@ -273,7 +273,7 @@ def test_northstar_commerce_full_e2e_telemetry_to_incident_closure() -> None:
     stg_int_id = stg_int_resp.json()["integration"]["id"]
     stg_token = f"{stg_int_resp.json()['credential']['key_id']}.{stg_int_resp.json()['secret']}"
 
-    prod_int, prod_cred, prod_secret = create_opentelemetry_integration(
+    _, prod_cred, prod_secret = create_opentelemetry_integration(
         organization=org,
         actor=owner,
         service_id=order_api.id,
@@ -284,7 +284,7 @@ def test_northstar_commerce_full_e2e_telemetry_to_incident_closure() -> None:
     assert prod_cred is not None and prod_secret is not None
     prod_token = f"{prod_cred.key_id}.{prod_secret}"
 
-    billing_int, billing_cred, billing_secret = create_opentelemetry_integration(
+    _, billing_cred, billing_secret = create_opentelemetry_integration(
         organization=org,
         actor=owner,
         service_id=billing_worker.id,

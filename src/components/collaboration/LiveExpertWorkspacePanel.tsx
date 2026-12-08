@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   CheckCircle2,
@@ -25,24 +25,38 @@ import {
   ExpertAvailabilityStatus,
   ExpertCollaborationDto,
   ExpertOwnProfileDto,
+  ExpertProposalOwnDto,
+  MarketplaceOpportunityDto,
   PublicKnowledgeArticleDto,
   acceptExpertInvitation,
   getExpertApprovedEvidence,
   getExpertCollaborationDetail,
+  getExpertOpportunityDetail,
   getOwnExpertProfile,
   listExpertCollaborations,
   listExpertCollaborationMessages,
   listExpertInvitations,
+  listExpertOpportunities,
+  listOwnExpertProposals,
   listPublicKnowledgeArticles,
   postExpertCollaborationMessage,
   rejectExpertInvitation,
   saveOwnExpertProfile,
+  submitExpertOpportunityProposal,
   submitExpertResolution,
+  withdrawExpertProposal,
 } from '../../services/collaborationApiService';
 import { BackendAuthPanel } from './BackendAuthPanel';
 
 interface LiveExpertWorkspacePanelProps {
-  defaultFocus?: 'overview' | 'profile' | 'invitations' | 'room' | 'resolution';
+  defaultFocus?:
+    | 'overview'
+    | 'profile'
+    | 'invitations'
+    | 'opportunities'
+    | 'proposals'
+    | 'room'
+    | 'resolution';
   initialCollabId?: string;
 }
 
@@ -68,10 +82,16 @@ export const LiveExpertWorkspacePanel: React.FC<LiveExpertWorkspacePanelProps> =
   const [profile, setProfile] = useState<ExpertOwnProfileDto | null>(null);
   const [profileNotCreated, setProfileNotCreated] = useState<boolean>(false);
   const [invitations, setInvitations] = useState<ExpertCollaborationDto[]>([]);
+  const [opportunities, setOpportunities] = useState<MarketplaceOpportunityDto[]>([]);
+  const [ownProposals, setOwnProposals] = useState<ExpertProposalOwnDto[]>([]);
+  const [selectedOpportunityId, setSelectedOpportunityId] = useState<string>('');
+  const [opportunityEvidence, setOpportunityEvidence] = useState<EvidenceShareDetailDto | null>(null);
   const [collaborations, setCollaborations] = useState<ExpertCollaborationDto[]>([]);
   const [publicArticles, setPublicArticles] = useState<PublicKnowledgeArticleDto[]>([]);
 
   const [selectedCollabId, setSelectedCollabId] = useState<string>(initialCollabId || '');
+  const selectedCollabIdRef = useRef<string>(initialCollabId || '');
+  selectedCollabIdRef.current = selectedCollabId;
   const [activeEvidence, setActiveEvidence] = useState<EvidenceShareDetailDto | null>(null);
   const [messages, setMessages] = useState<CollaborationMessageDto[]>([]);
   const [roomError, setRoomError] = useState<string | null>(null);
@@ -80,6 +100,12 @@ export const LiveExpertWorkspacePanel: React.FC<LiveExpertWorkspacePanelProps> =
   const [loading, setLoading] = useState<boolean>(true);
   const [busy, setBusy] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Proposal form state
+  const [propRate, setPropRate] = useState<string>('$120/hr');
+  const [propHours, setPropHours] = useState<string>('4-6 hrs');
+  const [propCoverNote, setPropCoverNote] = useState<string>('');
+  const [propApproach, setPropApproach] = useState<string>('');
 
   // Profile form state
   const [headline, setHeadline] = useState<string>('');
@@ -100,6 +126,11 @@ export const LiveExpertWorkspacePanel: React.FC<LiveExpertWorkspacePanelProps> =
   const activeCollab = useMemo(
     () => collaborations.find((c) => c.id === selectedCollabId) || collaborations[0] || null,
     [collaborations, selectedCollabId]
+  );
+
+  const selectedOpportunity = useMemo(
+    () => opportunities.find((o) => o.id === selectedOpportunityId) || null,
+    [opportunities, selectedOpportunityId]
   );
 
   const loadRoomData = useCallback(
@@ -137,11 +168,13 @@ export const LiveExpertWorkspacePanel: React.FC<LiveExpertWorkspacePanelProps> =
     setLoading(true);
     setErrorMsg(null);
     try {
-      const [profRes, invRes, colRes, pubRes] = await Promise.allSettled([
+      const [profRes, invRes, colRes, pubRes, oppRes, ownPropRes] = await Promise.allSettled([
         getOwnExpertProfile(clientOptions),
         listExpertInvitations(clientOptions),
         listExpertCollaborations(clientOptions),
         listPublicKnowledgeArticles({}, clientOptions),
+        listExpertOpportunities({}, clientOptions),
+        listOwnExpertProposals(clientOptions),
       ]);
 
       if (profRes.status === 'fulfilled') {
@@ -164,11 +197,18 @@ export const LiveExpertWorkspacePanel: React.FC<LiveExpertWorkspacePanelProps> =
       if (invRes.status === 'fulfilled') {
         setInvitations(invRes.value);
       }
+      if (oppRes.status === 'fulfilled') {
+        setOpportunities(oppRes.value);
+      }
+      if (ownPropRes.status === 'fulfilled') {
+        setOwnProposals(ownPropRes.value);
+      }
       if (colRes.status === 'fulfilled') {
         setCollaborations(colRes.value);
+        const currentSelected = selectedCollabIdRef.current;
         const nextId =
-          (selectedCollabId && colRes.value.some((c) => c.id === selectedCollabId)
-            ? selectedCollabId
+          (currentSelected && colRes.value.some((c) => c.id === currentSelected)
+            ? currentSelected
             : colRes.value[0]?.id) || '';
         setSelectedCollabId(nextId);
         if (nextId) {
@@ -186,7 +226,7 @@ export const LiveExpertWorkspacePanel: React.FC<LiveExpertWorkspacePanelProps> =
     } finally {
       setLoading(false);
     }
-  }, [clientOptions, selectedCollabId, initialCollabId, loadRoomData]);
+  }, [clientOptions, initialCollabId, loadRoomData]);
 
   useEffect(() => {
     void loadAll();
@@ -255,6 +295,51 @@ export const LiveExpertWorkspacePanel: React.FC<LiveExpertWorkspacePanelProps> =
       setInvitations((prev) => prev.filter((i) => i.id !== collabId));
       setRejectReason('');
     }, t('دعوت‌نامه رد شد.', 'Invitation rejected.'));
+  };
+
+  const handleInspectOpportunity = async (oppId: string) => {
+    setSelectedOpportunityId(oppId);
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      const detail = await getExpertOpportunityDetail(oppId, clientOptions);
+      setOpportunityEvidence(detail.evidence_share);
+    } catch (err) {
+      setOpportunityEvidence(null);
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSubmitOpportunityProposal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedOpportunityId || !propCoverNote.trim() || !propApproach.trim()) {
+      setErrorMsg(t('یادداشت تخصصی و رویکرد پیشنهادی الزامی است.', 'Cover note and proposed approach are required.'));
+      return;
+    }
+    await runAction(async () => {
+      const created = await submitExpertOpportunityProposal(
+        selectedOpportunityId,
+        {
+          proposed_rate: propRate.trim(),
+          estimated_hours: propHours.trim(),
+          cover_note: propCoverNote.trim(),
+          proposed_approach: propApproach.trim(),
+        },
+        clientOptions
+      );
+      setOwnProposals((prev) => [created, ...prev]);
+      setPropCoverNote('');
+      setPropApproach('');
+    }, t('پروپوزال شما با موفقیت ثبت شد.', 'Expert proposal submitted to organization.'));
+  };
+
+  const handleWithdrawProposal = async (proposalId: string) => {
+    await runAction(async () => {
+      const updated = await withdrawExpertProposal(proposalId, clientOptions);
+      setOwnProposals((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+    }, t('پروپوزال بازپس‌گیری شد.', 'Proposal withdrawn cleanly.'));
   };
 
   const handlePostMessage = async (e: React.FormEvent) => {
@@ -474,6 +559,168 @@ export const LiveExpertWorkspacePanel: React.FC<LiveExpertWorkspacePanelProps> =
           </div>
         )}
       </div>
+
+      {/* Open Sanitized Marketplace Opportunities */}
+      {(defaultFocus === 'opportunities' || defaultFocus === 'overview' || opportunities.length > 0) && (
+        <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-extrabold">
+              {t('فرصت‌های باز بازار (شواهد پالایش‌شده تاییدشده)', 'Open Marketplace Opportunities (Sanitized Only)')} ({opportunities.length})
+            </h3>
+          </div>
+          {opportunities.length === 0 ? (
+            <p className="text-[var(--text-muted)]">
+              {t('فرصت باز پالایش‌شده‌ای در بازار وجود ندارد.', 'No open sanitized marketplace opportunities right now.')}
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              <div className="lg:col-span-6 divide-y divide-[var(--border-subtle)]">
+                {opportunities.map((opp) => (
+                  <div key={opp.id} className="py-3 first:pt-0 last:pb-0 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                        {opp.organization_name} · {opp.service_name} · {opp.incident_severity.toUpperCase()}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleInspectOpportunity(opp.id)}
+                        className="px-3 py-1 rounded-lg bg-emerald-600 text-white font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {t('مشاهده شواهد و ارسال پیشنهاد', 'Inspect & Propose')}
+                      </button>
+                    </div>
+                    <h4 className="font-extrabold">{opp.title}</h4>
+                    <p className="text-[var(--text-secondary)]">{opp.problem_description}</p>
+                    <p className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                      Skills: {opp.required_skills.map((s) => s.slug).join(' / ') || '—'} · Budget:{' '}
+                      {opp.budget_summary || '—'} · Bids: {opp.submitted_proposal_count}
+                    </p>
+                  </div>
+                ))}
+              </div>
+
+              {selectedOpportunity && (
+                <div className="lg:col-span-6 p-4 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="font-extrabold">{selectedOpportunity.title}</h4>
+                    {opportunityEvidence && (
+                      <span className="font-mono text-[11px] text-emerald-700 dark:text-emerald-300 font-bold">
+                        v{opportunityEvidence.version} · {opportunityEvidence.content_digest.slice(0, 12)}
+                      </span>
+                    )}
+                  </div>
+                  {opportunityEvidence && (
+                    <pre className="p-2.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] font-mono text-[11px] max-h-44 overflow-auto whitespace-pre-wrap">
+                      {JSON.stringify(opportunityEvidence.shared_payload, null, 2)}
+                    </pre>
+                  )}
+                  <form onSubmit={handleSubmitOpportunityProposal} className="space-y-2 pt-2 border-t border-[var(--border-subtle)]">
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        aria-label={t('نرخ پیشنهادی', 'Proposed rate')}
+                        value={propRate}
+                        onChange={(e) => setPropRate(e.target.value)}
+                        placeholder="$120/hr"
+                        className="px-3 py-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] font-mono"
+                      />
+                      <input
+                        aria-label={t('زمان تخمینی', 'Estimated hours')}
+                        value={propHours}
+                        onChange={(e) => setPropHours(e.target.value)}
+                        placeholder="4-6 hrs"
+                        className="px-3 py-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] font-mono"
+                      />
+                    </div>
+                    <textarea
+                      aria-label={t('یادداشت تخصصی پروپوزال', 'Proposal cover note')}
+                      rows={2}
+                      value={propCoverNote}
+                      onChange={(e) => setPropCoverNote(e.target.value)}
+                      placeholder={t('تجربه مرتبط خود را بنویسید...', 'Relevant diagnostic experience...')}
+                      className="w-full px-3 py-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)]"
+                    />
+                    <textarea
+                      aria-label={t('رویکرد پیشنهادی پروپوزال', 'Proposed approach')}
+                      rows={2}
+                      value={propApproach}
+                      onChange={(e) => setPropApproach(e.target.value)}
+                      placeholder={t('گام‌های بررسی و رفع...', 'Step-by-step diagnostic approach...')}
+                      className="w-full px-3 py-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] font-mono"
+                    />
+                    <button
+                      type="submit"
+                      disabled={busy}
+                      className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {t('ثبت پروپوزال', 'Submit Proposal')}
+                    </button>
+                  </form>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Own Submitted Proposals */}
+      {(defaultFocus === 'proposals' || defaultFocus === 'opportunities' || ownProposals.length > 0) && (
+        <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
+          <h3 className="text-sm font-extrabold">
+            {t('پروپوزال‌های ارسالی من', 'My Marketplace Proposals')} ({ownProposals.length})
+          </h3>
+          {ownProposals.length === 0 ? (
+            <p className="text-[var(--text-muted)]">
+              {t('هنوز پروپوزالی ارسال نکرده‌اید.', 'No marketplace proposals submitted yet.')}
+            </p>
+          ) : (
+            <div className="divide-y divide-[var(--border-subtle)]">
+              {ownProposals.map((p) => (
+                <div key={p.id} className="py-3 first:pt-0 last:pb-0 flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                      <span className="font-bold text-emerald-700 dark:text-emerald-300">
+                        {p.organization_name} · {p.service_name}
+                      </span>
+                      <span className="font-bold">{p.status.toUpperCase()}</span>
+                      <span className="text-[var(--text-muted)] tabular-nums">{formatTs(p.created_at)}</span>
+                    </div>
+                    <p className="font-extrabold">{p.collaboration_title}</p>
+                    <p className="text-[var(--text-secondary)]">
+                      {p.proposed_rate || '—'} · {p.estimated_hours || '—'}
+                      {p.review_comment ? ` · ${p.review_comment}` : ''}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {p.status === 'submitted' && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleWithdrawProposal(p.id)}
+                        className="px-3 py-1.5 rounded-lg border border-rose-500/40 text-rose-700 dark:text-rose-300 font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {t('بازپس‌گیری پروپوزال', 'Withdraw Proposal')}
+                      </button>
+                    )}
+                    {p.status === 'accepted' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedCollabId(p.collaboration_request_id);
+                          void loadRoomData(p.collaboration_request_id);
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {t('ورود به اتاق همکاری', 'Open Room')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Scoped Granted Collaboration Room */}
       {(collaborations.length > 0 || roomError) && (

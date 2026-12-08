@@ -3,7 +3,7 @@
  */
 import React from 'react';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render, screen, waitFor, fireEvent, cleanup } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent, cleanup, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { UiPreferencesProvider } from '../context/UiPreferencesContext';
 import { PlatformStoreProvider } from '../context/PlatformStoreContext';
@@ -574,4 +574,244 @@ describe('Phase 5.7 OpenTelemetry Integration & Telemetry Console', () => {
       expect(lastUrl).toContain('until=');
     });
   });
+
+  it('edits OTel integration config, filters archived integrations, restores cleanly, and enforces live authorization/me RBAC', async () => {
+    let archived = false;
+    let integrationState = {
+      id: INTEGRATION_ID,
+      organization: ORG_ID,
+      service: SERVICE_ID,
+      service_slug: 'checkout-api',
+      environment: ENV_ID,
+      environment_slug: 'staging',
+      definition: '88888888-8888-8888-8888-888888888888',
+      definition_code: 'opentelemetry_otlp',
+      protocol: 'otlp_http',
+      supported_signals: ['logs', 'metrics'],
+      monitoring_module: 'SOFTWARE',
+      name: 'Checkout OTLP HTTP',
+      status: 'active',
+      config: {
+        expected_service_name: 'checkout-api',
+        expected_deployment_environment: 'staging',
+        enable_logs: true,
+        enable_metrics: true,
+        strict_resource_match: false,
+      },
+      config_version: 1,
+      last_success_at: null,
+      last_failure_at: null,
+      last_error_code: '',
+      last_error_summary: '',
+      otlp_logs_path: '/api/v1/otlp/v1/logs',
+      otlp_metrics_path: '/api/v1/otlp/v1/metrics',
+      created_by: null,
+      updated_by: null,
+      created_at: '2026-11-29T10:00:00Z',
+      updated_at: '2026-11-29T10:00:00Z',
+    };
+
+    const requestedIntegrationUrls: string[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url.includes('/authorization/me/')) {
+        return jsonResponse({
+          organization_id: ORG_ID,
+          organization_slug: 'hypershop',
+          is_owner: false,
+          effective_permissions: [
+            'integration.view',
+            'integration.update',
+            'integration.delete',
+            'integration.secret.manage',
+            'telemetry.logs.view',
+            'telemetry.metrics.view',
+          ],
+          roles: ['editor'],
+        });
+      }
+
+      if (url.includes('/services/') && !url.includes('/environments/')) {
+        return jsonResponse({
+          results: [
+            {
+              id: SERVICE_ID,
+              organization: ORG_ID,
+              name: 'Checkout API',
+              slug: 'checkout-api',
+              service_type: 'application',
+              criticality: 'tier_1_critical',
+              lifecycle_status: 'active',
+            },
+          ],
+        });
+      }
+
+      if (url.includes(`/services/${SERVICE_ID}/environments/`)) {
+        return jsonResponse({ results: [] });
+      }
+
+      if (url.includes(`/integrations/${INTEGRATION_ID}/restore/`) && method === 'POST') {
+        archived = false;
+        integrationState = { ...integrationState, status: 'disabled' };
+        return jsonResponse({ integration: integrationState });
+      }
+
+      if (url.includes(`/integrations/${INTEGRATION_ID}/`) && method === 'PATCH') {
+        const body = JSON.parse(String(init?.body || '{}')) as {
+          name?: string;
+          config?: Record<string, unknown>;
+        };
+        integrationState = {
+          ...integrationState,
+          name: body.name || integrationState.name,
+          config: { ...integrationState.config, ...(body.config || {}) } as typeof integrationState.config,
+          config_version: integrationState.config_version + 1,
+        };
+        return jsonResponse({ integration: integrationState });
+      }
+
+      if (url.includes(`/integrations/${INTEGRATION_ID}/`) && method === 'DELETE') {
+        archived = true;
+        integrationState = { ...integrationState, status: 'archived' };
+        return jsonResponse({ integration: integrationState });
+      }
+
+      if (url.includes('/credentials/')) {
+        return jsonResponse({ results: [] });
+      }
+
+      if (url.includes('/integrations/') && method === 'GET') {
+        requestedIntegrationUrls.push(url);
+        const includeArchived = url.includes('include_archived=true');
+        if (archived && !includeArchived) {
+          return jsonResponse({ results: [] });
+        }
+        return jsonResponse({ results: [integrationState] });
+      }
+
+      return jsonResponse({ results: [] });
+    });
+
+    renderIntegrationsPage('en');
+
+    await waitFor(() => {
+      expect(screen.getAllByText('Checkout OTLP HTTP').length).toBeGreaterThan(0);
+    });
+    // Viewer lacks integration.create so Connect OpenTelemetry is hidden via /authorization/me/
+    expect(screen.queryByRole('button', { name: /Connect OpenTelemetry/i })).toBeNull();
+
+    // Edit integration configuration via PATCH
+    fireEvent.click(screen.getByRole('button', { name: /^Edit$/i }));
+    fireEvent.change(screen.getByLabelText(/Edit integration name/i), {
+      target: { value: 'Checkout OTLP Primary v2' },
+    });
+    fireEvent.change(screen.getByLabelText(/Edit expected service\.name/i), {
+      target: { value: 'checkout-service-v2' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }));
+
+    await waitFor(() => {
+      expect(screen.getAllByText('Checkout OTLP Primary v2').length).toBeGreaterThan(0);
+      expect(screen.getByText('v2')).toBeTruthy();
+    });
+
+    const otelSection = screen.getByRole('region', {
+      name: /OpenTelemetry \(OTLP\/HTTP\) Integration/i,
+    });
+
+    // Disconnect (archive) integration -> disappears until Show Archived is toggled
+    fireEvent.click(within(otelSection).getByRole('button', { name: /^Disconnect$/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Disconnect & Archive/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/No OpenTelemetry Integrations Configured/i)).toBeTruthy();
+    });
+
+    fireEvent.click(within(otelSection).getByRole('checkbox', { name: /Show Archived/i }));
+    await waitFor(() => {
+      expect(within(otelSection).getByText('ARCHIVED')).toBeTruthy();
+      expect(within(otelSection).getByRole('button', { name: /^Restore$/i })).toBeTruthy();
+    });
+    expect(requestedIntegrationUrls.some((u) => u.includes('include_archived=true'))).toBe(true);
+
+    // Run Check must be disabled while archived
+    const runCheckBtn = within(otelSection).getByRole('button', {
+      name: /Run Check/i,
+    }) as HTMLButtonElement;
+    expect(runCheckBtn.disabled).toBe(true);
+
+    // Restore archived integration -> transitions to disabled state
+    fireEvent.click(within(otelSection).getByRole('button', { name: /^Restore$/i }));
+    await waitFor(() => {
+      expect(within(otelSection).getByText('DISABLED')).toBeTruthy();
+    });
+  });
+
+  it('hides OTel management controls for read-only live RBAC users', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/authorization/me/')) {
+        return jsonResponse({
+          organization_id: ORG_ID,
+          organization_slug: 'hypershop',
+          is_owner: false,
+          effective_permissions: ['integration.view', 'telemetry.logs.view'],
+          roles: ['viewer'],
+        });
+      }
+      if (url.includes('/integrations/')) {
+        return jsonResponse({
+          results: [
+            {
+              id: INTEGRATION_ID,
+              organization: ORG_ID,
+              service: SERVICE_ID,
+              service_slug: 'checkout-api',
+              environment: ENV_ID,
+              environment_slug: 'staging',
+              definition: '88888888-8888-8888-8888-888888888888',
+              definition_code: 'opentelemetry_otlp',
+              protocol: 'otlp_http',
+              supported_signals: ['logs', 'metrics'],
+              monitoring_module: 'SOFTWARE',
+              name: 'Readonly OTLP',
+              status: 'active',
+              config: { enable_logs: true, enable_metrics: true },
+              config_version: 1,
+              last_success_at: null,
+              last_failure_at: null,
+              last_error_code: '',
+              last_error_summary: '',
+              otlp_logs_path: '/api/v1/otlp/v1/logs',
+              otlp_metrics_path: '/api/v1/otlp/v1/metrics',
+              created_by: null,
+              updated_by: null,
+              created_at: '2026-11-29T10:00:00Z',
+              updated_at: '2026-11-29T10:00:00Z',
+            },
+          ],
+        });
+      }
+      return jsonResponse({ results: [] });
+    });
+
+    renderIntegrationsPage('en');
+
+    await waitFor(() => {
+      expect(screen.getAllByText('Readonly OTLP').length).toBeGreaterThan(0);
+    });
+    const otelSection = screen.getByRole('region', {
+      name: /OpenTelemetry \(OTLP\/HTTP\) Integration/i,
+    });
+    expect(within(otelSection).queryByRole('button', { name: /Connect OpenTelemetry/i })).toBeNull();
+    expect(within(otelSection).queryByRole('button', { name: /^Edit$/i })).toBeNull();
+    expect(within(otelSection).queryByRole('button', { name: /^Disable$/i })).toBeNull();
+    expect(within(otelSection).queryByRole('button', { name: /^Disconnect$/i })).toBeNull();
+    expect(within(otelSection).queryByRole('button', { name: /Issue Key/i })).toBeNull();
+  });
 });
+

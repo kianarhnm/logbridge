@@ -1,0 +1,452 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { executeApiRequest, extractApiErrorMessage } from './authApiService';
+import { ApiClientOptions } from './operationsApiService';
+
+export interface OrganizationDetailDto {
+  id: string;
+  name: string;
+  slug: string;
+  legal_name: string;
+  status: string;
+  industry: string;
+  website: string;
+  primary_contact_email: string;
+  country_code: string;
+  timezone_name: string;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OrganizationMembershipDto {
+  id: string;
+  user_id: string;
+  email: string;
+  status: string;
+  is_owner: boolean;
+  joined_at: string | null;
+  created_at: string;
+}
+
+export interface OrganizationInvitationDto {
+  id: string;
+  organization: string;
+  invited_email: string;
+  invited_by: string;
+  invited_by_email: string;
+  status: string;
+  expires_at: string;
+  accepted_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+export interface DepartmentDto {
+  id: string;
+  organization: string;
+  name: string;
+  slug: string;
+  description: string;
+  created_at: string;
+}
+
+export interface TeamDto {
+  id: string;
+  organization: string;
+  department: string | null;
+  name: string;
+  slug: string;
+  description: string;
+  created_at: string;
+}
+
+export interface TeamMembershipDto {
+  id: string;
+  organization: string;
+  team: string;
+  organization_membership: string;
+  user_id: string;
+  email: string;
+  created_at: string;
+}
+
+export interface PermissionDto {
+  id: string;
+  code: string;
+  name: string;
+  description: string;
+  category: string;
+  scope_type: string;
+  module_code: string | null;
+  is_implemented: boolean;
+  is_active: boolean;
+}
+
+export interface RoleDto {
+  id: string;
+  name: string;
+  slug: string;
+  description: string;
+  scope_type: string;
+  organization: string | null;
+  is_system: boolean;
+  is_assignable: boolean;
+  is_active: boolean;
+  permission_codes: string[];
+  created_at: string;
+}
+
+export interface MembershipRoleDto {
+  id: string;
+  organization_membership: string;
+  role: {
+    id: string;
+    name: string;
+    slug: string;
+    scope_type: string;
+    is_system: boolean;
+    is_active: boolean;
+  };
+  assigned_by: string | null;
+  assigned_at: string;
+}
+
+export interface AuthorizationAuditLogDto {
+  id: string;
+  organization: string | null;
+  actor: string | null;
+  action: string;
+  target_type: string;
+  target_id: string;
+  outcome: string;
+  correlation_id: string;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export class GovernanceApiError extends Error {
+  status: number;
+  payload: unknown;
+
+  constructor(status: number, message: string, payload?: unknown) {
+    super(message);
+    this.name = 'GovernanceApiError';
+    this.status = status;
+    this.payload = payload;
+  }
+}
+
+async function requestJson<T>(
+  path: string,
+  options: ApiClientOptions = {},
+  init: RequestInit = {}
+): Promise<T> {
+  const { response, parsed } = await executeApiRequest(path, options, init);
+  if (!response.ok) {
+    throw new GovernanceApiError(
+      response.status,
+      extractApiErrorMessage(response.status, parsed),
+      parsed
+    );
+  }
+  return parsed as T;
+}
+
+function extractResults<T>(payload: unknown): T[] {
+  if (Array.isArray(payload)) return payload as T[];
+  if (payload && typeof payload === 'object') {
+    const obj = payload as { results?: unknown };
+    if (Array.isArray(obj.results)) return obj.results as T[];
+  }
+  return [];
+}
+
+// --- Organization Settings ---
+
+export async function getOrganizationDetail(
+  orgSlug: string,
+  options: ApiClientOptions = {}
+): Promise<{ organization: OrganizationDetailDto; membership: OrganizationMembershipDto }> {
+  return requestJson<{ organization: OrganizationDetailDto; membership: OrganizationMembershipDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/`,
+    options
+  );
+}
+
+export async function updateOrganizationProfile(
+  orgSlug: string,
+  payload: Partial<{
+    name: string;
+    legal_name: string;
+    industry: string;
+    website: string;
+    primary_contact_email: string;
+    country_code: string;
+    timezone_name: string;
+  }>,
+  options: ApiClientOptions = {}
+): Promise<OrganizationDetailDto> {
+  const data = await requestJson<{ organization: OrganizationDetailDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/`,
+    options,
+    { method: 'PATCH', body: JSON.stringify(payload) }
+  );
+  return data.organization;
+}
+
+// --- Members & Invitations ---
+
+export async function listOrganizationMembers(
+  orgSlug: string,
+  options: ApiClientOptions = {}
+): Promise<OrganizationMembershipDto[]> {
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/members/`,
+    options
+  );
+  return extractResults<OrganizationMembershipDto>(data);
+}
+
+export async function listOrganizationInvitations(
+  orgSlug: string,
+  options: ApiClientOptions = {}
+): Promise<OrganizationInvitationDto[]> {
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/invitations/`,
+    options
+  );
+  return extractResults<OrganizationInvitationDto>(data);
+}
+
+export async function createOrganizationInvitation(
+  orgSlug: string,
+  invitedEmail: string,
+  options: ApiClientOptions = {}
+): Promise<OrganizationInvitationDto> {
+  const data = await requestJson<{ invitation: OrganizationInvitationDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/invitations/`,
+    options,
+    { method: 'POST', body: JSON.stringify({ invited_email: invitedEmail }) }
+  );
+  return data.invitation;
+}
+
+export async function revokeOrganizationInvitation(
+  orgSlug: string,
+  invitationId: string,
+  options: ApiClientOptions = {}
+): Promise<OrganizationInvitationDto> {
+  const data = await requestJson<{ invitation: OrganizationInvitationDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/invitations/${encodeURIComponent(invitationId)}/revoke/`,
+    options,
+    { method: 'POST', body: JSON.stringify({}) }
+  );
+  return data.invitation;
+}
+
+export async function suspendMembership(
+  orgSlug: string,
+  membershipId: string,
+  options: ApiClientOptions = {}
+): Promise<OrganizationMembershipDto> {
+  const data = await requestJson<{ membership: OrganizationMembershipDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/members/${encodeURIComponent(membershipId)}/suspend/`,
+    options,
+    { method: 'POST', body: JSON.stringify({}) }
+  );
+  return data.membership;
+}
+
+export async function removeMembership(
+  orgSlug: string,
+  membershipId: string,
+  options: ApiClientOptions = {}
+): Promise<OrganizationMembershipDto> {
+  const data = await requestJson<{ membership: OrganizationMembershipDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/members/${encodeURIComponent(membershipId)}/remove/`,
+    options,
+    { method: 'POST', body: JSON.stringify({}) }
+  );
+  return data.membership;
+}
+
+// --- Departments & Teams ---
+
+export async function listDepartments(
+  orgSlug: string,
+  options: ApiClientOptions = {}
+): Promise<DepartmentDto[]> {
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/departments/`,
+    options
+  );
+  return extractResults<DepartmentDto>(data);
+}
+
+export async function createDepartment(
+  orgSlug: string,
+  payload: { name: string; description?: string },
+  options: ApiClientOptions = {}
+): Promise<DepartmentDto> {
+  const data = await requestJson<{ department: DepartmentDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/departments/`,
+    options,
+    { method: 'POST', body: JSON.stringify(payload) }
+  );
+  return data.department;
+}
+
+export async function listTeams(
+  orgSlug: string,
+  options: ApiClientOptions = {}
+): Promise<TeamDto[]> {
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/teams/`,
+    options
+  );
+  return extractResults<TeamDto>(data);
+}
+
+export async function createTeam(
+  orgSlug: string,
+  payload: { name: string; department_id?: string | null; description?: string },
+  options: ApiClientOptions = {}
+): Promise<TeamDto> {
+  const data = await requestJson<{ team: TeamDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/teams/`,
+    options,
+    { method: 'POST', body: JSON.stringify(payload) }
+  );
+  return data.team;
+}
+
+export async function addTeamMember(
+  orgSlug: string,
+  teamId: string,
+  membershipId: string,
+  options: ApiClientOptions = {}
+): Promise<TeamMembershipDto> {
+  const data = await requestJson<{ team_membership: TeamMembershipDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/teams/${encodeURIComponent(teamId)}/members/`,
+    options,
+    { method: 'POST', body: JSON.stringify({ membership_id: membershipId }) }
+  );
+  return data.team_membership;
+}
+
+// --- RBAC Roles & Audit Logs ---
+
+export async function listRoles(
+  orgSlug: string,
+  options: ApiClientOptions = {}
+): Promise<RoleDto[]> {
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/roles/`,
+    options
+  );
+  return extractResults<RoleDto>(data);
+}
+
+export async function createCustomRole(
+  orgSlug: string,
+  payload: { name: string; description?: string; permission_codes: string[] },
+  options: ApiClientOptions = {}
+): Promise<RoleDto> {
+  const data = await requestJson<{ role: RoleDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/roles/`,
+    options,
+    { method: 'POST', body: JSON.stringify(payload) }
+  );
+  return data.role;
+}
+
+export async function updateCustomRole(
+  orgSlug: string,
+  roleId: string,
+  payload: Partial<{ name: string; description: string; permission_codes: string[]; is_active: boolean }>,
+  options: ApiClientOptions = {}
+): Promise<RoleDto> {
+  const data = await requestJson<{ role: RoleDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/roles/${encodeURIComponent(roleId)}/`,
+    options,
+    { method: 'PATCH', body: JSON.stringify(payload) }
+  );
+  return data.role;
+}
+
+export async function deleteCustomRole(
+  orgSlug: string,
+  roleId: string,
+  options: ApiClientOptions = {}
+): Promise<void> {
+  await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/roles/${encodeURIComponent(roleId)}/`,
+    options,
+    { method: 'DELETE' }
+  );
+}
+
+export async function listPermissionCatalog(
+  orgSlug: string,
+  options: ApiClientOptions = {}
+): Promise<PermissionDto[]> {
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/permissions/`,
+    options
+  );
+  return extractResults<PermissionDto>(data);
+}
+
+export async function listMembershipRoles(
+  orgSlug: string,
+  membershipId: string,
+  options: ApiClientOptions = {}
+): Promise<MembershipRoleDto[]> {
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/members/${encodeURIComponent(membershipId)}/roles/`,
+    options
+  );
+  return extractResults<MembershipRoleDto>(data);
+}
+
+export async function assignRoleToMembership(
+  orgSlug: string,
+  membershipId: string,
+  roleId: string,
+  options: ApiClientOptions = {}
+): Promise<MembershipRoleDto> {
+  const data = await requestJson<{ membership_role: MembershipRoleDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/members/${encodeURIComponent(membershipId)}/roles/`,
+    options,
+    { method: 'POST', body: JSON.stringify({ role_id: roleId }) }
+  );
+  return data.membership_role;
+}
+
+export async function revokeRoleFromMembership(
+  orgSlug: string,
+  membershipId: string,
+  roleId: string,
+  options: ApiClientOptions = {}
+): Promise<void> {
+  await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/members/${encodeURIComponent(membershipId)}/roles/${encodeURIComponent(roleId)}/`,
+    options,
+    { method: 'DELETE' }
+  );
+}
+
+export async function listAuthorizationAuditLogs(
+  orgSlug: string,
+  options: ApiClientOptions = {}
+): Promise<AuthorizationAuditLogDto[]> {
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/audit-logs/`,
+    options
+  );
+  return extractResults<AuthorizationAuditLogDto>(data);
+}

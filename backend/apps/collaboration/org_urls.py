@@ -11,6 +11,10 @@ from apps.collaboration.views import (
     OrganizationCollaborationInviteView,
     OrganizationCollaborationListCreateView,
     OrganizationCollaborationMessagesView,
+    OrganizationCollaborationProposalAcceptView,
+    OrganizationCollaborationProposalDeclineView,
+    OrganizationCollaborationProposalListView,
+    OrganizationCollaborationPublishMarketplaceView,
     OrganizationCollaborationReviewResolutionView,
     OrganizationCollaborationRevokeAccessView,
     OrganizationEvidencePreviewView,
@@ -38,6 +42,26 @@ urlpatterns = [
         "collaborations/<uuid:collab_id>/invite/",
         OrganizationCollaborationInviteView.as_view(),
         name="org-collab-invite",
+    ),
+    path(
+        "collaborations/<uuid:collab_id>/publish-marketplace/",
+        OrganizationCollaborationPublishMarketplaceView.as_view(),
+        name="org-collab-publish-marketplace",
+    ),
+    path(
+        "collaborations/<uuid:collab_id>/proposals/",
+        OrganizationCollaborationProposalListView.as_view(),
+        name="org-collab-proposal-list",
+    ),
+    path(
+        "collaborations/<uuid:collab_id>/proposals/<uuid:proposal_id>/accept/",
+        OrganizationCollaborationProposalAcceptView.as_view(),
+        name="org-collab-proposal-accept",
+    ),
+    path(
+        "collaborations/<uuid:collab_id>/proposals/<uuid:proposal_id>/decline/",
+        OrganizationCollaborationProposalDeclineView.as_view(),
+        name="org-collab-proposal-decline",
     ),
     path(
         "collaborations/<uuid:collab_id>/evidence-preview/",

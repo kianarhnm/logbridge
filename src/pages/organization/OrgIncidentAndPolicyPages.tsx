@@ -8,6 +8,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
 import { useAuthSession } from '../../context/AuthSessionContext';
 import { usePlatformStore } from '../../context/PlatformStoreContext';
+import { useResolvedOrg } from '../../hooks/useResolvedWorkspace';
 import { CANONICAL_MODULES, getModuleMeta } from '../../demo/modulesMeta';
 import { rankExpertsForCase } from '../../services/expertService';
 import {
@@ -24,9 +25,12 @@ import { FilterBar } from '../../components/ui/FilterBar';
 import { DataTable, ColumnDef } from '../../components/ui/DataTable';
 import { Modal } from '../../components/ui/Modal';
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog';
+import { DemoNotice } from '../../components/ui/DemoNotice';
 import { TimelineView } from '../../components/ui/TimelineView';
 import { LiveIncidentsConsole } from '../../components/incidents/LiveIncidentsConsole';
 import { LiveIncidentDetailView } from '../../components/incidents/LiveIncidentDetailView';
+import { DataModeToggle } from '../../components/common/LiveBackendControls';
+import { LiveOrgPoliciesPanel } from '../../components/operations/LiveOrgPoliciesPanel';
 import { isUuid } from '../../services/incidentApiService';
 import {
   BookOpen,
@@ -57,7 +61,7 @@ export const OrgIncidentsPage: React.FC = () => {
   } = usePlatformStore();
   const navigate = useNavigate();
 
-  const org = organizations.find((o) => o.slug === orgSlug) || organizations[0];
+  const { org } = useResolvedOrg(orgSlug);
   const activeSlug = orgSlug || org.slug;
   const orgServices = services.filter((s) => s.organizationId === org.id);
 
@@ -473,7 +477,7 @@ const DemoIncidentDetailView: React.FC<{
   } = usePlatformStore();
   const navigate = useNavigate();
 
-  const org = organizations.find((o) => o.slug === orgSlug) || organizations[0];
+  const { org } = useResolvedOrg(orgSlug);
   const incident = incidents.find((i) => i.id === incidentId && i.organizationId === org.id);
 
   type DetailTab = 'overview' | 'evidence' | 'timeline' | 'privacy' | 'expert' | 'resolution';
@@ -1255,10 +1259,14 @@ const DemoIncidentDetailView: React.FC<{
 export const OrgPoliciesPage: React.FC = () => {
   const { orgSlug } = useParams<{ orgSlug: string }>();
   const { lang, t, pushToast } = useUiPreferences();
-  const { can, canEnterModule } = useAuthSession();
+  const { can, canEnterModule, apiBearerToken } = useAuthSession();
   const { organizations, policies, togglePolicy, evaluatePolicy, createPolicy } = usePlatformStore();
 
-  const org = organizations.find((o) => o.slug === orgSlug) || organizations[0];
+  const { org, isDemoOrg } = useResolvedOrg(orgSlug);
+  const matchesKnownDemoOrg = Boolean(orgSlug && organizations.some((o) => o.slug === orgSlug));
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    !matchesKnownDemoOrg || !isDemoOrg || apiBearerToken.trim() ? 'api' : 'demo'
+  );
   const [createOpen, setCreateOpen] = useState(false);
   const [polName, setPolName] = useState('');
   const [polModule, setPolModule] = useState<MonitoringModuleId>('software');
@@ -1308,7 +1316,7 @@ export const OrgPoliciesPage: React.FC = () => {
           'Configure module alert thresholds. Disabled rules do not trigger alerts and duplicate open alerts are suppressed.'
         )}
         actions={
-          can('org:manage_policies', org) && (
+          dataSourceMode === 'demo' && can('org:manage_policies', org) ? (
             <button
               type="button"
               onClick={() => setCreateOpen(true)}
@@ -1317,9 +1325,27 @@ export const OrgPoliciesPage: React.FC = () => {
               <Plus className="w-4 h-4" />
               <span>{t('افزودن قانون جدید', 'New Policy Rule')}</span>
             </button>
-          )
+          ) : undefined
         }
       />
+
+      <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+
+      {dataSourceMode === 'api' ? (
+        <LiveOrgPoliciesPanel
+          orgSlug={orgSlug || org.slug}
+          onSwitchToDemo={() => setDataSourceMode('demo')}
+        />
+      ) : (
+        <>
+      {!isDemoOrg && (
+        <DemoNotice
+          text={t(
+            'موتور قوانین هشدار در این نما در حالت شبیه‌ساز مرورگر اجرا می‌شود.',
+            'Policy rule evaluation in this tab operates in the isolated browser Demo Sandbox.'
+          )}
+        />
+      )}
 
       {lastEvalMsg && (
         <div className="p-3.5 rounded-2xl border border-emerald-500/40 bg-emerald-500/10 text-xs font-mono">
@@ -1405,6 +1431,8 @@ export const OrgPoliciesPage: React.FC = () => {
           </button>
         </form>
       </Modal>
+        </>
+      )}
     </div>
   );
 };

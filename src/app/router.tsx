@@ -89,6 +89,9 @@ const OrgIncidentDetailPage = React.lazy(() =>
 const OrgPoliciesPage = React.lazy(() =>
   import('../pages/organization/OrgIncidentAndPolicyPages').then((m) => ({ default: m.OrgPoliciesPage }))
 );
+const OrgSlosPage = React.lazy(() =>
+  import('../pages/organization/OrgSlosPage').then((m) => ({ default: m.OrgSlosPage }))
+);
 const OrgSanitizationPage = React.lazy(() =>
   import('../pages/organization/OrgPrivacyAndExpertPages').then((m) => ({ default: m.OrgSanitizationPage }))
 );
@@ -103,6 +106,9 @@ const OrgKnowledgeBasePage = React.lazy(() =>
 );
 const OrgServicesPage = React.lazy(() =>
   import('../pages/organization/OrgKnowledgeAndGovernancePages').then((m) => ({ default: m.OrgServicesPage }))
+);
+const OrgDependenciesPage = React.lazy(() =>
+  import('../pages/organization/OrgDependenciesPage').then((m) => ({ default: m.OrgDependenciesPage }))
 );
 const OrgIntegrationsPage = React.lazy(() =>
   import('../pages/organization/OrgKnowledgeAndGovernancePages').then((m) => ({ default: m.OrgIntegrationsPage }))
@@ -249,12 +255,14 @@ export const AppRoutes: React.FC = () => (
         <Route path="incidents" element={<OrgIncidentsPage />} />
         <Route path="incidents/:incidentId" element={<OrgIncidentDetailPage />} />
         <Route path="policies" element={<OrgPoliciesPage />} />
+        <Route path="slos" element={<OrgSlosPage />} />
         <Route path="sanitization" element={<OrgSanitizationPage />} />
         <Route path="expert-requests" element={<OrgExpertRequestsPage />} />
         <Route path="collaboration" element={<OrgCollaborationPage />} />
         <Route path="collaboration/:projectId" element={<OrgCollaborationPage />} />
         <Route path="knowledge-base" element={<OrgKnowledgeBasePage />} />
         <Route path="services" element={<OrgServicesPage />} />
+        <Route path="dependencies" element={<OrgDependenciesPage />} />
         <Route path="integrations" element={<OrgIntegrationsPage />} />
         <Route path="teams" element={<OrgTeamsPage />} />
         <Route path="members" element={<OrgMembersPage />} />

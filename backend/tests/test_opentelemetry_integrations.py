@@ -1106,7 +1106,7 @@ class TestPhase571AuditHardening:
         org = _create_org_via_api(owner_client, name="Hash Org", slug="hash-org")
         svc, staging, _ = _setup_service_with_envs(owner=owner, org=org)
 
-        integration, cred, secret = create_opentelemetry_integration(
+        _, cred, secret = create_opentelemetry_integration(
             organization=org,
             actor=owner,
             service_id=svc.id,
@@ -1465,4 +1465,164 @@ class TestPhase571AuditHardening:
         order_alert = Alert.objects.get(rule=gauge_rule)
         assert order_alert.last_metric_point is not None
         assert order_alert.last_metric_point.value == 90.0
+
+    def test_archive_include_archived_and_restore_integration_lifecycle(self):
+        sync_permission_catalog()
+        owner = _create_verified_user(email="otel-restore-owner@logbridge.dev")
+        viewer = _create_verified_user(email="otel-restore-viewer@logbridge.dev")
+        owner_client = _auth_client(owner)
+        viewer_client = _auth_client(viewer)
+
+        org = _create_org_via_api(owner_client, name="Restore Org", slug="restore-org")
+        svc, staging, _ = _setup_service_with_envs(owner=owner, org=org)
+
+        viewer_membership = _add_member(org, viewer)
+        viewer_role = create_custom_role(
+            organization=org,
+            actor=owner,
+            name="OTel Integration Viewer",
+            scope_type=ScopeType.SERVICE,
+            permission_codes=["service.view", "environment.view", "integration.view"],
+        )
+        svc_grant = grant_service_access(
+            organization=org,
+            organization_membership_id=viewer_membership.id,
+            service_id=svc.id,
+            actor=owner,
+        )
+        assign_role_to_service_grant(
+            organization=org,
+            service_id=svc.id,
+            grant_id=svc_grant.id,
+            role_id=viewer_role.id,
+            actor=owner,
+        )
+
+        integration, cred, raw_secret = create_opentelemetry_integration(
+            organization=org,
+            actor=owner,
+            service_id=svc.id,
+            environment_id=staging.id,
+            name="Checkout OTLP Restore",
+            create_credential=True,
+        )
+        assert cred is not None and raw_secret is not None
+        old_bearer = f"Bearer {cred.key_id}.{raw_secret}"
+
+        # PATCH integration config & name cleanly
+        patch_resp = owner_client.patch(
+            f"/api/v1/organizations/{org.slug}/integrations/{integration.id}/",
+            {
+                "name": "Checkout OTLP Updated",
+                "config": {
+                    "expected_service_name": "checkout-api",
+                    "strict_resource_match": True,
+                    "enable_logs": True,
+                    "enable_metrics": False,
+                },
+            },
+            format="json",
+        )
+        assert patch_resp.status_code == 200
+        assert patch_resp.json()["integration"]["name"] == "Checkout OTLP Updated"
+        assert patch_resp.json()["integration"]["config"]["strict_resource_match"] is True
+
+        # Non-archived restore fails cleanly
+        non_archived_resp = owner_client.post(
+            f"/api/v1/organizations/{org.slug}/integrations/{integration.id}/restore/",
+            {"status": "disabled"},
+            format="json",
+        )
+        assert non_archived_resp.status_code == 400
+
+        # Archive (soft-delete) integration -> hidden from default list, visible with include_archived=true
+        del_resp = owner_client.delete(
+            f"/api/v1/organizations/{org.slug}/integrations/{integration.id}/"
+        )
+        assert del_resp.status_code == 200
+        assert del_resp.json()["integration"]["status"] == ServiceIntegration.Status.ARCHIVED
+
+        default_list = owner_client.get(f"/api/v1/organizations/{org.slug}/integrations/")
+        assert default_list.status_code == 200
+        assert len(default_list.json()["results"]) == 0
+
+        archived_list = owner_client.get(
+            f"/api/v1/organizations/{org.slug}/integrations/?include_archived=true"
+        )
+        assert archived_list.status_code == 200
+        assert [row["id"] for row in archived_list.json()["results"]] == [str(integration.id)]
+
+        # Viewer cannot restore archived integration
+        viewer_restore = viewer_client.post(
+            f"/api/v1/organizations/{org.slug}/integrations/{integration.id}/restore/",
+            {"status": "disabled"},
+            format="json",
+        )
+        assert viewer_restore.status_code == 403
+
+        # Restore archived integration cleanly; old revoked credential must stay revoked
+        restore_resp = owner_client.post(
+            f"/api/v1/organizations/{org.slug}/integrations/{integration.id}/restore/",
+            {"status": "active"},
+            format="json",
+        )
+        assert restore_resp.status_code == 200
+        assert restore_resp.json()["integration"]["status"] == ServiceIntegration.Status.ACTIVE
+
+        cred.refresh_from_db()
+        assert cred.status == IntegrationCredential.Status.REVOKED
+        assert cred.revoked_at is not None
+
+        machine = APIClient()
+        old_ingest = machine.post(
+            "/api/v1/otlp/v1/logs",
+            data=json.dumps(_make_otlp_logs_json(message="Should fail with revoked key")),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=old_bearer,
+        )
+        assert old_ingest.status_code == 401
+
+        # Archiving the integration again and creating a replacement blocks duplicate restore
+        assert (
+            owner_client.delete(
+                f"/api/v1/organizations/{org.slug}/integrations/{integration.id}/"
+            ).status_code
+            == 200
+        )
+        replacement, _, _ = create_opentelemetry_integration(
+            organization=org,
+            actor=owner,
+            service_id=svc.id,
+            environment_id=staging.id,
+            name="Replacement OTLP",
+            create_credential=False,
+        )
+        dup_restore = owner_client.post(
+            f"/api/v1/organizations/{org.slug}/integrations/{integration.id}/restore/",
+            {"status": "disabled"},
+            format="json",
+        )
+        assert dup_restore.status_code == 400
+
+        # Clean up replacement and verify archived service blocks restore
+        assert (
+            owner_client.delete(
+                f"/api/v1/organizations/{org.slug}/integrations/{replacement.id}/"
+            ).status_code
+            == 200
+        )
+        assert (
+            owner_client.post(
+                f"/api/v1/organizations/{org.slug}/services/{svc.id}/archive/",
+                {},
+                format="json",
+            ).status_code
+            == 200
+        )
+        svc_archived_restore = owner_client.post(
+            f"/api/v1/organizations/{org.slug}/integrations/{integration.id}/restore/",
+            {"status": "disabled"},
+            format="json",
+        )
+        assert svc_archived_restore.status_code == 400
 
