@@ -13,7 +13,7 @@ Design invariants:
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from django.conf import settings
@@ -709,19 +709,33 @@ class CollaborationAccessGrant(UUIDTimestampedModel):
             ),
         ]
 
+    @staticmethod
+    def _ensure_aware_utc(value: datetime) -> datetime:
+        if timezone.is_naive(value):
+            return timezone.make_aware(value, UTC)
+        return value.astimezone(UTC)
+
     def is_currently_valid(self, at: datetime | None = None) -> bool:
         """Return True iff grant is active, unrevoked, and within [starts_at, expires_at)."""
-        now = at or timezone.now()
+        now = self._ensure_aware_utc(at) if at is not None else timezone.now()
+        starts_at = self._ensure_aware_utc(self.starts_at)
+        expires_at = self._ensure_aware_utc(self.expires_at)
         return bool(
             self.status == self.Status.ACTIVE
             and self.revoked_at is None
-            and self.starts_at <= now < self.expires_at
+            and starts_at <= now < expires_at
         )
 
     def clean(self) -> None:
         super().clean()
         if self.status not in self.Status.values:
             raise ValidationError({"status": f"Unsupported grant status '{self.status}'."})
+        for field_name in ("starts_at", "expires_at", "revoked_at"):
+            dt_val = getattr(self, field_name)
+            if dt_val is not None and timezone.is_naive(dt_val):
+                raise ValidationError(
+                    {field_name: f"{field_name} must be a timezone-aware datetime."}
+                )
         if self.starts_at is not None and self.expires_at is not None and self.expires_at <= self.starts_at:
             raise ValidationError({"expires_at": "Grant expiration must be strictly after starts_at."})
         if self.collaboration_request_id is not None:

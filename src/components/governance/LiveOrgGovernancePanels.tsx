@@ -17,6 +17,7 @@ import {
   deleteCustomRole,
   DepartmentDto,
   getOrganizationDetail,
+  getOrganizationUsage,
   GovernanceApiError,
   listAuthorizationAuditLogs,
   listDepartments,
@@ -30,6 +31,7 @@ import {
   OrganizationDetailDto,
   OrganizationInvitationDto,
   OrganizationMembershipDto,
+  OrganizationUsageSummaryDto,
   PermissionDto,
   removeMembership,
   revokeOrganizationInvitation,
@@ -914,6 +916,306 @@ export const LiveOrgSettingsPanel: React.FC<LivePanelProps> = ({ orgSlug, onSwit
       </form>
 
       <LiveOrgSupportConsentPanel orgSlug={orgSlug} />
+    </div>
+  );
+};
+
+function formatPayloadBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export const LiveOrgUsageGovernancePanel: React.FC<LivePanelProps> = ({
+  orgSlug,
+  onSwitchToDemo,
+}) => {
+  const { t } = useUiPreferences();
+  const { apiBearerToken } = useAuthSession();
+  const clientOptions = useMemo(
+    () => ({ bearerToken: apiBearerToken.trim() || undefined }),
+    [apiBearerToken]
+  );
+
+  const [windowDays, setWindowDays] = useState<7 | 30 | 90>(30);
+  const [usage, setUsage] = useState<OrganizationUsageSummaryDto | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [errorStatus, setErrorStatus] = useState<number | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const fetchUsage = useCallback(async () => {
+    setLoading(true);
+    setErrorStatus(null);
+    setErrorMessage(null);
+    try {
+      const res = await getOrganizationUsage(orgSlug, windowDays, clientOptions);
+      setUsage(res);
+    } catch (err) {
+      handleGovError(err, setErrorStatus, setErrorMessage);
+    } finally {
+      setLoading(false);
+    }
+  }, [orgSlug, windowDays, clientOptions]);
+
+  useEffect(() => {
+    void fetchUsage();
+  }, [fetchUsage]);
+
+  if (errorMessage) {
+    return (
+      <LiveBackendErrorGate
+        errorStatus={errorStatus}
+        errorMessage={errorMessage}
+        onAuthenticated={fetchUsage}
+        onRetry={fetchUsage}
+        onSwitchToDemo={onSwitchToDemo}
+      />
+    );
+  }
+
+  if (loading || !usage) {
+    return (
+      <div className="space-y-4">
+        <div className="h-24 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] animate-pulse" />
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+          {[0, 1, 2, 3].map((idx) => (
+            <div
+              key={idx}
+              className="h-32 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] animate-pulse"
+            />
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  const {
+    workspace,
+    infrastructure,
+    telemetry_volume: telemetry,
+    operations,
+    collaboration_and_knowledge: collab,
+    governance_and_audit: gov,
+  } = usage;
+
+  return (
+    <div className="space-y-6 text-xs">
+      <div className="p-4 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <p className="text-[11px] font-mono uppercase tracking-wider text-[var(--text-muted)]">
+            {usage.organization.slug} · {usage.organization.status}
+          </p>
+          <p className="text-sm font-extrabold">
+            {t('شاخص‌های مصرف و حاکمیت زنده سازمان', 'Live Organization Usage & Governance Footprint')}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
+            {([7, 30, 90] as const).map((days) => (
+              <button
+                key={days}
+                type="button"
+                onClick={() => setWindowDays(days)}
+                className={`px-2.5 py-1 rounded-md font-mono font-bold cursor-pointer ${
+                  windowDays === days
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {days}d
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => void fetchUsage()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-bold cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>{t('بروزرسانی', 'Refresh')}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Top Resource & Activity Footprint Cards */}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="p-4 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-2">
+          <div className="flex items-center justify-between text-[var(--text-muted)]">
+            <span className="font-bold uppercase tracking-wider text-[11px]">
+              {t('اعضا و ساختار', 'Workspace & Access')}
+            </span>
+            <Users className="w-4 h-4 text-emerald-500" />
+          </div>
+          <p className="text-2xl font-mono font-extrabold tabular-nums">
+            {workspace.active_members}
+          </p>
+          <p className="text-[11px] text-[var(--text-secondary)] tabular-nums">
+            {t('عضو فعال', 'active members')} · {workspace.teams} {t('تیم', 'teams')} ·{' '}
+            {workspace.departments} {t('دپارتمان', 'departments')}
+          </p>
+          <p className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">
+            {workspace.pending_invitations} {t('دعوت باز', 'pending invites')} ·{' '}
+            {workspace.custom_roles} {t('نقش سفارشی', 'custom roles')}
+          </p>
+        </div>
+
+        <div className="p-4 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-2">
+          <div className="flex items-center justify-between text-[var(--text-muted)]">
+            <span className="font-bold uppercase tracking-wider text-[11px]">
+              {t('سرویس‌ها و اتصال‌ها', 'Services & Integrations')}
+            </span>
+            <Shield className="w-4 h-4 text-sky-500" />
+          </div>
+          <p className="text-2xl font-mono font-extrabold tabular-nums">
+            {infrastructure.active_services}
+          </p>
+          <p className="text-[11px] text-[var(--text-secondary)] tabular-nums">
+            {infrastructure.total_environments} {t('محیط', 'environments')} (
+            {infrastructure.restricted_environments} {t('محدودشده', 'restricted')})
+          </p>
+          <p className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">
+            {infrastructure.active_monitoring_modules} {t('ماژول', 'modules')} ·{' '}
+            {infrastructure.active_integrations} {t('اتصال فعال', 'active OTLP')} ·{' '}
+            {infrastructure.active_ingestion_credentials} {t('کلید', 'keys')}
+          </p>
+        </div>
+
+        <div className="p-4 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-2">
+          <div className="flex items-center justify-between text-[var(--text-muted)]">
+            <span className="font-bold uppercase tracking-wider text-[11px]">
+              {t(`حجم تله‌متری (${usage.window_days} روز)`, `Telemetry Volume (${usage.window_days}d)`)}
+            </span>
+          </div>
+          <p className="text-2xl font-mono font-extrabold tabular-nums">
+            {telemetry.raw_records_window}
+          </p>
+          <p className="text-[11px] text-[var(--text-secondary)] tabular-nums">
+            {formatPayloadBytes(telemetry.payload_bytes_window)} ({telemetry.raw_records_24h}{' '}
+            {t('در ۲۴ ساعت', 'in 24h')})
+          </p>
+          <p className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">
+            {telemetry.log_events_window} {t('لاگ', 'logs')} · {telemetry.metric_points_window}{' '}
+            {t('نقطه متریک', 'metric pts')} · {telemetry.failed_records_window}{' '}
+            {t('خطای پردازش', 'failed')}
+          </p>
+        </div>
+
+        <div className="p-4 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-2">
+          <div className="flex items-center justify-between text-[var(--text-muted)]">
+            <span className="font-bold uppercase tracking-wider text-[11px]">
+              {t('عملیات و همکاری', 'Operations & Collaboration')}
+            </span>
+          </div>
+          <p className="text-2xl font-mono font-extrabold tabular-nums">
+            {operations.open_incidents}
+          </p>
+          <p className="text-[11px] text-[var(--text-secondary)] tabular-nums">
+            {t('رخداد باز', 'open incidents')} · {operations.open_alerts}{' '}
+            {t('هشدار فعال', 'open alerts')} · {operations.active_slos} SLO
+          </p>
+          <p className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">
+            {collab.active_expert_grants} {t('مجوز متخصص فعال', 'expert grants')} ·{' '}
+            {collab.published_knowledge_articles} {t('مقاله دانش', 'KB articles')}
+          </p>
+        </div>
+      </div>
+
+      {/* Detailed Breakdown & Governance Audit Posture */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
+          <h3 className="text-sm font-extrabold">
+            {t('حاکمیت دسترسی و سلامت خط لوله', 'Pipeline & Access Governance Posture')}
+          </h3>
+          <dl className="grid grid-cols-2 gap-3 text-[11px]">
+            <div className="p-3 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+              <dt className="text-[var(--text-muted)]">
+                {t('اعطای دسترسی سرویس / محیط', 'Service / Env Access Grants')}
+              </dt>
+              <dd className="font-mono font-bold text-sm mt-1 tabular-nums">
+                {gov.active_service_access_grants} / {gov.active_environment_access_grants}
+              </dd>
+            </div>
+            <div className="p-3 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+              <dt className="text-[var(--text-muted)]">
+                {t('نشست‌های پشتیبانی فعال', 'Active Support Sessions')}
+              </dt>
+              <dd className="font-mono font-bold text-sm mt-1 tabular-nums">
+                {gov.active_support_sessions}
+              </dd>
+            </div>
+            <div className="p-3 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+              <dt className="text-[var(--text-muted)]">
+                {t('اسناد شواهد پالایش‌شده', `Evidence Shares (${usage.window_days}d)`)}
+              </dt>
+              <dd className="font-mono font-bold text-sm mt-1 tabular-nums">
+                {collab.approved_evidence_shares_window}
+              </dd>
+            </div>
+            <div className="p-3 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+              <dt className="text-[var(--text-muted)]">
+                {t('مجوزهای منقضی‌شده در صف پاکسازی', 'Overdue Expert Grants')}
+              </dt>
+              <dd
+                className={`font-mono font-bold text-sm mt-1 tabular-nums ${
+                  collab.overdue_expert_grants > 0 ? 'text-amber-600 dark:text-amber-400' : ''
+                }`}
+              >
+                {collab.overdue_expert_grants}
+              </dd>
+            </div>
+          </dl>
+        </div>
+
+        <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-extrabold">
+              {t('ممیزی دسترسی و رویدادهای ردشده', 'Authorization Audit & Denied Events')}
+            </h3>
+            {gov.audit_access_granted && (
+              <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                {gov.denied_events_24h ?? 0} {t('رد در ۲۴ساعت', 'denied (24h)')} ·{' '}
+                {gov.audit_events_24h ?? 0} {t('کل رویدادها', 'events (24h)')}
+              </span>
+            )}
+          </div>
+
+          {!gov.audit_access_granted ? (
+            <EmptyState
+              title={t('نیازمند مجوز audit.view', 'Audit Visibility Restricted')}
+              description={t(
+                'خلاصه آماری استفاده سازمان نمایش داده شده است، اما جزئیات ممیزی امنیتی نیازمند مجوز audit.view است.',
+                'Organization resource usage is visible, while security audit log details require the audit.view permission.'
+              )}
+            />
+          ) : gov.recent_denied_actions.length === 0 ? (
+            <EmptyState
+              title={t('رویداد رد دسترسی ثبت نشده است', 'No Denied Authorization Events')}
+              description={t(
+                'در بازه اخیر هیچ تلاش غیرمجاز یا خطای دسترسی در این سازمان ثبت نشده است.',
+                'No denied authorization attempts have been recorded in this organization recently.'
+              )}
+            />
+          ) : (
+            <div className="space-y-1.5 max-h-52 overflow-y-auto font-mono text-[11px]">
+              {gov.recent_denied_actions.map((row) => (
+                <div
+                  key={row.id}
+                  className="flex items-center justify-between gap-2 p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
+                >
+                  <span className="truncate font-semibold text-rose-600 dark:text-rose-400">
+                    {row.action} · {row.target_type}
+                  </span>
+                  <span className="text-[var(--text-muted)] shrink-0 tabular-nums">
+                    {row.created_at}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
     </div>
   );
 };

@@ -10,6 +10,7 @@ from apps.organizations.views import (
     OrganizationInvitationRevokeView,
     OrganizationListCreateView,
     OrganizationMemberListView,
+    OrganizationUsageView,
     TeamListCreateView,
     TeamMemberAddView,
 )
@@ -18,6 +19,7 @@ urlpatterns = [
     path("", OrganizationListCreateView.as_view(), name="org-list-create"),
     path("invitations/accept/", OrganizationInvitationAcceptView.as_view(), name="org-invitation-accept"),
     path("<slug:slug>/", OrganizationDetailView.as_view(), name="org-detail"),
+    path("<slug:slug>/usage/", OrganizationUsageView.as_view(), name="org-usage"),
     path("<slug:slug>/members/", OrganizationMemberListView.as_view(), name="org-member-list"),
     path("<slug:slug>/invitations/", OrganizationInvitationListCreateView.as_view(), name="org-invitation-list-create"),
     path(

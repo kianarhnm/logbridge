@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 
-from drf_spectacular.utils import OpenApiResponse, extend_schema, inline_serializer
+from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema, inline_serializer
 from rest_framework import status
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import IsAuthenticated
@@ -30,6 +30,7 @@ from apps.organizations.serializers import (
     OrganizationMembershipSummarySerializer,
     OrganizationSerializer,
     OrganizationUpdateSerializer,
+    OrganizationUsageSummarySerializer,
     TeamCreateSerializer,
     TeamMembershipAddSerializer,
     TeamMembershipSerializer,
@@ -48,6 +49,10 @@ from apps.organizations.services import (
 from apps.organizations.tenancy import (
     resolve_organization_for_user,
     scope_queryset_to_organization,
+)
+from apps.organizations.usage import (
+    get_organization_usage_summary,
+    parse_usage_window_days,
 )
 from apps.rbac.engine import require_permission, resolve_organization_permission
 from apps.rbac.models import AuthorizationAuditLog
@@ -480,3 +485,45 @@ class TeamMemberAddView(APIView):
             {"team_membership": TeamMembershipSerializer(team_membership).data},
             status=status.HTTP_201_CREATED,
         )
+
+
+class OrganizationUsageView(APIView):
+    """Retrieve live tenant-scoped resource, telemetry, and governance usage metrics."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Organizations"],
+        summary="Retrieve live organization usage and governance summary",
+        parameters=[
+            OpenApiParameter(
+                name="window_days",
+                type=int,
+                required=False,
+                description="Rolling usage lookback window in days (7, 30, or 90; default 30).",
+            ),
+        ],
+        responses={
+            200: inline_serializer(
+                name="OrganizationUsageResponse",
+                fields={"usage": OrganizationUsageSummarySerializer()},
+            ),
+            400: OpenApiResponse(description="Invalid window_days parameter."),
+            403: OpenApiResponse(description="Permission 'organization.view' required."),
+            404: OpenApiResponse(description="Not found or not an active member."),
+        },
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_permission(
+            user=request.user,
+            slug=slug,
+            permission_code="organization.view",
+        )
+        window_days = parse_usage_window_days(request.query_params.get("window_days"))
+        usage = get_organization_usage_summary(
+            organization=org,
+            actor=request.user,
+            window_days=window_days,
+        )
+        return Response({"usage": usage}, status=status.HTTP_200_OK)
+

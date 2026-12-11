@@ -6,8 +6,9 @@ import uuid
 
 from django.db.models import Prefetch
 from django.http import Http404
-from drf_spectacular.utils import OpenApiResponse, extend_schema, inline_serializer
+from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema, inline_serializer
 from rest_framework import status
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -556,6 +557,20 @@ class AuthorizationAuditLogListView(APIView):
     @extend_schema(
         tags=["RBAC"],
         summary="List organization authorization audit logs",
+        parameters=[
+            OpenApiParameter(
+                name="outcome",
+                type=str,
+                required=False,
+                description="Optional audit outcome filter ('success' or 'denied').",
+            ),
+            OpenApiParameter(
+                name="action",
+                type=str,
+                required=False,
+                description="Optional case-insensitive action prefix/substring filter.",
+            ),
+        ],
         responses={200: AuthorizationAuditLogSerializer(many=True)},
     )
     def get(self, request: Request, slug: str) -> Response:
@@ -564,7 +579,19 @@ class AuthorizationAuditLogListView(APIView):
             slug=slug,
             permission_code="audit.view",
         )
-        logs = AuthorizationAuditLog.objects.filter(organization=org).order_by("-created_at")[:100]
+        qs = AuthorizationAuditLog.objects.filter(organization=org)
+        outcome_filter = (request.query_params.get("outcome") or "").strip().lower()
+        if outcome_filter:
+            if outcome_filter not in AuthorizationAuditLog.Outcome.values:
+                raise ValidationError(
+                    {"outcome": ["Unsupported audit outcome. Must be 'success' or 'denied'."]}
+                )
+            qs = qs.filter(outcome=outcome_filter)
+        action_filter = (request.query_params.get("action") or "").strip()
+        if action_filter:
+            qs = qs.filter(action__icontains=action_filter[:64])
+
+        logs = qs.order_by("-created_at")[:100]
         return Response(
             {"results": AuthorizationAuditLogSerializer(logs, many=True).data},
             status=status.HTTP_200_OK,

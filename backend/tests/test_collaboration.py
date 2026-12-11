@@ -18,13 +18,14 @@ Covers:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from threading import Barrier
+from zoneinfo import ZoneInfo
 
 import pytest
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import close_old_connections
+from django.db import IntegrityError, close_old_connections, transaction
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -42,6 +43,7 @@ from apps.collaboration.sanitization import (
     redact_sensitive_text,
     validate_sanitized_payload_safe,
 )
+from apps.collaboration.services import expire_stale_collaborations_and_grants
 from apps.incidents.models import IncidentAlert
 from apps.incidents.services import create_incident
 from apps.monitoring.services import activate_organization_module, assign_service_monitoring_module
@@ -1015,7 +1017,7 @@ def test_evidence_sharing_validation_sanitization_and_access_controls() -> None:
         {
             "incident_id": str(staging_inc.id),
             "title": "Sanitization and scope validation check",
-            "problem_description": "Verify Authorization: Bearer redaction and scope checks.",
+            "problem_description": "Verify sanitized evidence redaction and scope checks.",
             "required_skill_slugs": ["postgresql"],
             "selected_expert_id": expert_id,
             "send_invite": True,
@@ -1195,8 +1197,10 @@ def test_evidence_sharing_validation_sanitization_and_access_controls() -> None:
 
     # 4. Expired and revoked access grants immediately block expert evidence access (403)
     grant = CollaborationAccessGrant.objects.get(collaboration_request_id=collab_id)
+    expired_ref = timezone.now()
     CollaborationAccessGrant.objects.filter(pk=grant.pk).update(
-        expires_at=timezone.now() - timedelta(minutes=5)
+        starts_at=expired_ref - timedelta(hours=2),
+        expires_at=expired_ref - timedelta(minutes=5),
     )
     assert (
         expert_client.get(f"/api/v1/expert/collaborations/{collab_id}/evidence/").status_code
@@ -1214,3 +1218,105 @@ def test_evidence_sharing_validation_sanitization_and_access_controls() -> None:
         expert_client.get(f"/api/v1/expert/collaborations/{collab_id}/evidence/").status_code
         == 403
     )
+
+
+@pytest.mark.django_db
+def test_collaboration_access_grant_lifecycle_constraints_and_boundaries() -> None:
+    """Verify grant creation, chk_collab_grant_exp_after_start, timezone awareness, and expiry boundaries."""
+    ctx = _setup_northstar_stack(prefix="grlife")
+    org = ctx["org"]
+    owner = ctx["owner"]
+    owner_client = ctx["owner_client"]
+    staging_inc = ctx["staging_incident"]
+
+    expert_user = _create_verified_user(email="grlife.expert@external.dev")
+    expert_client = _auth_client(expert_user)
+    expert_id = expert_client.post(
+        "/api/v1/expert/profile/",
+        {"headline": "Lifecycle Specialist", "skill_slugs": ["postgresql"]},
+        format="json",
+    ).data["expert_profile"]["id"]
+
+    collab_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/",
+        {
+            "incident_id": str(staging_inc.id),
+            "title": "Grant lifecycle boundary verification",
+            "problem_description": "Verify access grant timestamps and boundary rules.",
+            "required_skill_slugs": ["postgresql"],
+            "selected_expert_id": expert_id,
+            "send_invite": True,
+        },
+        format="json",
+    )
+    assert collab_resp.status_code == 201
+    collab_id = collab_resp.data["collaboration"]["id"]
+    accept_resp = expert_client.post(
+        f"/api/v1/expert/collaborations/{collab_id}/accept/",
+        {},
+        format="json",
+    )
+    assert accept_resp.status_code == 200
+
+    grant = CollaborationAccessGrant.objects.get(pk=accept_resp.data["grant"]["id"])
+    collab = CollaborationRequest.objects.get(pk=collab_id)
+    assert timezone.is_aware(grant.starts_at)
+    assert timezone.is_aware(grant.expires_at)
+    assert grant.expires_at > grant.starts_at
+
+    # Exact half-open interval [starts_at, expires_at) with timezone-offset aware datetimes
+    tehran_tz = ZoneInfo("Asia/Tehran")
+    assert grant.is_currently_valid(at=grant.starts_at.astimezone(tehran_tz)) is True
+    assert grant.is_currently_valid(at=grant.starts_at - timedelta(seconds=1)) is False
+    assert grant.is_currently_valid(at=grant.expires_at - timedelta(seconds=1)) is True
+    assert grant.is_currently_valid(at=grant.expires_at) is False
+
+    # Model clean() rejects naive datetimes and expires_at <= starts_at
+    with pytest.raises(DjangoValidationError):
+        CollaborationAccessGrant(
+            organization=org,
+            collaboration_request=collab,
+            expert=grant.expert,
+            incident=staging_inc,
+            approved_by=owner,
+            starts_at=datetime(2026, 12, 1, 10, 0, 0),
+            expires_at=datetime(2026, 12, 2, 10, 0, 0),
+            status=CollaborationAccessGrant.Status.EXPIRED,
+        ).clean()
+
+    same_ts = datetime(2026, 12, 1, 10, 0, 0, tzinfo=UTC)
+    with pytest.raises(DjangoValidationError):
+        CollaborationAccessGrant(
+            organization=org,
+            collaboration_request=collab,
+            expert=grant.expert,
+            incident=staging_inc,
+            approved_by=owner,
+            starts_at=same_ts,
+            expires_at=same_ts,
+            status=CollaborationAccessGrant.Status.EXPIRED,
+        ).clean()
+
+    # PostgreSQL DB check constraint chk_collab_grant_exp_after_start enforces expires_at > starts_at directly
+    with pytest.raises(IntegrityError), transaction.atomic():
+        CollaborationAccessGrant.objects.filter(pk=grant.pk).update(
+            expires_at=grant.starts_at
+        )
+
+    # Sweep does not expire before exact boundary, expires at exact expires_at, and stays idempotent
+    before_expiry = expire_stale_collaborations_and_grants(
+        now=grant.expires_at - timedelta(seconds=1)
+    )
+    assert before_expiry["expired_grants"] == 0
+    grant.refresh_from_db()
+    assert grant.status == CollaborationAccessGrant.Status.ACTIVE
+
+    at_expiry = expire_stale_collaborations_and_grants(now=grant.expires_at)
+    assert at_expiry["expired_grants"] == 1
+    grant.refresh_from_db()
+    assert grant.status == CollaborationAccessGrant.Status.EXPIRED
+    assert grant.is_currently_valid(at=grant.expires_at - timedelta(seconds=1)) is False
+
+    second_sweep = expire_stale_collaborations_and_grants(now=grant.expires_at)
+    assert second_sweep["expired_grants"] == 0
+

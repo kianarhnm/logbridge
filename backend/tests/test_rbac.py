@@ -732,6 +732,10 @@ def test_audit_log_immutability_secret_scrubbing_denied_events_and_tenant_isolat
     # Cross-tenant audit isolation (Org B owner gets 404 on Org A audit-logs).
     assert client_b.get("/api/v1/organizations/audit-alpha/audit-logs/").status_code == 404
     assert client_a.get("/api/v1/organizations/audit-alpha/audit-logs/").status_code == 200
+    denied_only = client_a.get("/api/v1/organizations/audit-alpha/audit-logs/?outcome=denied")
+    assert denied_only.status_code == 200
+    assert all(row["outcome"] == "denied" for row in denied_only.json()["results"])
+    assert client_a.get("/api/v1/organizations/audit-alpha/audit-logs/?outcome=bogus").status_code == 400
 
 
 @pytest.mark.django_db

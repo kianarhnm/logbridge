@@ -17,6 +17,8 @@ from rest_framework.test import APIClient
 
 from apps.accounts.models import User as AccountUser
 from apps.accounts.tokens import hash_security_token, issue_token_pair_for_user
+from apps.incidents.services import create_incident
+from apps.monitoring.services import activate_organization_module, assign_service_monitoring_module
 from apps.organizations.models import (
     Department,
     Organization,
@@ -25,6 +27,17 @@ from apps.organizations.models import (
     Team,
     TeamMembership,
 )
+from apps.rbac.catalog import CanonicalModule
+from apps.rbac.models import AuthorizationAuditLog
+from apps.rbac.services import (
+    assign_role_to_membership,
+    record_authorization_audit,
+    sync_permission_catalog,
+)
+from apps.services.models import Environment
+from apps.services.services import create_environment, create_service
+from apps.telemetry.models import LogEvent, RawTelemetryRecord
+from apps.telemetry.services import create_ingestion_credential
 
 User = get_user_model()
 
@@ -470,3 +483,190 @@ def test_suspended_removed_memberships_and_suspended_closed_organizations() -> N
         ).status_code
         == 403
     )
+
+
+@pytest.mark.django_db
+def test_organization_usage_visibility_and_audit_permissions() -> None:
+    """Usage endpoint aggregates tenant-scoped counts/volumes accurately and gates audit visibility."""
+    import hashlib
+
+    sync_permission_catalog()
+    owner_a = _create_verified_user(email="usage.owner.a@example.com")
+    viewer_a = _create_verified_user(email="usage.viewer.a@example.com")
+    plain_member_a = _create_verified_user(email="usage.plain.a@example.com")
+    owner_b = _create_verified_user(email="usage.owner.b@example.com")
+
+    client_a = _auth_client(owner_a)
+    viewer_client_a = _auth_client(viewer_a)
+    plain_client_a = _auth_client(plain_member_a)
+    client_b = _auth_client(owner_b)
+
+    assert (
+        client_a.post(
+            "/api/v1/organizations/",
+            {"name": "Usage Alpha", "slug": "usage-alpha"},
+            format="json",
+        ).status_code
+        == 201
+    )
+    assert (
+        client_b.post(
+            "/api/v1/organizations/",
+            {"name": "Usage Beta", "slug": "usage-beta"},
+            format="json",
+        ).status_code
+        == 201
+    )
+
+    org_a = Organization.objects.get(slug="usage-alpha")
+    org_b = Organization.objects.get(slug="usage-beta")
+
+    viewer_mem = OrganizationMembership.objects.create(
+        organization=org_a,
+        user=viewer_a,
+        status=OrganizationMembership.Status.ACTIVE,
+        is_owner=False,
+        joined_at=timezone.now(),
+    )
+    viewer_role = org_a.roles.get(slug="viewer")
+    assign_role_to_membership(
+        organization=org_a,
+        actor=owner_a,
+        membership_id=viewer_mem.id,
+        role_id=viewer_role.id,
+    )
+
+    # Active member with zero roles lacks organization.view -> 403
+    OrganizationMembership.objects.create(
+        organization=org_a,
+        user=plain_member_a,
+        status=OrganizationMembership.Status.ACTIVE,
+        is_owner=False,
+        joined_at=timezone.now(),
+    )
+
+    activate_organization_module(
+        organization=org_a,
+        actor=owner_a,
+        module_code=CanonicalModule.SOFTWARE,
+    )
+    svc_a = create_service(
+        organization=org_a,
+        actor=owner_a,
+        name="Checkout Service",
+        slug="checkout-svc",
+    )
+    assign_service_monitoring_module(
+        organization=org_a,
+        service_id=svc_a.id,
+        actor=owner_a,
+        module_code=CanonicalModule.SOFTWARE,
+    )
+    prod_env = create_environment(
+        organization=org_a,
+        actor=owner_a,
+        service_id=svc_a.id,
+        name="Production",
+        slug="production",
+        environment_type=Environment.EnvironmentType.PRODUCTION,
+        is_restricted=True,
+    )
+    cred_a, _ = create_ingestion_credential(
+        organization=org_a,
+        actor=owner_a,
+        service_id=svc_a.id,
+        environment_id=prod_env.id,
+        name="usage-prod-ingestor",
+    )
+    now = timezone.now()
+    raw_rec = RawTelemetryRecord.objects.create(
+        organization=org_a,
+        service=svc_a,
+        environment=prod_env,
+        credential=cred_a,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        payload={"raw_secret": "SHOULD_NEVER_LEAK_IN_USAGE_API"},
+        payload_bytes=512,
+        payload_hash=hashlib.sha256(b"usage-raw-1").hexdigest(),
+        processing_status=RawTelemetryRecord.ProcessingStatus.PROCESSED,
+        received_at=now,
+    )
+    LogEvent.objects.create(
+        organization=org_a,
+        service=svc_a,
+        environment=prod_env,
+        raw_record=raw_rec,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        event_type="ORDER_ERROR",
+        severity=LogEvent.Severity.ERROR,
+        message="Database timeout",
+        occurred_at=now,
+        received_at=now,
+        fingerprint=hashlib.sha256(b"usage-log-1").hexdigest(),
+    )
+    create_incident(
+        organization=org_a,
+        actor=owner_a,
+        service_id=svc_a.id,
+        environment_id=prod_env.id,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Checkout latency spike",
+        description="Elevated tail latency",
+        severity=LogEvent.Severity.ERROR,
+    )
+    record_authorization_audit(
+        organization=org_a,
+        actor=viewer_a,
+        action="incident.view_denied",
+        target_type="incident",
+        target_id="00000000-0000-0000-0000-000000000001",
+        outcome=AuthorizationAuditLog.Outcome.DENIED,
+        metadata={"secret_token": "never-expose"},
+    )
+
+    # Create service in Org B to prove strict tenant isolation
+    svc_b = create_service(
+        organization=org_b,
+        actor=owner_b,
+        name="Beta Service",
+        slug="beta-svc",
+    )
+    assert svc_b.id is not None
+
+    # Owner receives full usage breakdown + audit summary
+    owner_resp = client_a.get("/api/v1/organizations/usage-alpha/usage/?window_days=7")
+    assert owner_resp.status_code == 200
+    usage = owner_resp.json()["usage"]
+    assert usage["window_days"] == 7
+    assert usage["organization"]["slug"] == "usage-alpha"
+    assert usage["workspace"]["active_members"] == 3
+    assert usage["infrastructure"]["active_services"] == 1
+    assert usage["infrastructure"]["restricted_environments"] == 1
+    assert usage["infrastructure"]["active_ingestion_credentials"] == 1
+    assert usage["telemetry_volume"]["raw_records_24h"] == 1
+    assert usage["telemetry_volume"]["processed_records_window"] == 1
+    assert usage["telemetry_volume"]["payload_bytes_24h"] == 512
+    assert usage["telemetry_volume"]["log_events_window"] == 1
+    assert usage["operations"]["open_incidents"] == 1
+    assert usage["governance_and_audit"]["audit_access_granted"] is True
+    assert usage["governance_and_audit"]["denied_events_24h"] >= 1
+    assert any(
+        item["action"] == "incident.view_denied"
+        for item in usage["governance_and_audit"]["recent_denied_actions"]
+    )
+    assert "SHOULD_NEVER_LEAK_IN_USAGE_API" not in owner_resp.content.decode("utf-8")
+
+    # Viewer has organization.view but lacks audit.view -> receives usage counts, audit fields redacted/null
+    viewer_resp = viewer_client_a.get("/api/v1/organizations/usage-alpha/usage/")
+    assert viewer_resp.status_code == 200
+    viewer_usage = viewer_resp.json()["usage"]
+    assert viewer_usage["infrastructure"]["active_services"] == 1
+    assert viewer_usage["governance_and_audit"]["audit_access_granted"] is False
+    assert viewer_usage["governance_and_audit"]["audit_events_24h"] is None
+    assert viewer_usage["governance_and_audit"]["recent_denied_actions"] == []
+
+    # Invalid window_days -> 400; missing organization.view -> 403; cross-tenant -> 404
+    assert client_a.get("/api/v1/organizations/usage-alpha/usage/?window_days=14").status_code == 400
+    assert plain_client_a.get("/api/v1/organizations/usage-alpha/usage/").status_code == 403
+    assert client_b.get("/api/v1/organizations/usage-alpha/usage/").status_code == 404
+

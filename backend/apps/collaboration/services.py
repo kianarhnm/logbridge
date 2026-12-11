@@ -14,7 +14,7 @@ Security & concurrency invariants:
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -3432,7 +3432,12 @@ def accept_collaboration_proposal(
     resource_access_policy: ResourceAccessPolicy | None = None,
 ) -> tuple[CollaborationRequest, CollaborationProposal, CollaborationAccessGrant]:
     """Atomically select one winning proposal, decline competitors, and issue CollaborationAccessGrant."""
-    if grant_duration_hours < 1 or grant_duration_hours > MAX_GRANT_DURATION_HOURS:
+    if (
+        isinstance(grant_duration_hours, bool)
+        or not isinstance(grant_duration_hours, int)
+        or grant_duration_hours < 1
+        or grant_duration_hours > MAX_GRANT_DURATION_HOURS
+    ):
         raise ValidationError(
             {
                 "grant_duration_hours": [
@@ -3722,7 +3727,11 @@ def expire_stale_collaborations_and_grants(
     Intended for scheduled operational sweeps; preserves full audit history and never resurrects
     revoked/completed records.
     """
-    cutoff = now or timezone.now()
+    cutoff = (
+        timezone.make_aware(now, UTC)
+        if now is not None and timezone.is_naive(now)
+        else (now.astimezone(UTC) if now is not None else timezone.now())
+    )
     bounded_limit = max(1, min(int(batch_limit), 5000))
 
     with transaction.atomic():

@@ -842,8 +842,10 @@ class TestPhase3ExpertMatchingAndE2ECollaboration:
         c2_acc = exp_b_client.post(f"/api/v1/expert/collaborations/{c2_id}/accept/", {}, format="json")
         assert c2_acc.status_code == 200
         c2_grant = CollaborationAccessGrant.objects.get(pk=c2_acc.data["grant"]["id"])
+        expired_ref = timezone.now()
         CollaborationAccessGrant.objects.filter(pk=c2_grant.pk).update(
-            expires_at=timezone.now() - timedelta(minutes=5)
+            starts_at=expired_ref - timedelta(hours=2),
+            expires_at=expired_ref - timedelta(minutes=5),
         )
         assert (
             exp_b_client.get(f"/api/v1/expert/collaborations/{c2_id}/evidence/").status_code

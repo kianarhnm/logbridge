@@ -7,7 +7,7 @@ LogBridge is implemented as a Django 5 + DRF + PostgreSQL 16 modular monolith (`
 | --- | --- |
 | `apps.core` | Health probes (`/api/health/`), request correlation & latency middleware (`RequestObservabilityMiddleware`), bounded runtime observability collector, pagination, sanitized error envelopes. |
 | `apps.accounts` | Custom email-based `User`, JWT access tokens (short-lived + `tv` version revocation), rotated `HttpOnly` refresh cookies, CSRF protection, email verification & password reset flows. |
-| `apps.organizations` | Multi-tenant `Organization` isolation, `OrganizationMembership`, member invitations, `404` anti-enumeration cross-tenant boundary enforcement. |
+| `apps.organizations` | Multi-tenant `Organization` isolation, `OrganizationMembership`, member invitations, `404` anti-enumeration cross-tenant boundary enforcement, and live usage/governance aggregation (`/usage/`). |
 | `apps.rbac` | Centralized catalog-backed RBAC (`Permission`, `Role`, `MembershipRole`, `ResourceMembershipRole`, `ServiceAccessGrant`, `EnvironmentAccessGrant`, `AuthorizationAuditLog`). Supports global, organization, service, and restricted-environment scopes. |
 | `apps.services` | `Service`, `Environment` (including `is_restricted` environments), `ServiceDependency` graph with DAG/cycle prevention, blast-radius & downstream/upstream impact analysis (`dependency_engine.py`), and dependency history auditing. |
 | `apps.monitoring` | Canonical monitoring modules (`infrastructure`, `databases`, `queues`, `software`, `logs`, `cloud`), org-level activation, and per-service module assignment. |

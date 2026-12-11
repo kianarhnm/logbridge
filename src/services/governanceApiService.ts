@@ -128,6 +128,83 @@ export interface AuthorizationAuditLogDto {
   created_at: string;
 }
 
+export interface OrganizationUsageSummaryDto {
+  generated_at: string;
+  window_days: number;
+  organization: {
+    id: string;
+    slug: string;
+    name: string;
+    status: string;
+    is_operational: boolean;
+  };
+  workspace: {
+    active_members: number;
+    suspended_members: number;
+    pending_invitations: number;
+    departments: number;
+    teams: number;
+    custom_roles: number;
+  };
+  infrastructure: {
+    active_services: number;
+    archived_services: number;
+    total_environments: number;
+    restricted_environments: number;
+    active_monitoring_modules: number;
+    active_service_dependencies: number;
+    active_integrations: number;
+    failing_integrations: number;
+    active_ingestion_credentials: number;
+  };
+  telemetry_volume: {
+    raw_records_24h: number;
+    raw_records_window: number;
+    processed_records_window: number;
+    duplicate_records_window: number;
+    failed_records_window: number;
+    payload_bytes_24h: number;
+    payload_bytes_window: number;
+    log_events_window: number;
+    metric_series_total: number;
+    metric_points_window: number;
+  };
+  operations: {
+    active_alert_rules: number;
+    alerts_window: number;
+    open_alerts: number;
+    open_incidents: number;
+    resolved_or_closed_incidents_window: number;
+    active_slos: number;
+  };
+  collaboration_and_knowledge: {
+    active_collaborations: number;
+    completed_collaborations_window: number;
+    active_expert_grants: number;
+    overdue_expert_grants: number;
+    approved_evidence_shares_window: number;
+    published_knowledge_articles: number;
+    public_knowledge_articles: number;
+  };
+  governance_and_audit: {
+    active_service_access_grants: number;
+    active_environment_access_grants: number;
+    active_support_sessions: number;
+    audit_access_granted: boolean;
+    audit_events_24h: number | null;
+    denied_events_24h: number | null;
+    denied_events_window: number | null;
+    recent_denied_actions: Array<{
+      id: string;
+      action: string;
+      target_type: string;
+      outcome: string;
+      correlation_id: string;
+      created_at: string;
+    }>;
+  };
+}
+
 export class GovernanceApiError extends Error {
   status: number;
   payload: unknown;
@@ -442,11 +519,28 @@ export async function revokeRoleFromMembership(
 
 export async function listAuthorizationAuditLogs(
   orgSlug: string,
-  options: ApiClientOptions = {}
+  options: ApiClientOptions = {},
+  filters?: { outcome?: 'success' | 'denied'; action?: string }
 ): Promise<AuthorizationAuditLogDto[]> {
+  const params = new URLSearchParams();
+  if (filters?.outcome) params.set('outcome', filters.outcome);
+  if (filters?.action?.trim()) params.set('action', filters.action.trim());
+  const qs = params.toString();
   const data = await requestJson<unknown>(
-    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/audit-logs/`,
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/audit-logs/${qs ? `?${qs}` : ''}`,
     options
   );
   return extractResults<AuthorizationAuditLogDto>(data);
+}
+
+export async function getOrganizationUsage(
+  orgSlug: string,
+  windowDays: 7 | 30 | 90 = 30,
+  options: ApiClientOptions = {}
+): Promise<OrganizationUsageSummaryDto> {
+  const data = await requestJson<{ usage: OrganizationUsageSummaryDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/usage/?window_days=${windowDays}`,
+    options
+  );
+  return data.usage;
 }

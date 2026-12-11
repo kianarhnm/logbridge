@@ -51,6 +51,7 @@ import {
   LiveOrgRolesPanel,
   LiveOrgSettingsPanel,
   LiveOrgTeamsPanel,
+  LiveOrgUsageGovernancePanel,
 } from '../../components/governance/LiveOrgGovernancePanels';
 import { Bell, BookOpen, CheckCircle2, Lock, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
 
@@ -1267,59 +1268,89 @@ export const OrgSettingsPage: React.FC = () => {
 export const OrgBillingPage: React.FC = () => {
   const { orgSlug } = useParams<{ orgSlug: string }>();
   const { t, pushToast } = useUiPreferences();
-  const { can } = useAuthSession();
-  const { invoices, updateOrganizationSettings } = usePlatformStore();
+  const { can, apiBearerToken } = useAuthSession();
+  const { organizations, invoices, updateOrganizationSettings } = usePlatformStore();
 
-  const { org } = useResolvedOrg(orgSlug);
+  const { org, isDemoOrg } = useResolvedOrg(orgSlug);
+  const matchesKnownDemoOrg = Boolean(orgSlug && organizations.some((o) => o.slug === orgSlug));
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    !matchesKnownDemoOrg || !isDemoOrg || apiBearerToken.trim() ? 'api' : 'demo'
+  );
   const orgInvoices = invoices.filter((i) => i.organizationId === org.id);
 
   return (
     <div className="space-y-6">
       <PageHeader
-        eyebrow={t('اشتراک و مصرف · قابلیت دمو', 'Subscription & Usage · Demo')}
-        title={t('اشتراک، مصرف و صورتحساب‌ها (دمو)', 'Subscription, Usage & Billing (Demo)')}
-        actions={<StatusBadge label={t('قابلیت دمو / آینده', 'Demo / Planned Capability')} tone="neutral" />}
+        eyebrow="USAGE & GOVERNANCE"
+        title={t('مصرف، سهمیه و حاکمیت سازمان', 'Organization Usage & Governance')}
+        actions={
+          dataSourceMode === 'demo' ? (
+            <StatusBadge label={t('محیط دمو صورتحساب', 'Demo Billing Sandbox')} tone="neutral" />
+          ) : undefined
+        }
       />
-      <DemoNotice
-        text={t(
-          'مدل اشتراک و صورتحساب صرفاً نمایشی است و تغییر طرح فقط دسترسی قابلیت‌های محیط دمو را شبیه‌سازی می‌کند.',
-          'Simulated subscription controls — changing plan tiers updates demo feature entitlements without real payments.'
-        )}
-      />
-      <div className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-xs">
-        <div>
-          <span className="text-[var(--text-muted)]">{t('طرح فعلی سازمان:', 'Active Plan Tier:')}</span>
-          <p className="text-xl font-mono font-extrabold uppercase text-emerald-600 dark:text-emerald-400">{org.planTier}</p>
-        </div>
-        {can('org:manage_billing', org) && (
-          <div className="flex gap-2">
-            {(['starter', 'growth', 'enterprise'] as const).map((tier) => (
-              <button
-                key={tier}
-                type="button"
-                onClick={() => {
-                  updateOrganizationSettings(org.id, { planTier: tier });
-                  pushToast(t(`طرح دمو به ${tier} تغییر یافت.`, `Switched demo tier to ${tier}.`), 'success');
-                }}
-                className={`px-3 py-1.5 rounded-xl border font-bold uppercase cursor-pointer ${
-                  org.planTier === tier ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-[var(--bg-surface)] border-[var(--border-subtle)]'
-                }`}
+      <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+
+      {dataSourceMode === 'api' ? (
+        <LiveOrgUsageGovernancePanel
+          orgSlug={orgSlug || org.slug}
+          onSwitchToDemo={() => setDataSourceMode('demo')}
+        />
+      ) : (
+        <>
+          <DemoNotice
+            text={t(
+              'مدل اشتراک و صورتحساب در این تب صرفاً نمایشی است و تغییر طرح فقط دسترسی قابلیت‌های محیط دمو را شبیه‌سازی می‌کند.',
+              'Simulated subscription controls — changing plan tiers updates demo feature entitlements without real payments.'
+            )}
+          />
+          <div className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-xs">
+            <div>
+              <span className="text-[var(--text-muted)]">{t('طرح فعلی سازمان:', 'Active Plan Tier:')}</span>
+              <p className="text-xl font-mono font-extrabold uppercase text-emerald-600 dark:text-emerald-400">
+                {org.planTier}
+              </p>
+            </div>
+            {can('org:manage_billing', org) && (
+              <div className="flex gap-2">
+                {(['starter', 'growth', 'enterprise'] as const).map((tier) => (
+                  <button
+                    key={tier}
+                    type="button"
+                    onClick={() => {
+                      updateOrganizationSettings(org.id, { planTier: tier });
+                      pushToast(t(`طرح دمو به ${tier} تغییر یافت.`, `Switched demo tier to ${tier}.`), 'success');
+                    }}
+                    className={`px-3 py-1.5 rounded-xl border font-bold uppercase cursor-pointer ${
+                      org.planTier === tier
+                        ? 'bg-emerald-600 text-white border-emerald-600'
+                        : 'bg-[var(--bg-surface)] border-[var(--border-subtle)]'
+                    }`}
+                  >
+                    {tier}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-2 text-xs">
+            {orgInvoices.map((inv) => (
+              <div
+                key={inv.id}
+                className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex justify-between"
               >
-                {tier}
-              </button>
+                <span className="font-mono font-bold">
+                  {inv.period} · {inv.planName}
+                </span>
+                <span className="font-mono text-emerald-600">
+                  {inv.amount} · {inv.status}
+                </span>
+              </div>
             ))}
           </div>
-        )}
-      </div>
-
-      <div className="space-y-2 text-xs">
-        {orgInvoices.map((inv) => (
-          <div key={inv.id} className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex justify-between">
-            <span className="font-mono font-bold">{inv.period} · {inv.planName}</span>
-            <span className="font-mono text-emerald-600">{inv.amount} · {inv.status}</span>
-          </div>
-        ))}
-      </div>
+        </>
+      )}
     </div>
   );
 };

@@ -186,7 +186,7 @@ export const OrganizationLayout: React.FC = () => {
           secondaryTag: demoOnlyTag,
         },
         { to: `${base}/settings`, icon: Settings, label: t('تنظیمات سازمان', 'Settings'), secondaryTag: demoOnlyTag },
-        { to: `${base}/billing`, icon: CreditCard, label: t('اشتراک و مصرف', 'Subscription & Usage'), secondaryTag: t('دمو', 'Demo') },
+        { to: `${base}/billing`, icon: CreditCard, label: t('مصرف و حاکمیت', 'Usage & Governance') },
       ],
     },
   ];

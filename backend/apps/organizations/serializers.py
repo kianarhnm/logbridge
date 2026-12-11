@@ -201,3 +201,97 @@ class TeamMembershipAddSerializer(serializers.Serializer):
     """Input serializer for assigning an OrganizationMembership to a Team."""
 
     membership_id = serializers.UUIDField()
+
+
+class OrganizationUsageHeaderSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    slug = serializers.CharField()
+    name = serializers.CharField()
+    status = serializers.CharField()
+    is_operational = serializers.BooleanField()
+
+
+class OrganizationUsageWorkspaceSerializer(serializers.Serializer):
+    active_members = serializers.IntegerField()
+    suspended_members = serializers.IntegerField()
+    pending_invitations = serializers.IntegerField()
+    departments = serializers.IntegerField()
+    teams = serializers.IntegerField()
+    custom_roles = serializers.IntegerField()
+
+
+class OrganizationUsageInfrastructureSerializer(serializers.Serializer):
+    active_services = serializers.IntegerField()
+    archived_services = serializers.IntegerField()
+    total_environments = serializers.IntegerField()
+    restricted_environments = serializers.IntegerField()
+    active_monitoring_modules = serializers.IntegerField()
+    active_service_dependencies = serializers.IntegerField()
+    active_integrations = serializers.IntegerField()
+    failing_integrations = serializers.IntegerField()
+    active_ingestion_credentials = serializers.IntegerField()
+
+
+class OrganizationUsageTelemetryVolumeSerializer(serializers.Serializer):
+    raw_records_24h = serializers.IntegerField()
+    raw_records_window = serializers.IntegerField()
+    processed_records_window = serializers.IntegerField()
+    duplicate_records_window = serializers.IntegerField()
+    failed_records_window = serializers.IntegerField()
+    payload_bytes_24h = serializers.IntegerField()
+    payload_bytes_window = serializers.IntegerField()
+    log_events_window = serializers.IntegerField()
+    metric_series_total = serializers.IntegerField()
+    metric_points_window = serializers.IntegerField()
+
+
+class OrganizationUsageOperationsSerializer(serializers.Serializer):
+    active_alert_rules = serializers.IntegerField()
+    alerts_window = serializers.IntegerField()
+    open_alerts = serializers.IntegerField()
+    open_incidents = serializers.IntegerField()
+    resolved_or_closed_incidents_window = serializers.IntegerField()
+    active_slos = serializers.IntegerField()
+
+
+class OrganizationUsageCollaborationSerializer(serializers.Serializer):
+    active_collaborations = serializers.IntegerField()
+    completed_collaborations_window = serializers.IntegerField()
+    active_expert_grants = serializers.IntegerField()
+    overdue_expert_grants = serializers.IntegerField()
+    approved_evidence_shares_window = serializers.IntegerField()
+    published_knowledge_articles = serializers.IntegerField()
+    public_knowledge_articles = serializers.IntegerField()
+
+
+class OrganizationUsageRecentDeniedActionSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    action = serializers.CharField()
+    target_type = serializers.CharField()
+    outcome = serializers.CharField()
+    correlation_id = serializers.CharField()
+    created_at = serializers.DateTimeField()
+
+
+class OrganizationUsageGovernanceAuditSerializer(serializers.Serializer):
+    active_service_access_grants = serializers.IntegerField()
+    active_environment_access_grants = serializers.IntegerField()
+    active_support_sessions = serializers.IntegerField()
+    audit_access_granted = serializers.BooleanField()
+    audit_events_24h = serializers.IntegerField(allow_null=True)
+    denied_events_24h = serializers.IntegerField(allow_null=True)
+    denied_events_window = serializers.IntegerField(allow_null=True)
+    recent_denied_actions = OrganizationUsageRecentDeniedActionSerializer(many=True)
+
+
+class OrganizationUsageSummarySerializer(serializers.Serializer):
+    generated_at = serializers.DateTimeField()
+    window_days = serializers.IntegerField()
+    organization = OrganizationUsageHeaderSerializer()
+    workspace = OrganizationUsageWorkspaceSerializer()
+    infrastructure = OrganizationUsageInfrastructureSerializer()
+    telemetry_volume = OrganizationUsageTelemetryVolumeSerializer()
+    operations = OrganizationUsageOperationsSerializer()
+    collaboration_and_knowledge = OrganizationUsageCollaborationSerializer()
+    governance_and_audit = OrganizationUsageGovernanceAuditSerializer()
+
