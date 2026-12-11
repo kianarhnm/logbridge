@@ -13,9 +13,11 @@ from apps.collaboration.models import (
     CollaborationRequest,
     EvidenceShare,
     ExpertProfile,
+    ExpertSkillQualification,
     KnowledgeArticle,
     Skill,
 )
+from apps.rbac.catalog import CanonicalModule
 
 
 class SkillSerializer(serializers.ModelSerializer):
@@ -24,10 +26,45 @@ class SkillSerializer(serializers.ModelSerializer):
         fields = ["id", "name", "slug", "description"]
 
 
+def _serialize_expert_qualifications(obj: ExpertProfile) -> list[dict[str, Any]]:
+    quals = list(obj.skill_qualifications.all())
+    by_slug: dict[str, dict[str, Any]] = {}
+    for q in quals:
+        by_slug[q.skill.slug] = {
+            "id": str(q.id),
+            "skill_id": str(q.skill_id),
+            "skill_name": q.skill.name,
+            "skill_slug": q.skill.slug,
+            "is_verified": bool(q.is_verified),
+            "verified_at": q.verified_at.isoformat() if q.verified_at else None,
+            "verification_note": q.verification_note,
+            "years_experience": int(q.years_experience or 0),
+            "proficiency_level": q.proficiency_level,
+        }
+    for skill in obj.skills.all():
+        if skill.slug not in by_slug:
+            by_slug[skill.slug] = {
+                "id": None,
+                "skill_id": str(skill.id),
+                "skill_name": skill.name,
+                "skill_slug": skill.slug,
+                "is_verified": False,
+                "verified_at": None,
+                "verification_note": "",
+                "years_experience": 0,
+                "proficiency_level": ExpertSkillQualification.ProficiencyLevel.PROFICIENT,
+            }
+    items = list(by_slug.values())
+    items.sort(key=lambda item: (0 if item["is_verified"] else 1, -item["years_experience"], item["skill_name"]))
+    return items
+
+
 class ExpertDiscoverySerializer(serializers.ModelSerializer):
     """Non-PII expert summary exposed to authorized organization discovery queries."""
 
     skills = SkillSerializer(many=True, read_only=True)
+    skill_qualifications = serializers.SerializerMethodField()
+    verified_skill_count = serializers.SerializerMethodField()
     expert_handle = serializers.SerializerMethodField()
 
     class Meta:
@@ -38,7 +75,12 @@ class ExpertDiscoverySerializer(serializers.ModelSerializer):
             "headline",
             "professional_summary",
             "availability_status",
+            "years_of_experience",
+            "specialty_modules",
+            "service_domains",
             "skills",
+            "skill_qualifications",
+            "verified_skill_count",
             "is_collaboration_permitted",
         ]
 
@@ -46,11 +88,18 @@ class ExpertDiscoverySerializer(serializers.ModelSerializer):
         local = (obj.user.email or "expert").split("@")[0]
         return f"@{local}"
 
+    def get_skill_qualifications(self, obj: ExpertProfile) -> list[dict[str, Any]]:
+        return _serialize_expert_qualifications(obj)
+
+    def get_verified_skill_count(self, obj: ExpertProfile) -> int:
+        return sum(1 for item in _serialize_expert_qualifications(obj) if item["is_verified"])
+
 
 class ExpertOwnProfileSerializer(serializers.ModelSerializer):
     """Self-service profile serializer for the authenticated external expert."""
 
     skills = SkillSerializer(many=True, read_only=True)
+    skill_qualifications = serializers.SerializerMethodField()
     email = serializers.EmailField(source="user.email", read_only=True)
     is_eligible_for_collaboration = serializers.BooleanField(read_only=True)
 
@@ -62,13 +111,31 @@ class ExpertOwnProfileSerializer(serializers.ModelSerializer):
             "headline",
             "professional_summary",
             "availability_status",
+            "years_of_experience",
+            "specialty_modules",
+            "service_domains",
             "skills",
+            "skill_qualifications",
             "is_active",
             "is_collaboration_permitted",
             "is_eligible_for_collaboration",
             "created_at",
             "updated_at",
         ]
+
+    def get_skill_qualifications(self, obj: ExpertProfile) -> list[dict[str, Any]]:
+        return _serialize_expert_qualifications(obj)
+
+
+class ExpertSkillQualificationWriteSerializer(serializers.Serializer):
+    slug = serializers.CharField(max_length=80)
+    name = serializers.CharField(max_length=80, required=False, allow_blank=True)
+    years_experience = serializers.IntegerField(min_value=0, max_value=60, required=False, default=0)
+    proficiency_level = serializers.ChoiceField(
+        choices=ExpertSkillQualification.ProficiencyLevel.choices,
+        required=False,
+        default=ExpertSkillQualification.ProficiencyLevel.PROFICIENT,
+    )
 
 
 class ExpertProfileWriteSerializer(serializers.Serializer):
@@ -78,8 +145,21 @@ class ExpertProfileWriteSerializer(serializers.Serializer):
         choices=ExpertProfile.AvailabilityStatus.choices,
         required=False,
     )
+    years_of_experience = serializers.IntegerField(min_value=0, max_value=60, required=False)
+    specialty_modules = serializers.ListField(
+        child=serializers.ChoiceField(choices=CanonicalModule.choices),
+        required=False,
+    )
+    service_domains = serializers.ListField(
+        child=serializers.CharField(max_length=64),
+        required=False,
+    )
     skill_slugs = serializers.ListField(
         child=serializers.CharField(max_length=80),
+        required=False,
+    )
+    skill_qualifications = serializers.ListField(
+        child=ExpertSkillQualificationWriteSerializer(),
         required=False,
     )
 
@@ -174,6 +254,9 @@ class CollaborationRequestOrgSerializer(serializers.ModelSerializer):
             "is_open_marketplace",
             "published_to_marketplace_at",
             "budget_summary",
+            "minimum_experience_years",
+            "require_verified_skills",
+            "required_technologies",
             "status",
             "required_skills",
             "selected_expert",
@@ -250,6 +333,9 @@ class ExpertCollaborationSerializer(serializers.ModelSerializer):
             "is_open_marketplace",
             "published_to_marketplace_at",
             "budget_summary",
+            "minimum_experience_years",
+            "require_verified_skills",
+            "required_technologies",
             "status",
             "required_skills",
             "invited_at",
@@ -311,6 +397,18 @@ class CollaborationCreateSerializer(serializers.Serializer):
         required=False,
         default=list,
     )
+    required_technologies = serializers.ListField(
+        child=serializers.CharField(max_length=64),
+        required=False,
+        default=list,
+    )
+    minimum_experience_years = serializers.IntegerField(
+        required=False,
+        default=0,
+        min_value=0,
+        max_value=60,
+    )
+    require_verified_skills = serializers.BooleanField(required=False, default=False)
     selected_expert_id = serializers.UUIDField(required=False, allow_null=True)
     send_invite = serializers.BooleanField(required=False, default=False)
     invitation_expires_hours = serializers.IntegerField(
@@ -319,6 +417,66 @@ class CollaborationCreateSerializer(serializers.Serializer):
         min_value=1,
         max_value=168,
     )
+
+
+class ExpertMatchCriteriaSerializer(serializers.Serializer):
+    required_skill_slugs = serializers.ListField(
+        child=serializers.CharField(max_length=80),
+        required=False,
+    )
+    required_technologies = serializers.ListField(
+        child=serializers.CharField(max_length=64),
+        required=False,
+    )
+    minimum_experience_years = serializers.IntegerField(
+        min_value=0,
+        max_value=60,
+        required=False,
+    )
+    require_verified_skills = serializers.BooleanField(required=False)
+    availability_status = serializers.ChoiceField(
+        choices=ExpertProfile.AvailabilityStatus.choices,
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+    )
+    include_unavailable = serializers.BooleanField(required=False, default=False)
+    include_weak = serializers.BooleanField(required=False, default=False)
+    limit = serializers.IntegerField(min_value=1, max_value=50, required=False, default=25)
+
+
+def serialize_expert_match_response(match_payload: dict[str, Any]) -> dict[str, Any]:
+    serialized_results: list[dict[str, Any]] = []
+    for item in match_payload.get("results", []):
+        expert_obj = item["expert_obj"]
+        serialized_results.append(
+            {
+                "expert": ExpertDiscoverySerializer(expert_obj).data,
+                "match_score": item["match_score"],
+                "recommendation_tier": item["recommendation_tier"],
+                "is_selectable": item["is_selectable"],
+                "meets_org_requirements": item["meets_org_requirements"],
+                "score_breakdown": item["score_breakdown"],
+                "matched_verified_skills": item["matched_verified_skills"],
+                "matched_unverified_skills": item["matched_unverified_skills"],
+                "missing_skills": item["missing_skills"],
+                "missing_or_unverified_qualifications": item["missing_or_unverified_qualifications"],
+                "unmet_requirements": item["unmet_requirements"],
+                "reasons": item["reasons"],
+                "warnings": item["warnings"],
+                "completed_collaborations_count": item["completed_collaborations_count"],
+            }
+        )
+    return {
+        "incident_id": match_payload["incident_id"],
+        "collaboration_request_id": match_payload["collaboration_request_id"],
+        "has_matches": match_payload["has_matches"],
+        "total_candidates_evaluated": match_payload["total_candidates_evaluated"],
+        "auto_access_granted": match_payload["auto_access_granted"],
+        "no_match_reason": match_payload["no_match_reason"],
+        "criteria_summary": match_payload["criteria_summary"],
+        "results": serialized_results,
+    }
 
 
 class CollaborationInviteSerializer(serializers.Serializer):

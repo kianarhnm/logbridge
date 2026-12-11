@@ -43,13 +43,30 @@ export interface SkillDto {
   description: string;
 }
 
+export interface ExpertSkillQualificationDto {
+  id: string | null;
+  skill_id: string;
+  skill_name: string;
+  skill_slug: string;
+  is_verified: boolean;
+  verified_at: string | null;
+  verification_note: string;
+  years_experience: number;
+  proficiency_level: 'foundational' | 'proficient' | 'specialist' | 'principal';
+}
+
 export interface ExpertDiscoveryDto {
   id: string;
   expert_handle: string;
   headline: string;
   professional_summary: string;
   availability_status: ExpertAvailabilityStatus;
+  years_of_experience?: number;
+  specialty_modules?: string[];
+  service_domains?: string[];
   skills: SkillDto[];
+  skill_qualifications?: ExpertSkillQualificationDto[];
+  verified_skill_count?: number;
   is_collaboration_permitted: boolean;
 }
 
@@ -59,12 +76,85 @@ export interface ExpertOwnProfileDto {
   headline: string;
   professional_summary: string;
   availability_status: ExpertAvailabilityStatus;
+  years_of_experience?: number;
+  specialty_modules?: string[];
+  service_domains?: string[];
   skills: SkillDto[];
+  skill_qualifications?: ExpertSkillQualificationDto[];
   is_active: boolean;
   is_collaboration_permitted: boolean;
   is_eligible_for_collaboration: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export interface ExpertMatchScoreBreakdownDto {
+  skills: number;
+  category: number;
+  service_context: number;
+  experience: number;
+  availability: number;
+}
+
+export interface MissingOrUnverifiedQualificationDto {
+  skill_slug: string;
+  status: 'missing' | 'unverified';
+  detail: string;
+}
+
+export interface ExpertMatchRecommendationDto {
+  expert: ExpertDiscoveryDto;
+  match_score: number;
+  recommendation_tier: 'strong_match' | 'partial_match' | 'low_match' | 'ineligible' | 'unavailable';
+  is_selectable: boolean;
+  meets_org_requirements: boolean;
+  score_breakdown: ExpertMatchScoreBreakdownDto;
+  matched_verified_skills: string[];
+  matched_unverified_skills: string[];
+  missing_skills: string[];
+  missing_or_unverified_qualifications: MissingOrUnverifiedQualificationDto[];
+  unmet_requirements: string[];
+  reasons: string[];
+  warnings: string[];
+  completed_collaborations_count: number;
+}
+
+export interface ExpertMatchCriteriaPayload {
+  required_skill_slugs?: string[];
+  required_technologies?: string[];
+  minimum_experience_years?: number;
+  require_verified_skills?: boolean;
+  availability_status?: ExpertAvailabilityStatus | '';
+  include_unavailable?: boolean;
+  include_weak?: boolean;
+  limit?: number;
+}
+
+export interface ExpertMatchResponseDto {
+  incident_id: string;
+  collaboration_request_id: string | null;
+  has_matches: boolean;
+  total_candidates_evaluated: number;
+  auto_access_granted: boolean;
+  no_match_reason: string;
+  criteria_summary: {
+    monitoring_module: string;
+    affected_service: {
+      id: string;
+      slug: string;
+      name: string;
+      service_type: string;
+      criticality: string;
+    };
+    upstream_services: Array<{ id: string; slug: string; name: string; service_type: string; dependency_type: string }>;
+    downstream_services: Array<{ id: string; slug: string; name: string; service_type: string; dependency_type: string }>;
+    rca_suspect_service: { id: string; slug: string; name: string; service_type: string } | null;
+    required_skills: string[];
+    minimum_experience_years: number;
+    require_verified_skills: boolean;
+    availability_filter: string | null;
+  };
+  results: ExpertMatchRecommendationDto[];
 }
 
 export interface CollaborationAccessGrantDto {
@@ -138,6 +228,9 @@ export interface CollaborationRequestOrgDto {
   is_open_marketplace?: boolean;
   published_to_marketplace_at?: string | null;
   budget_summary?: string;
+  minimum_experience_years?: number;
+  require_verified_skills?: boolean;
+  required_technologies?: string[];
   status: CollaborationRequestStatus;
   required_skills: SkillDto[];
   selected_expert: ExpertDiscoveryDto | null;
@@ -179,6 +272,9 @@ export interface ExpertCollaborationDto {
   is_open_marketplace?: boolean;
   published_to_marketplace_at?: string | null;
   budget_summary?: string;
+  minimum_experience_years?: number;
+  require_verified_skills?: boolean;
+  required_technologies?: string[];
   status: CollaborationRequestStatus;
   required_skills: SkillDto[];
   invited_at: string | null;
@@ -369,6 +465,38 @@ export async function discoverOrganizationExperts(
   return extractResults<ExpertDiscoveryDto>(data);
 }
 
+export async function matchExpertsForIncident(
+  orgSlug: string,
+  incidentId: string,
+  criteria: ExpertMatchCriteriaPayload = {},
+  options: IncidentClientOptions = {}
+): Promise<ExpertMatchResponseDto> {
+  return requestJson<ExpertMatchResponseDto>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/match-experts/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify(criteria),
+    }
+  );
+}
+
+export async function matchExpertsForCollaboration(
+  orgSlug: string,
+  collabId: string,
+  criteria: ExpertMatchCriteriaPayload = {},
+  options: IncidentClientOptions = {}
+): Promise<ExpertMatchResponseDto> {
+  return requestJson<ExpertMatchResponseDto>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/collaborations/${encodeURIComponent(collabId)}/match-experts/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify(criteria),
+    }
+  );
+}
+
 export async function listOrganizationCollaborations(
   orgSlug: string,
   filters: { incident_id?: string; status?: string } = {},
@@ -389,6 +517,9 @@ export async function createOrganizationCollaboration(
     title: string;
     problem_description: string;
     required_skill_slugs?: string[];
+    required_technologies?: string[];
+    minimum_experience_years?: number;
+    require_verified_skills?: boolean;
     selected_expert_id?: string | null;
     send_invite?: boolean;
     invitation_expires_hours?: number;
@@ -713,7 +844,16 @@ export async function saveOwnExpertProfile(
     headline?: string;
     professional_summary?: string;
     availability_status?: ExpertAvailabilityStatus;
+    years_of_experience?: number;
+    specialty_modules?: string[];
+    service_domains?: string[];
     skill_slugs?: string[];
+    skill_qualifications?: Array<{
+      slug: string;
+      name?: string;
+      years_experience?: number;
+      proficiency_level?: 'foundational' | 'proficient' | 'specialist' | 'principal';
+    }>;
   },
   options: IncidentClientOptions = {},
   method: 'POST' | 'PATCH' = 'POST'

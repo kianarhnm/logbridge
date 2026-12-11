@@ -10,6 +10,7 @@ from apps.collaboration.models import (
     CollaborationRequest,
     EvidenceShare,
     ExpertProfile,
+    ExpertSkillQualification,
     KnowledgeArticle,
     Skill,
 )
@@ -26,6 +27,7 @@ class ExpertProfileAdmin(admin.ModelAdmin):
     list_display = (
         "user",
         "headline",
+        "years_of_experience",
         "availability_status",
         "is_active",
         "is_collaboration_permitted",
@@ -33,6 +35,21 @@ class ExpertProfileAdmin(admin.ModelAdmin):
     )
     list_filter = ("availability_status", "is_active", "is_collaboration_permitted")
     search_fields = ("user__email", "headline")
+
+
+@admin.register(ExpertSkillQualification)
+class ExpertSkillQualificationAdmin(admin.ModelAdmin):
+    list_display = (
+        "expert",
+        "skill",
+        "is_verified",
+        "proficiency_level",
+        "years_experience",
+        "verified_at",
+    )
+    list_filter = ("is_verified", "proficiency_level")
+    search_fields = ("expert__user__email", "skill__slug", "skill__name")
+
 
 
 @admin.register(CollaborationRequest)

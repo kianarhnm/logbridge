@@ -111,6 +111,9 @@ export const LiveExpertWorkspacePanel: React.FC<LiveExpertWorkspacePanelProps> =
   const [headline, setHeadline] = useState<string>('');
   const [summary, setSummary] = useState<string>('');
   const [availability, setAvailability] = useState<ExpertAvailabilityStatus>('available');
+  const [yearsOfExperience, setYearsOfExperience] = useState<number>(0);
+  const [specialtyModulesCsv, setSpecialtyModulesCsv] = useState<string>('software, database');
+  const [serviceDomainsCsv, setServiceDomainsCsv] = useState<string>('postgresql, kubernetes');
   const [skillSlugsCsv, setSkillSlugsCsv] = useState<string>('opentelemetry, postgresql');
 
   // Invitation rejection reason
@@ -183,6 +186,9 @@ export const LiveExpertWorkspacePanel: React.FC<LiveExpertWorkspacePanelProps> =
         setHeadline(profRes.value.headline);
         setSummary(profRes.value.professional_summary || '');
         setAvailability(profRes.value.availability_status);
+        setYearsOfExperience(Number(profRes.value.years_of_experience || 0));
+        setSpecialtyModulesCsv((profRes.value.specialty_modules || []).join(', '));
+        setServiceDomainsCsv((profRes.value.service_domains || []).join(', '));
         setSkillSlugsCsv(profRes.value.skills.map((s) => s.slug).join(', '));
       } else if (
         profRes.reason instanceof CollaborationApiError &&
@@ -260,12 +266,23 @@ export const LiveExpertWorkspacePanel: React.FC<LiveExpertWorkspacePanelProps> =
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
+    const modules = specialtyModulesCsv
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const domains = serviceDomainsCsv
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
     await runAction(async () => {
       const saved = await saveOwnExpertProfile(
         {
           headline: headline.trim(),
           professional_summary: summary.trim(),
           availability_status: availability,
+          years_of_experience: Math.max(0, Math.min(60, Number(yearsOfExperience) || 0)),
+          specialty_modules: modules,
+          service_domains: domains,
           skill_slugs: slugs,
         },
         clientOptions,
@@ -460,13 +477,45 @@ export const LiveExpertWorkspacePanel: React.FC<LiveExpertWorkspacePanelProps> =
                 <option value="unavailable">unavailable</option>
               </select>
             </label>
-            <label className="space-y-1 block md:col-span-3">
+            <label className="space-y-1 block md:col-span-2">
               <span className="font-bold">{t('اسلاگ مهارت‌ها (با کاما)', 'Skill Slugs (comma-separated)')}</span>
               <input
                 aria-label={t('اسلاگ مهارت‌ها', 'Expert skill slugs')}
                 value={skillSlugsCsv}
                 onChange={(e) => setSkillSlugsCsv(e.target.value)}
                 placeholder="opentelemetry, postgresql, latency"
+                className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono"
+              />
+            </label>
+            <label className="space-y-1 block">
+              <span className="font-bold">{t('سابقه تخصصی (سال)', 'Experience (Years)')}</span>
+              <input
+                type="number"
+                min={0}
+                max={60}
+                aria-label={t('سابقه تخصصی', 'Expert years of experience')}
+                value={yearsOfExperience}
+                onChange={(e) => setYearsOfExperience(Math.max(0, Math.min(60, Number(e.target.value) || 0)))}
+                className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono"
+              />
+            </label>
+            <label className="space-y-1 block md:col-span-2">
+              <span className="font-bold">{t('حوزه‌های تخصصی ماژول (با کاما)', 'Specialty Modules (comma-separated)')}</span>
+              <input
+                aria-label={t('ماژول‌های تخصصی', 'Specialty modules')}
+                value={specialtyModulesCsv}
+                onChange={(e) => setSpecialtyModulesCsv(e.target.value)}
+                placeholder="software, database, infrastructure"
+                className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono"
+              />
+            </label>
+            <label className="space-y-1 block">
+              <span className="font-bold">{t('دامنه سرویس / فناوری‌ها', 'Service Domains')}</span>
+              <input
+                aria-label={t('دامنه‌های سرویس', 'Service domains')}
+                value={serviceDomainsCsv}
+                onChange={(e) => setServiceDomainsCsv(e.target.value)}
+                placeholder="postgresql, order-api, kubernetes"
                 className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono"
               />
             </label>
@@ -480,6 +529,27 @@ export const LiveExpertWorkspacePanel: React.FC<LiveExpertWorkspacePanelProps> =
                 className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
               />
             </label>
+            {profile?.skill_qualifications && profile.skill_qualifications.length > 0 && (
+              <div className="md:col-span-3 space-y-1">
+                <span className="font-bold text-[11px] text-[var(--text-muted)] block">
+                  {t('وضعیت تایید مهارت‌ها (تایید صرفاً توسط مدیر پلتفرم)', 'Skill Verification Status (Platform Admin Verified Only)')}
+                </span>
+                <div className="flex flex-wrap gap-1.5 font-mono text-[10px]">
+                  {profile.skill_qualifications.map((sq) => (
+                    <span
+                      key={sq.skill_slug}
+                      className={`px-2 py-0.5 rounded border ${
+                        sq.is_verified
+                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                          : 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                      }`}
+                    >
+                      {sq.skill_slug} · {sq.is_verified ? 'VERIFIED' : 'UNVERIFIED (self-declared)'}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
           <button
             type="submit"

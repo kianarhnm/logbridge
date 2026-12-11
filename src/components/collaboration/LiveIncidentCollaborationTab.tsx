@@ -27,7 +27,9 @@ import {
   EvidenceCategory,
   EvidencePreviewDto,
   EvidenceShareSummaryDto,
+  ExpertAvailabilityStatus,
   ExpertDiscoveryDto,
+  ExpertMatchResponseDto,
   KnowledgeArticleOrgDto,
   KnowledgeArticleVisibility,
   acceptCollaborationProposal,
@@ -46,6 +48,8 @@ import {
   listOrganizationCollaborations,
   listOrgCollaborationMessages,
   listOrgKnowledgeArticles,
+  matchExpertsForCollaboration,
+  matchExpertsForIncident,
   postOrgCollaborationMessage,
   previewCollaborationEvidence,
   publishCollaborationToMarketplace,
@@ -118,6 +122,7 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
   const selectedCollabIdRef = useRef<string>('');
   selectedCollabIdRef.current = selectedCollabId;
   const [experts, setExperts] = useState<ExpertDiscoveryDto[]>([]);
+  const [matchReport, setMatchReport] = useState<ExpertMatchResponseDto | null>(null);
   const [evidenceShares, setEvidenceShares] = useState<EvidenceShareSummaryDto[]>([]);
   const [evidencePreview, setEvidencePreview] = useState<EvidencePreviewDto | null>(null);
   const [proposals, setProposals] = useState<CollaborationProposalOrgDto[]>([]);
@@ -138,11 +143,16 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
     incident.description || `Sanitized investigation support for ${incident.service_name}.`
   );
   const [newSkillSlugs, setNewSkillSlugs] = useState<string>('opentelemetry, postgresql');
+  const [newRequiredTechs, setNewRequiredTechs] = useState<string>('');
+  const [newMinExpYears, setNewMinExpYears] = useState<number>(0);
+  const [newRequireVerified, setNewRequireVerified] = useState<boolean>(false);
   const [showCreateForm, setShowCreateForm] = useState<boolean>(false);
 
-  // Expert discovery filter
+  // Expert matching & discovery filters
   const [skillFilter, setSkillFilter] = useState<string>('');
-  const [availabilityFilter, setAvailabilityFilter] = useState<string>('available');
+  const [availabilityFilter, setAvailabilityFilter] = useState<string>('');
+  const [minExpFilter, setMinExpFilter] = useState<number>(0);
+  const [requireVerifiedFilter, setRequireVerifiedFilter] = useState<boolean>(false);
 
   // Evidence category toggles
   const [selectedCategories, setSelectedCategories] = useState<EvidenceCategory[]>([
@@ -173,11 +183,12 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
 
   const loadCollabDetails = useCallback(
     async (collabId: string) => {
-      const [detailRes, sharesRes, msgsRes, propsRes] = await Promise.allSettled([
+      const [detailRes, sharesRes, msgsRes, propsRes, matchRes] = await Promise.allSettled([
         getOrganizationCollaboration(orgSlug, collabId, clientOptions),
         listCollaborationEvidenceShares(orgSlug, collabId, clientOptions),
         listOrgCollaborationMessages(orgSlug, collabId, clientOptions),
         listCollaborationProposals(orgSlug, collabId, clientOptions),
+        matchExpertsForCollaboration(orgSlug, collabId, {}, clientOptions),
       ]);
       if (detailRes.status === 'fulfilled') {
         setCollabs((prev) =>
@@ -195,6 +206,14 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
       } else {
         setProposals([]);
       }
+      if (
+        matchRes.status === 'fulfilled' &&
+        matchRes.value &&
+        typeof matchRes.value.has_matches === 'boolean' &&
+        Array.isArray(matchRes.value.results)
+      ) {
+        setMatchReport(matchRes.value);
+      }
     },
     [orgSlug, clientOptions]
   );
@@ -203,7 +222,7 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
     setLoading(true);
     setErrorMsg(null);
     try {
-      const [colListRes, expRes, kbRes] = await Promise.allSettled([
+      const [colListRes, expRes, kbRes, matchRes] = await Promise.allSettled([
         listOrganizationCollaborations(
           orgSlug,
           { incident_id: incident.id },
@@ -217,6 +236,12 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
         listOrgKnowledgeArticles(
           orgSlug,
           { source_incident_id: incident.id },
+          clientOptions
+        ),
+        matchExpertsForIncident(
+          orgSlug,
+          incident.id,
+          {},
           clientOptions
         ),
       ]);
@@ -245,6 +270,14 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
 
       if (expRes.status === 'fulfilled') {
         setExperts(expRes.value);
+      }
+      if (
+        matchRes.status === 'fulfilled' &&
+        matchRes.value &&
+        typeof matchRes.value.has_matches === 'boolean' &&
+        Array.isArray(matchRes.value.results)
+      ) {
+        setMatchReport(matchRes.value);
       }
       if (kbRes.status === 'fulfilled') {
         setKbArticles(kbRes.value);
@@ -304,6 +337,10 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
+    const techList = newRequiredTechs
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
     await runAction(async () => {
       const created = await createOrganizationCollaboration(
         orgSlug,
@@ -312,6 +349,9 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
           title: newTitle.trim(),
           problem_description: newProblemDesc.trim(),
           required_skill_slugs: skillList,
+          required_technologies: techList,
+          minimum_experience_years: Number(newMinExpYears) || 0,
+          require_verified_skills: newRequireVerified,
         },
         clientOptions
       );
@@ -326,17 +366,42 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
   const handleSearchExperts = async (e: React.FormEvent) => {
     e.preventDefault();
     await runAction(async () => {
-      const found = await discoverOrganizationExperts(
-        orgSlug,
-        {
-          incident_id: incident.id,
-          skills: skillFilter.trim() || undefined,
-          availability_status: availabilityFilter || undefined,
-        },
-        clientOptions
-      );
-      setExperts(found);
-    }, t('فهرست متخصصان واجد شرایط به‌روزرسانی شد.', 'Eligible expert directory refreshed.'));
+      const parsedSkills = skillFilter
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const criteria = {
+        required_skill_slugs: parsedSkills.length > 0 ? parsedSkills : undefined,
+        minimum_experience_years: minExpFilter > 0 ? minExpFilter : undefined,
+        require_verified_skills: requireVerifiedFilter ? true : undefined,
+        availability_status: (availabilityFilter || undefined) as ExpertAvailabilityStatus | undefined,
+      };
+      const [matchRes, foundRes] = await Promise.allSettled([
+        activeCollab
+          ? matchExpertsForCollaboration(orgSlug, activeCollab.id, criteria, clientOptions)
+          : matchExpertsForIncident(orgSlug, incident.id, criteria, clientOptions),
+        discoverOrganizationExperts(
+          orgSlug,
+          {
+            incident_id: incident.id,
+            skills: skillFilter.trim() || undefined,
+            availability_status: availabilityFilter || undefined,
+          },
+          clientOptions
+        ),
+      ]);
+      if (
+        matchRes.status === 'fulfilled' &&
+        matchRes.value &&
+        typeof matchRes.value.has_matches === 'boolean' &&
+        Array.isArray(matchRes.value.results)
+      ) {
+        setMatchReport(matchRes.value);
+      }
+      if (foundRes.status === 'fulfilled') {
+        setExperts(foundRes.value);
+      }
+    }, t('پیشنهادهای تطبیق متخصص به‌روزرسانی شد.', 'Expert matching recommendations refreshed.'));
   };
 
   const handleInviteExpert = async (expertId: string) => {
@@ -634,6 +699,38 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
                 className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono"
               />
             </label>
+            <label className="space-y-1 block">
+              <span className="font-bold">{t('فناوری‌ها / سرویس‌های مورد نیاز (اختیاری)', 'Required Technologies / Stack (optional)')}</span>
+              <input
+                aria-label={t('فناوری‌های مورد نیاز', 'Required technologies')}
+                value={newRequiredTechs}
+                onChange={(e) => setNewRequiredTechs(e.target.value)}
+                placeholder="postgresql, kubernetes, envoy"
+                className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono"
+              />
+            </label>
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="space-y-1 block">
+                <span className="font-bold block">{t('حداقل سابقه (سال)', 'Min Experience (Years)')}</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={60}
+                  aria-label={t('حداقل سال سابقه', 'Minimum experience years')}
+                  value={newMinExpYears}
+                  onChange={(e) => setNewMinExpYears(Math.max(0, Number(e.target.value) || 0))}
+                  className="w-28 px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono"
+                />
+              </label>
+              <label className="flex items-center gap-2 pt-5 cursor-pointer font-bold">
+                <input
+                  type="checkbox"
+                  checked={newRequireVerified}
+                  onChange={(e) => setNewRequireVerified(e.target.checked)}
+                />
+                <span>{t('الزام مهارت تاییدشده پلتفرم', 'Require Platform-Verified Skills')}</span>
+              </label>
+            </div>
             <label className="space-y-1 block md:col-span-2">
               <span className="font-bold">{t('شرح مسئله (پالایش خودکار پیش از ثبت)', 'Problem Description (auto-sanitized on save)')}</span>
               <textarea
@@ -709,12 +806,12 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           {/* Left column: Discovery + Sanitized Evidence Gate */}
           <div className="lg:col-span-6 space-y-5">
-            {/* Step 1: Discover & Invite Eligible Experts */}
+            {/* Step 1: Intelligent Expert Matching & Explicit Selection */}
             <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <h4 className="text-sm font-extrabold flex items-center gap-1.5">
                   <UserPlus className="w-4 h-4 text-emerald-600" />
-                  <span>{t('۱. کشف و دعوت متخصص واجد شرایط', '1. Eligible Expert Discovery & Invitation')}</span>
+                  <span>{t('۱. تطبیق هوشمند و دعوت صریح متخصص', '1. Intelligent Expert Matching & Invitation')}</span>
                 </h4>
                 {activeCollab.selected_expert && (
                   <span className="font-mono text-[11px] text-emerald-700 dark:text-emerald-300 font-bold">
@@ -723,34 +820,215 @@ export const LiveIncidentCollaborationTab: React.FC<LiveIncidentCollaborationTab
                 )}
               </div>
 
+              {(activeCollab.status === 'rejected' || activeCollab.status === 'expired') && (
+                <div className="p-3 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300 text-[11px] font-semibold">
+                  {activeCollab.status === 'rejected'
+                    ? t(
+                        `دعوت‌نامه قبلی توسط متخصص رد شد${activeCollab.rejection_reason ? ` (${activeCollab.rejection_reason})` : ''}. می‌توانید متخصص جایگزین دیگری را انتخاب و دعوت کنید.`,
+                        `Previous invitation was rejected${activeCollab.rejection_reason ? ` (${activeCollab.rejection_reason})` : ''}. Select and invite another recommended expert below.`
+                      )
+                    : t(
+                        'مهلت دعوت‌نامه قبلی منقضی شده است. می‌توانید متخصص دیگری را انتخاب و دعوت کنید.',
+                        'Previous invitation expired. Select and invite another recommended expert below.'
+                      )}
+                </div>
+              )}
+
+              <p className="text-[11px] text-[var(--text-secondary)]">
+                {t(
+                  'رتبه‌بندی بر اساس ماژول رخداد، سرویس و وابستگی‌ها، مهارت‌های تاییدشده در برابر خوداظهاری، سابقه و آمادگی واقعی محاسبه می‌شود. انتخاب متخصص دسترسی خودکار ایجاد نمی‌کند.',
+                  'Ranking evaluates incident module, affected services & dependencies, platform-verified vs self-declared skills, experience, and availability. Selection does NOT auto-grant access.'
+                )}
+              </p>
+
               <form onSubmit={handleSearchExperts} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
                 <input
                   aria-label={t('جستجوی مهارت متخصص', 'Filter experts by skill slug')}
                   value={skillFilter}
                   onChange={(e) => setSkillFilter(e.target.value)}
-                  placeholder={t('اسلاگ مهارت (مثال: opentelemetry)', 'Skill slug (e.g. opentelemetry)')}
-                  className="sm:col-span-6 px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono"
+                  placeholder={t('اسلاگ مهارت (مثال: opentelemetry)', 'Skill slugs (e.g. opentelemetry, postgresql)')}
+                  className="sm:col-span-5 px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono"
                 />
                 <select
                   aria-label={t('وضعیت آمادگی متخصص', 'Expert availability filter')}
                   value={availabilityFilter}
                   onChange={(e) => setAvailabilityFilter(e.target.value)}
-                  className="sm:col-span-4 px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
+                  className="sm:col-span-3 px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
                 >
                   <option value="">{t('همه وضعیت‌ها', 'All Availability')}</option>
                   <option value="available">{t('آماده (available)', 'Available')}</option>
                   <option value="busy">{t('مشغول (busy)', 'Busy')}</option>
                 </select>
+                <input
+                  type="number"
+                  min={0}
+                  max={60}
+                  aria-label={t('فیلتر حداقل سابقه', 'Filter min experience years')}
+                  value={minExpFilter}
+                  onChange={(e) => setMinExpFilter(Math.max(0, Number(e.target.value) || 0))}
+                  placeholder="Min yrs"
+                  className="sm:col-span-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono"
+                />
                 <button
                   type="submit"
                   disabled={busy}
                   className="sm:col-span-2 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] font-bold whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  {t('جستجو', 'Search')}
+                  {t('تطبیق', 'Match')}
                 </button>
+                <label className="sm:col-span-12 flex items-center gap-2 text-[11px] font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={requireVerifiedFilter}
+                    onChange={(e) => setRequireVerifiedFilter(e.target.checked)}
+                  />
+                  <span>{t('فقط مهارت‌های تاییدشده را معیار قرار بده', 'Require platform-verified skills')}</span>
+                </label>
               </form>
 
-              {experts.length === 0 ? (
+              {matchReport ? (
+                <div className="space-y-3">
+                  <div className="p-2.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono text-[11px] text-[var(--text-secondary)] flex flex-wrap gap-x-3 gap-y-1">
+                    <span>Category: {matchReport.criteria_summary.monitoring_module}</span>
+                    <span>· Service: {matchReport.criteria_summary.affected_service.slug}</span>
+                    {(matchReport.criteria_summary.upstream_services.length > 0 ||
+                      matchReport.criteria_summary.downstream_services.length > 0) && (
+                      <span>
+                        · Deps:{' '}
+                        {[
+                          ...matchReport.criteria_summary.upstream_services,
+                          ...matchReport.criteria_summary.downstream_services,
+                        ]
+                          .map((d) => d.slug)
+                          .join(', ')}
+                      </span>
+                    )}
+                    {matchReport.criteria_summary.required_skills.length > 0 && (
+                      <span>· Required: {matchReport.criteria_summary.required_skills.join(', ')}</span>
+                    )}
+                  </div>
+
+                  {!matchReport.has_matches || matchReport.results.length === 0 ? (
+                    <div className="p-3.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300 space-y-1">
+                      <p className="font-bold">
+                        {t('هیچ متخصص منطبقی یافت نشد', 'No Matching Experts Found')}
+                      </p>
+                      <p className="text-[11px]">
+                        {matchReport.no_match_reason ||
+                          t(
+                            'هیچ متخصص واجد شرایطی با مهارت‌ها یا الزامات این رخداد مطابقت نداشت.',
+                            'No eligible available experts matched the required skills and incident criteria.'
+                          )}
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[var(--border-subtle)]">
+                      {matchReport.no_match_reason && (
+                        <p className="pb-2 text-[11px] text-amber-700 dark:text-amber-300 font-semibold">
+                          {matchReport.no_match_reason}
+                        </p>
+                      )}
+                      {matchReport.results.map((rec) => {
+                        const exp = rec.expert;
+                        const canInvite =
+                          hasPerm('expert_request.manage') &&
+                          rec.is_selectable &&
+                          (activeCollab.status === 'draft' ||
+                            activeCollab.status === 'requested' ||
+                            activeCollab.status === 'rejected' ||
+                            activeCollab.status === 'expired');
+                        return (
+                          <div key={exp.id} className="py-3 first:pt-0 last:pb-0 space-y-2">
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="space-y-1 min-w-0">
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono">
+                                  <span className="font-bold text-[var(--text-primary)]">
+                                    {exp.expert_handle}
+                                  </span>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-extrabold text-emerald-700 dark:text-emerald-300">
+                                    SCORE {rec.match_score}/100 ({rec.recommendation_tier.replace('_', ' ').toUpperCase()})
+                                  </span>
+                                  <span aria-hidden="true">·</span>
+                                  <span>{exp.availability_status.toUpperCase()}</span>
+                                  {typeof exp.years_of_experience === 'number' && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span>{exp.years_of_experience}y exp</span>
+                                    </>
+                                  )}
+                                  <span>· {rec.completed_collaborations_count} completed</span>
+                                </div>
+                                <p className="font-semibold text-[var(--text-primary)]">{exp.headline}</p>
+                                <p className="text-[11px] font-mono text-[var(--text-muted)]">
+                                  Breakdown: skills {rec.score_breakdown.skills}/35 · category {rec.score_breakdown.category}/20 · service {rec.score_breakdown.service_context}/20 · exp {rec.score_breakdown.experience}/15 · avail {rec.score_breakdown.availability}/10
+                                </p>
+                              </div>
+                              {canInvite && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleInviteExpert(exp.id)}
+                                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                                >
+                                  {activeCollab.status === 'rejected' || activeCollab.status === 'expired'
+                                    ? t('انتخاب و دعوت مجدد', 'Re-select & Invite Expert')
+                                    : t('دعوت متخصص', 'Invite Expert')}
+                                </button>
+                              )}
+                            </div>
+
+                            {/* Skills with verification badges */}
+                            <div className="flex flex-wrap gap-1.5 font-mono text-[10px]">
+                              {(exp.skill_qualifications && exp.skill_qualifications.length > 0
+                                ? exp.skill_qualifications
+                                : exp.skills.map((s) => ({
+                                    skill_slug: s.slug,
+                                    skill_name: s.name,
+                                    is_verified: false,
+                                    years_experience: 0,
+                                  }))
+                              ).map((sq) => (
+                                <span
+                                  key={sq.skill_slug}
+                                  className={`px-2 py-0.5 rounded border ${
+                                    sq.is_verified
+                                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                                      : 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                                  }`}
+                                >
+                                  {sq.skill_slug} · {sq.is_verified ? 'VERIFIED' : 'UNVERIFIED'}
+                                </span>
+                              ))}
+                            </div>
+
+                            {rec.reasons.length > 0 && (
+                              <ul className="space-y-0.5 text-[11px] text-[var(--text-secondary)] list-disc list-inside">
+                                {rec.reasons.map((r, i) => (
+                                  <li key={i}>{r}</li>
+                                ))}
+                              </ul>
+                            )}
+
+                            {(rec.missing_or_unverified_qualifications.length > 0 || rec.warnings.length > 0) && (
+                              <div className="p-2 rounded-lg border border-amber-500/30 bg-amber-500/10 text-[11px] text-amber-800 dark:text-amber-300 space-y-0.5">
+                                {rec.missing_or_unverified_qualifications.map((item, idx) => (
+                                  <p key={idx} className="font-semibold">
+                                    [{item.status.toUpperCase()}] {item.detail}
+                                  </p>
+                                ))}
+                                {rec.warnings.map((w, idx) => (
+                                  <p key={`w-${idx}`}>{w}</p>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              ) : experts.length === 0 ? (
                 <p className="text-[var(--text-muted)]">
                   {t('متخصص تاییدشده‌ای با این فیلتر یافت نشد.', 'No eligible verified experts matched this filter.')}
                 </p>

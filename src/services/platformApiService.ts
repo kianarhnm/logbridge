@@ -175,6 +175,55 @@ export interface PlatformMarketplaceOpsDto {
   updated_at: string;
 }
 
+export interface PlatformObservabilityDto {
+  generated_at: string;
+  database: {
+    status: 'connected' | 'unavailable' | string;
+    ping_latency_ms: number;
+    applied_migrations: number;
+  };
+  http_runtime: {
+    process_started_at: string;
+    window_sample_size: number;
+    total_requests: number;
+    client_error_requests: number;
+    server_error_requests: number;
+    server_error_rate_pct: number;
+    slow_requests: number;
+    avg_latency_ms: number;
+    p95_latency_ms: number;
+    max_latency_ms: number;
+    recent_anomalies: Array<{
+      timestamp: string;
+      method: string;
+      path_group: string;
+      status_code: number;
+      duration_ms: number;
+      correlation_id: string;
+      kind: 'server_error' | 'slow_request' | string;
+    }>;
+  };
+  telemetry_pipeline_24h: {
+    total_records: number;
+    processed_records: number;
+    duplicate_records: number;
+    failed_records: number;
+    retryable_failed_records: number;
+  };
+  integrations: {
+    total: number;
+    active: number;
+    error: number;
+  };
+  access_governance: {
+    active_collaboration_grants: number;
+    overdue_grants_pending_sweep: number;
+    overdue_invitations_pending_sweep: number;
+    overdue_support_sessions_pending_sweep: number;
+    denied_authorization_events_24h: number;
+  };
+}
+
 export class PlatformApiError extends Error {
   status: number;
   payload: unknown;
@@ -233,6 +282,16 @@ export async function getPlatformOverview(
     options
   );
   return data.overview;
+}
+
+export async function getPlatformObservability(
+  options: ApiClientOptions = {}
+): Promise<PlatformObservabilityDto> {
+  const data = await requestJson<{ observability: PlatformObservabilityDto }>(
+    '/api/v1/platform/observability/',
+    options
+  );
+  return data.observability;
 }
 
 export async function listPlatformOrganizations(

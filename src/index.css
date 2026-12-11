@@ -53,6 +53,21 @@
     color: var(--text-primary);
     min-height: 100vh;
     transition: background-color 0.2s ease, color 0.2s ease;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  [dir="rtl"] body {
+    line-height: 1.8;
+  }
+
+  [dir="ltr"] body {
+    line-height: 1.6;
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
   }
 }
 
@@ -79,6 +94,13 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Isolate inline technical LTR tokens inside RTL Persian prose */
+.bidi-tech {
+  unicode-bidi: isolate;
+  direction: ltr;
+  display: inline-block;
+}
+
 @keyframes fadeIn {
   from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: translateY(0); }
@@ -95,4 +117,26 @@
 
 .animate-slideInRight {
   animation: slideInRight 0.22s ease-out forwards;
+}
+
+@keyframes flowDash {
+  from { stroke-dashoffset: 36; }
+  to { stroke-dashoffset: 0; }
+}
+
+.flow-stream-line {
+  stroke-dasharray: 6 12;
+  animation: flowDash 1.8s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .animate-fadeIn,
+  .animate-slideInRight,
+  .flow-stream-line {
+    animation: none !important;
+  }
 }

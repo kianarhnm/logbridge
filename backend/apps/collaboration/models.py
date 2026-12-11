@@ -37,6 +37,50 @@ def _normalize_skill_slug(raw: str) -> str:
     return slugify((raw or "").strip().replace("_", "-"))[:64]
 
 
+def _normalize_token_list(
+    raw_values: Any,
+    *,
+    field_name: str,
+    max_items: int = 25,
+    slug_normalize: bool = True,
+    allowed_values: set[str] | None = None,
+) -> list[str]:
+    if raw_values in (None, ""):
+        return []
+    if not isinstance(raw_values, list):
+        raise ValidationError({field_name: f"{field_name} must be a list of strings."})
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in raw_values:
+        if not isinstance(item, str):
+            raise ValidationError({field_name: f"{field_name} entries must be strings."})
+        val = item.strip()
+        if not val:
+            continue
+        if slug_normalize:
+            val = _normalize_skill_slug(val)
+        else:
+            val = val.lower()[:64]
+        if not val:
+            continue
+        if allowed_values is not None and val not in allowed_values:
+            raise ValidationError({field_name: f"Unsupported value '{val}' in {field_name}."})
+        hits = [
+            h
+            for h in find_unsafe_patterns(val)
+            if h in {"private_key_block", "connection_uri", "bearer_token", "known_api_token", "secret_assignment"}
+        ]
+        if hits:
+            raise ValidationError({field_name: f"Sensitive credential/secret pattern detected ({', '.join(hits)})."})
+        if val not in seen:
+            seen.add(val)
+            normalized.append(val)
+        if len(normalized) > max_items:
+            raise ValidationError({field_name: f"{field_name} cannot exceed {max_items} entries."})
+    return normalized
+
+
+
 class Skill(UUIDTimestampedModel):
     """Minimal normalized technical skill tag for expert discovery and request matching."""
 
@@ -100,6 +144,9 @@ class ExpertProfile(UUIDTimestampedModel):
         default=AvailabilityStatus.AVAILABLE,
         db_index=True,
     )
+    years_of_experience = models.PositiveSmallIntegerField(default=0)
+    specialty_modules = models.JSONField(default=list, blank=True)
+    service_domains = models.JSONField(default=list, blank=True)
     is_active = models.BooleanField(default=True, db_index=True)
     is_collaboration_permitted = models.BooleanField(default=True, db_index=True)
 
@@ -112,6 +159,10 @@ class ExpertProfile(UUIDTimestampedModel):
             models.CheckConstraint(
                 condition=Q(availability_status__in=["available", "busy", "unavailable"]),
                 name="chk_expert_valid_availability",
+            ),
+            models.CheckConstraint(
+                condition=Q(years_of_experience__lte=60),
+                name="chk_expert_years_exp_bounds",
             ),
         ]
 
@@ -135,6 +186,21 @@ class ExpertProfile(UUIDTimestampedModel):
             raise ValidationError(
                 {"availability_status": f"Unsupported availability '{self.availability_status}'."}
             )
+        if self.years_of_experience is None:
+            self.years_of_experience = 0
+        if self.years_of_experience > 60:
+            raise ValidationError({"years_of_experience": "Years of experience cannot exceed 60."})
+        self.specialty_modules = _normalize_token_list(
+            self.specialty_modules,
+            field_name="specialty_modules",
+            slug_normalize=False,
+            allowed_values=set(CanonicalModule.values),
+        )
+        self.service_domains = _normalize_token_list(
+            self.service_domains,
+            field_name="service_domains",
+            slug_normalize=True,
+        )
 
     def save(self, *args: Any, **kwargs: Any) -> None:
         self.clean()
@@ -142,6 +208,97 @@ class ExpertProfile(UUIDTimestampedModel):
 
     def __str__(self) -> str:
         return f"Expert({self.user.email}) [{self.availability_status}]"
+
+
+class ExpertSkillQualification(UUIDTimestampedModel):
+    """Per-skill qualification and platform-controlled verification status for an ExpertProfile."""
+
+    class ProficiencyLevel(models.TextChoices):
+        FOUNDATIONAL = "foundational", "Foundational"
+        PROFICIENT = "proficient", "Proficient"
+        SPECIALIST = "specialist", "Specialist"
+        PRINCIPAL = "principal", "Principal"
+
+    expert = models.ForeignKey(
+        ExpertProfile,
+        on_delete=models.CASCADE,
+        related_name="skill_qualifications",
+    )
+    skill = models.ForeignKey(
+        Skill,
+        on_delete=models.PROTECT,
+        related_name="expert_qualifications",
+    )
+    is_verified = models.BooleanField(default=False, db_index=True)
+    verified_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="verified_expert_skills",
+    )
+    verified_at = models.DateTimeField(null=True, blank=True)
+    verification_note = models.CharField(max_length=240, blank=True, default="")
+    years_experience = models.PositiveSmallIntegerField(default=0)
+    proficiency_level = models.CharField(
+        max_length=24,
+        choices=ProficiencyLevel.choices,
+        default=ProficiencyLevel.PROFICIENT,
+    )
+
+    class Meta:
+        db_table = "collaboration_expert_skill"
+        ordering = ["-is_verified", "-years_experience", "skill__name"]
+        verbose_name = "Expert Skill Qualification"
+        verbose_name_plural = "Expert Skill Qualifications"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["expert", "skill"],
+                name="uniq_expert_skill_qualification",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    proficiency_level__in=[
+                        "foundational",
+                        "proficient",
+                        "specialist",
+                        "principal",
+                    ]
+                ),
+                name="chk_expert_skill_proficiency",
+            ),
+            models.CheckConstraint(
+                condition=Q(years_experience__lte=60),
+                name="chk_expert_skill_years_bounds",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["expert", "is_verified"],
+                name="idx_expert_skill_ver",
+            ),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        if self.years_experience is None:
+            self.years_experience = 0
+        if self.years_experience > 60:
+            raise ValidationError({"years_experience": "Skill years of experience cannot exceed 60."})
+        if self.proficiency_level not in self.ProficiencyLevel.values:
+            raise ValidationError(
+                {"proficiency_level": f"Unsupported proficiency level '{self.proficiency_level}'."}
+            )
+        self.verification_note = (self.verification_note or "").strip()
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        tag = "verified" if self.is_verified else "unverified"
+        return f"ExpertSkill({self.expert_id}:{self.skill_id} [{tag}])"
+
 
 
 class CollaborationRequestQuerySet(models.QuerySet["CollaborationRequest"]):
@@ -220,6 +377,9 @@ class CollaborationRequest(UUIDTimestampedModel):
     is_open_marketplace = models.BooleanField(default=False, db_index=True)
     published_to_marketplace_at = models.DateTimeField(null=True, blank=True)
     budget_summary = models.CharField(max_length=120, blank=True, default="")
+    minimum_experience_years = models.PositiveSmallIntegerField(default=0)
+    require_verified_skills = models.BooleanField(default=False)
+    required_technologies = models.JSONField(default=list, blank=True)
     status = models.CharField(
         max_length=24,
         choices=Status.choices,
@@ -329,6 +489,10 @@ class CollaborationRequest(UUIDTimestampedModel):
                 condition=Q(status__in=["accepted", "active"]),
                 name="uniq_active_collab_per_incident",
             ),
+            models.CheckConstraint(
+                condition=Q(minimum_experience_years__lte=60),
+                name="chk_collab_req_min_exp_bounds",
+            ),
         ]
         indexes = [
             models.Index(
@@ -393,6 +557,17 @@ class CollaborationRequest(UUIDTimestampedModel):
                 {"selected_expert": "An expert must be selected before sending a collaboration invitation."}
             )
         self.budget_summary = (self.budget_summary or "").strip()
+        if self.minimum_experience_years is None:
+            self.minimum_experience_years = 0
+        if self.minimum_experience_years > 60:
+            raise ValidationError(
+                {"minimum_experience_years": "Minimum experience years cannot exceed 60."}
+            )
+        self.required_technologies = _normalize_token_list(
+            self.required_technologies,
+            field_name="required_technologies",
+            slug_normalize=True,
+        )
 
         for field_name, membership, user_id in (
             ("requested_by_membership", self.requested_by_membership, self.requested_by_id),

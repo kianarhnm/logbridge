@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from datetime import timedelta
 from typing import Any
 
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import transaction
+from django.db import DatabaseError, connections, transaction
+from django.db.migrations.recorder import MigrationRecorder
 from django.db.models import Count, Q
 from django.http import Http404
 from django.utils import timezone
@@ -20,8 +22,13 @@ from apps.collaboration.models import (
     CollaborationProposal,
     CollaborationRequest,
     ExpertProfile,
+    ExpertSkillQualification,
+    Skill,
+    _normalize_skill_slug,
 )
+from apps.core.observability import observability_collector
 from apps.incidents.models import Incident
+from apps.integrations.models import ServiceIntegration
 from apps.organizations.models import Organization, OrganizationMembership
 from apps.platform_admin.models import SupportAccessSession
 from apps.rbac.engine import resolve_organization_permission
@@ -32,6 +39,8 @@ from apps.rbac.services import (
     record_authorization_audit,
 )
 from apps.services.models import Environment, Service
+from apps.telemetry.models import RawTelemetryRecord
+from apps.telemetry.services import RETRYABLE_FAILURE_REASON_CODES
 
 
 def _require_platform_admin(actor: User, *, permission_code: str) -> User:
@@ -208,7 +217,7 @@ def list_platform_experts(
     _require_platform_admin(actor, permission_code="platform.organizations.manage")
     qs = (
         ExpertProfile.objects.select_related("user")
-        .prefetch_related("skills")
+        .prefetch_related("skills", "skill_qualifications__skill")
         .order_by("-created_at")
     )
     if permitted_only is not None:
@@ -238,7 +247,7 @@ def moderate_platform_expert(
         expert = (
             ExpertProfile.objects.select_for_update()
             .select_related("user")
-            .prefetch_related("skills")
+            .prefetch_related("skills", "skill_qualifications__skill")
             .filter(pk=expert_id)
             .first()
         )
@@ -272,6 +281,102 @@ def moderate_platform_expert(
             },
         )
         return expert
+
+
+def verify_platform_expert_skills(
+    *,
+    actor: User,
+    expert_id: uuid.UUID,
+    verified_skill_slugs: list[str] | None = None,
+    unverify_skill_slugs: list[str] | None = None,
+    verification_note: str = "",
+    correlation_id: str = "",
+) -> ExpertProfile:
+    """Platform-admin verification or revocation of specific skills on an ExpertProfile."""
+    _require_platform_admin(actor, permission_code="platform.organizations.manage")
+    norm_verify = [
+        s for s in (_normalize_skill_slug(str(x)) for x in (verified_skill_slugs or [])) if s
+    ]
+    norm_unverify = [
+        s for s in (_normalize_skill_slug(str(x)) for x in (unverify_skill_slugs or [])) if s
+    ]
+    if not norm_verify and not norm_unverify:
+        raise ValidationError(
+            {"verified_skill_slugs": ["Provide at least one skill slug to verify or unverify."]}
+        )
+
+    clean_note = (verification_note or "").strip()[:240]
+    with transaction.atomic():
+        expert = (
+            ExpertProfile.objects.select_for_update()
+            .select_related("user")
+            .prefetch_related("skills", "skill_qualifications__skill")
+            .filter(pk=expert_id)
+            .first()
+        )
+        if expert is None:
+            raise Http404("Expert profile not found.")
+
+        now = timezone.now()
+        skills_by_slug = {
+            s.slug: s
+            for s in Skill.objects.filter(slug__in=list(set(norm_verify + norm_unverify)))
+        }
+
+        missing = [slug for slug in norm_verify + norm_unverify if slug not in skills_by_slug]
+        if missing:
+            raise ValidationError(
+                {"verified_skill_slugs": [f"Unknown skill slug(s): {', '.join(missing)}."]}
+            )
+
+        for slug in norm_verify:
+            skill = skills_by_slug[slug]
+            expert.skills.add(skill)
+            qual, _ = ExpertSkillQualification.objects.get_or_create(
+                expert=expert,
+                skill=skill,
+                defaults={"is_verified": True},
+            )
+            qual.is_verified = True
+            qual.verified_by = actor
+            qual.verified_at = now
+            if clean_note:
+                qual.verification_note = clean_note
+            qual.full_clean()
+            qual.save()
+
+        for slug in norm_unverify:
+            if slug in norm_verify:
+                continue
+            skill = skills_by_slug[slug]
+            qual = ExpertSkillQualification.objects.filter(expert=expert, skill=skill).first()
+            if qual is not None:
+                qual.is_verified = False
+                qual.verified_by = None
+                qual.verified_at = None
+                qual.verification_note = clean_note
+                qual.full_clean()
+                qual.save()
+
+        record_authorization_audit(
+            organization=None,
+            actor=actor,
+            action="platform.expert_skills_verified",
+            target_type="expert_profile",
+            target_id=expert.id,
+            correlation_id=correlation_id,
+            metadata={
+                "user_email": expert.user.email,
+                "verified_skill_slugs": norm_verify,
+                "unverify_skill_slugs": norm_unverify,
+                "verification_note": clean_note,
+            },
+        )
+        return (
+            ExpertProfile.objects.select_related("user")
+            .prefetch_related("skills", "skill_qualifications__skill")
+            .get(pk=expert.pk)
+        )
 
 
 def list_platform_audit_logs(
@@ -330,6 +435,26 @@ def _sync_expired_support_sessions(
     if session_id is not None:
         qs = qs.filter(pk=session_id)
     return qs.update(status=SupportAccessSession.Status.EXPIRED, updated_at=now)
+
+
+def expire_stale_support_sessions(
+    *,
+    now: Any = None,
+    dry_run: bool = False,
+) -> int:
+    """Expire overdue active/approved SupportAccessSession rows idempotently."""
+    cutoff = now or timezone.now()
+    qs = SupportAccessSession.objects.filter(
+        status__in=[
+            SupportAccessSession.Status.APPROVED,
+            SupportAccessSession.Status.ACTIVE,
+        ],
+        expires_at__isnull=False,
+        expires_at__lte=cutoff,
+    )
+    if dry_run:
+        return qs.count()
+    return qs.update(status=SupportAccessSession.Status.EXPIRED, updated_at=cutoff)
 
 
 def list_platform_support_sessions(
@@ -901,3 +1026,103 @@ def revoke_org_support_session(
             metadata={"revoked_at": session.revoked_at.isoformat()},
         )
         return session
+
+
+def get_platform_observability(*, actor: User) -> dict[str, Any]:
+    """Return real tenant-safe platform health, DB probe, API telemetry, and pipeline backlog metrics.
+
+    Restricted strictly to verified Platform Administrators; exposes only aggregate counts
+    and HTTP route-group latencies without customer telemetry payloads or PII.
+    """
+    _require_platform_admin(actor, permission_code="platform.organizations.manage")
+    now = timezone.now()
+    window_24h = now - timedelta(hours=24)
+
+    db_status = "connected"
+    db_latency_ms = 0.0
+    applied_migrations = 0
+    try:
+        t0 = time.perf_counter()
+        with connections["default"].cursor() as cursor:
+            cursor.execute("SELECT 1")
+            cursor.fetchone()
+        db_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        applied_migrations = MigrationRecorder.Migration.objects.count()
+    except DatabaseError:
+        db_status = "unavailable"
+
+    telemetry_24h = RawTelemetryRecord.objects.filter(received_at__gte=window_24h)
+    telemetry_counts = telemetry_24h.aggregate(
+        total=Count("id"),
+        processed=Count("id", filter=Q(processing_status=RawTelemetryRecord.ProcessingStatus.PROCESSED)),
+        duplicate=Count("id", filter=Q(processing_status=RawTelemetryRecord.ProcessingStatus.DUPLICATE)),
+        failed=Count("id", filter=Q(processing_status=RawTelemetryRecord.ProcessingStatus.FAILED)),
+        retryable_failed=Count(
+            "id",
+            filter=Q(
+                processing_status=RawTelemetryRecord.ProcessingStatus.FAILED,
+                failure_reason_code__in=list(RETRYABLE_FAILURE_REASON_CODES),
+            ),
+        ),
+    )
+
+    integration_counts = ServiceIntegration.objects.aggregate(
+        total=Count("id"),
+        active=Count("id", filter=Q(status=ServiceIntegration.Status.ACTIVE)),
+        error=Count("id", filter=Q(status=ServiceIntegration.Status.ERROR)),
+    )
+
+    overdue_grants = CollaborationAccessGrant.objects.filter(
+        status=CollaborationAccessGrant.Status.ACTIVE,
+        expires_at__lte=now,
+    ).count()
+    active_valid_grants = CollaborationAccessGrant.objects.filter(
+        status=CollaborationAccessGrant.Status.ACTIVE,
+        revoked_at__isnull=True,
+        expires_at__gt=now,
+    ).count()
+    overdue_invitations = CollaborationRequest.objects.filter(
+        status=CollaborationRequest.Status.REQUESTED,
+        invitation_expires_at__isnull=False,
+        invitation_expires_at__lte=now,
+    ).count()
+    overdue_support_sessions = SupportAccessSession.objects.filter(
+        status__in=[SupportAccessSession.Status.APPROVED, SupportAccessSession.Status.ACTIVE],
+        expires_at__isnull=False,
+        expires_at__lte=now,
+    ).count()
+
+    denied_audits_24h = AuthorizationAuditLog.objects.filter(
+        created_at__gte=window_24h,
+        outcome=AuthorizationAuditLog.Outcome.DENIED,
+    ).count()
+
+    return {
+        "generated_at": now.isoformat(),
+        "database": {
+            "status": db_status,
+            "ping_latency_ms": db_latency_ms,
+            "applied_migrations": applied_migrations,
+        },
+        "http_runtime": observability_collector.snapshot(),
+        "telemetry_pipeline_24h": {
+            "total_records": int(telemetry_counts["total"] or 0),
+            "processed_records": int(telemetry_counts["processed"] or 0),
+            "duplicate_records": int(telemetry_counts["duplicate"] or 0),
+            "failed_records": int(telemetry_counts["failed"] or 0),
+            "retryable_failed_records": int(telemetry_counts["retryable_failed"] or 0),
+        },
+        "integrations": {
+            "total": int(integration_counts["total"] or 0),
+            "active": int(integration_counts["active"] or 0),
+            "error": int(integration_counts["error"] or 0),
+        },
+        "access_governance": {
+            "active_collaboration_grants": active_valid_grants,
+            "overdue_grants_pending_sweep": overdue_grants,
+            "overdue_invitations_pending_sweep": overdue_invitations,
+            "overdue_support_sessions_pending_sweep": overdue_support_sessions,
+            "denied_authorization_events_24h": denied_audits_24h,
+        },
+    }
+

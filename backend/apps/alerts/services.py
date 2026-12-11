@@ -243,18 +243,24 @@ def list_alert_rules(
         qs = qs.filter(is_archived=False)
 
     rules = list(qs)
-    visible = [
-        rule
-        for rule in rules
-        if has_permission(
-            actor,
-            "alert_rules.view",
-            organization,
-            resource=rule.service,
-            environment=rule.environment,
-            resource_access_policy=resource_access_policy,
-        )
-    ]
+    perm_cache: dict[tuple[uuid.UUID | None, uuid.UUID | None], bool] = {}
+
+    def _can_view_rule(rule: AlertRule) -> bool:
+        key = (rule.service_id, rule.environment_id)
+        allowed = perm_cache.get(key)
+        if allowed is None:
+            allowed = has_permission(
+                actor,
+                "alert_rules.view",
+                organization,
+                resource=rule.service,
+                environment=rule.environment,
+                resource_access_policy=resource_access_policy,
+            )
+            perm_cache[key] = allowed
+        return allowed
+
+    visible = [rule for rule in rules if _can_view_rule(rule)]
 
     if not visible:
         _assert_any_scope_permission(
@@ -2111,18 +2117,24 @@ def list_alerts(
         qs = qs.filter(severity=normalized_severity)
 
     alerts = list(qs)
-    visible = [
-        alert
-        for alert in alerts
-        if has_permission(
-            actor,
-            "alerts.view",
-            organization,
-            resource=alert.service,
-            environment=alert.environment,
-            resource_access_policy=resource_access_policy,
-        )
-    ]
+    perm_cache: dict[tuple[uuid.UUID | None, uuid.UUID | None], bool] = {}
+
+    def _can_view_alert(alert: Alert) -> bool:
+        key = (alert.service_id, alert.environment_id)
+        allowed = perm_cache.get(key)
+        if allowed is None:
+            allowed = has_permission(
+                actor,
+                "alerts.view",
+                organization,
+                resource=alert.service,
+                environment=alert.environment,
+                resource_access_policy=resource_access_policy,
+            )
+            perm_cache[key] = allowed
+        return allowed
+
+    visible = [alert for alert in alerts if _can_view_alert(alert)]
 
     if not visible:
         _assert_any_scope_permission(

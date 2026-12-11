@@ -249,18 +249,24 @@ def list_ingestion_credentials(
         qs = qs.filter(status=IngestionCredential.Status.ACTIVE, revoked_at__isnull=True)
 
     credentials = list(qs)
-    visible = [
-        cred
-        for cred in credentials
-        if has_permission(
-            actor,
-            "telemetry.credentials.view",
-            organization,
-            resource=cred.service,
-            environment=cred.environment,
-            resource_access_policy=resource_access_policy,
-        )
-    ]
+    perm_cache: dict[tuple[uuid.UUID | None, uuid.UUID | None], bool] = {}
+
+    def _can_view_cred(cred: IngestionCredential) -> bool:
+        key = (cred.service_id, cred.environment_id)
+        allowed = perm_cache.get(key)
+        if allowed is None:
+            allowed = has_permission(
+                actor,
+                "telemetry.credentials.view",
+                organization,
+                resource=cred.service,
+                environment=cred.environment,
+                resource_access_policy=resource_access_policy,
+            )
+            perm_cache[key] = allowed
+        return allowed
+
+    visible = [cred for cred in credentials if _can_view_cred(cred)]
 
     if not visible:
         if filter_env is not None:
@@ -1620,15 +1626,21 @@ def list_log_events(
 
     events = list(qs[: bounded_limit * 2])
     visible: list[LogEvent] = []
+    perm_cache: dict[tuple[uuid.UUID | None, uuid.UUID | None], bool] = {}
     for event in events:
-        if has_permission(
-            actor,
-            "telemetry.logs.view",
-            organization,
-            resource=event.service,
-            environment=event.environment,
-            resource_access_policy=resource_access_policy,
-        ):
+        key = (event.service_id, event.environment_id)
+        allowed = perm_cache.get(key)
+        if allowed is None:
+            allowed = has_permission(
+                actor,
+                "telemetry.logs.view",
+                organization,
+                resource=event.service,
+                environment=event.environment,
+                resource_access_policy=resource_access_policy,
+            )
+            perm_cache[key] = allowed
+        if allowed:
             visible.append(event)
             if len(visible) >= bounded_limit:
                 break
@@ -1690,15 +1702,21 @@ def list_metric_series(
 
     series_list = list(qs[: bounded_limit * 2])
     visible: list[MetricSeries] = []
+    perm_cache: dict[tuple[uuid.UUID | None, uuid.UUID | None], bool] = {}
     for series in series_list:
-        if has_permission(
-            actor,
-            "telemetry.metrics.view",
-            organization,
-            resource=series.service,
-            environment=series.environment,
-            resource_access_policy=resource_access_policy,
-        ):
+        key = (series.service_id, series.environment_id)
+        allowed = perm_cache.get(key)
+        if allowed is None:
+            allowed = has_permission(
+                actor,
+                "telemetry.metrics.view",
+                organization,
+                resource=series.service,
+                environment=series.environment,
+                resource_access_policy=resource_access_policy,
+            )
+            perm_cache[key] = allowed
+        if allowed:
             visible.append(series)
             if len(visible) >= bounded_limit:
                 break

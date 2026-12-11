@@ -16,6 +16,7 @@ import { FilterBar } from '../../components/ui/FilterBar';
 import { DataModeToggle } from '../../components/common/LiveBackendControls';
 import {
   LiveAdminAuditLogsPanel,
+  LiveAdminObservabilityPanel,
   LiveAdminSupportSessionsPanel,
 } from '../../components/admin/LivePlatformGovernancePanels';
 import {
@@ -347,6 +348,11 @@ export const AdminConfigPage: React.FC = () => {
 
 export const AdminObservabilityPage: React.FC = () => {
   const { t } = useUiPreferences();
+  const { currentAccount, apiBearerToken } = useAuthSession();
+  const isDemoAdminAccount = Boolean(currentAccount?.id && currentAccount.isPlatformAdmin);
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    apiBearerToken.trim() || !isDemoAdminAccount ? 'api' : 'demo'
+  );
 
   const platformServices = [
     { name: 'RBAC Tenant & Module Guard', status: 'operational', latency: '0.4 ms', note: 'Client-side enforcement across 4 environments' },
@@ -358,37 +364,45 @@ export const AdminObservabilityPage: React.FC = () => {
   return (
     <div className="space-y-6">
       <PageHeader
-        eyebrow={t('رصدپذیری پلتفرم · قابلیت دمو', 'Platform Observability · Demo')}
-        title={t('رصدپذیری فنی خود پلتفرم LogBridge (دمو)', 'LogBridge Platform Observability (Demo)')}
+        eyebrow="PLATFORM OBSERVABILITY"
+        title={t('رصدپذیری فنی پلتفرم LogBridge', 'LogBridge Platform Observability')}
         subtitle={t(
           'سلامت سرویس‌های زیرساختی خود پلتفرم (کاملاً مجزا از لاگ‌ها و رخدادهای مستاجرهای سازمانی).',
           'Internal health diagnostics of LogBridge platform services — strictly separated from customer organization telemetry.'
         )}
-        actions={<StatusBadge label={t('قابلیت دمو / آینده', 'Demo / Planned Capability')} tone="neutral" />}
       />
 
-      <DemoNotice
-        text={t(
-          'معیارهای سلامت پلتفرم در این نسخه MVP شبیه‌سازی شده‌اند و تله‌متری زیرساخت ابری واقعی نیستند.',
-          'Simulated platform diagnostics for MVP architecture preview — metrics do not reflect live backend infrastructure probes.'
-        )}
-      />
+      <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {platformServices.map((srv) => (
-          <div key={srv.name} className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-2">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Server className="w-4 h-4 text-emerald-500" />
-                <h3 className="text-sm font-extrabold">{srv.name}</h3>
+      {dataSourceMode === 'api' ? (
+        <LiveAdminObservabilityPanel onSwitchToDemo={() => setDataSourceMode('demo')} />
+      ) : (
+        <>
+          <DemoNotice
+            text={t(
+              'نمایش دمو: معیارهای نمونه برای پیش‌نمایش معماری رصدپذیری پلتفرم.',
+              'Demo preview mode: simulated diagnostics shown locally; switch to Live Backend for real /api/v1/platform/observability/ metrics.'
+            )}
+          />
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {platformServices.map((srv) => (
+              <div key={srv.name} className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-2">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Server className="w-4 h-4 text-emerald-500" />
+                    <h3 className="text-sm font-extrabold">{srv.name}</h3>
+                  </div>
+                  <StatusBadge label="OPERATIONAL (DEMO)" tone="success" dot />
+                </div>
+                <p className="text-xs text-[var(--text-secondary)]">{srv.note}</p>
+                <p className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">Avg Check Latency: {srv.latency}</p>
               </div>
-              <StatusBadge label="OPERATIONAL (DEMO)" tone="success" dot />
-            </div>
-            <p className="text-xs text-[var(--text-secondary)]">{srv.note}</p>
-            <p className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">Avg Check Latency: {srv.latency}</p>
+            ))}
           </div>
-        ))}
-      </div>
+        </>
+      )}
     </div>
   );
 };
+

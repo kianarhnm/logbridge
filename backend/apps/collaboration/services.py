@@ -28,6 +28,7 @@ from rest_framework.exceptions import APIException, PermissionDenied, Validation
 from apps.accounts.models import User
 from apps.accounts.tokens import is_account_eligible_for_auth
 from apps.alerts.models import Alert
+from apps.collaboration.matching import match_experts_for_incident_or_collaboration
 from apps.collaboration.models import (
     CollaborationAccessGrant,
     CollaborationMessage,
@@ -35,6 +36,7 @@ from apps.collaboration.models import (
     CollaborationRequest,
     EvidenceShare,
     ExpertProfile,
+    ExpertSkillQualification,
     KnowledgeArticle,
     Skill,
     _normalize_skill_slug,
@@ -325,7 +327,7 @@ def get_expert_profile_for_user(*, user: User) -> ExpertProfile:
         )
     profile = (
         ExpertProfile.objects.select_related("user")
-        .prefetch_related("skills")
+        .prefetch_related("skills", "skill_qualifications__skill")
         .filter(user=user)
         .first()
     )
@@ -334,13 +336,98 @@ def get_expert_profile_for_user(*, user: User) -> ExpertProfile:
     return profile
 
 
+def _sync_expert_skill_qualifications(
+    *,
+    profile: ExpertProfile,
+    skill_slugs: list[str] | None,
+    skill_qualifications: list[dict[str, Any]] | None,
+) -> None:
+    """Sync ExpertProfile.skills and ExpertSkillQualification without allowing self-verification."""
+    if skill_qualifications is None and skill_slugs is None:
+        return
+
+    item_meta_by_slug: dict[str, dict[str, Any]] = {}
+    raw_items: list[Any] = []
+    if skill_qualifications is not None:
+        for entry in skill_qualifications:
+            raw_slug = str(entry.get("slug") or entry.get("name") or "").strip()
+            norm = _normalize_skill_slug(raw_slug)
+            if not norm:
+                continue
+            item_meta_by_slug[norm] = {
+                "years_experience": entry.get("years_experience"),
+                "proficiency_level": entry.get("proficiency_level"),
+            }
+            raw_items.append(entry)
+    elif skill_slugs is not None:
+        raw_items = list(skill_slugs)
+
+    resolved_skills = _resolve_skills_for_assignment(raw_items)
+    profile.skills.set(resolved_skills)
+
+    keep_skill_ids = [s.id for s in resolved_skills]
+    ExpertSkillQualification.objects.filter(expert=profile).exclude(
+        skill_id__in=keep_skill_ids
+    ).delete()
+
+    existing_map = {
+        q.skill_id: q
+        for q in ExpertSkillQualification.objects.filter(
+            expert=profile, skill_id__in=keep_skill_ids
+        )
+    }
+
+    for skill in resolved_skills:
+        meta = item_meta_by_slug.get(skill.slug, {})
+        qual = existing_map.get(skill.id)
+        if qual is None:
+            qual = ExpertSkillQualification(
+                expert=profile,
+                skill=skill,
+                is_verified=False,  # Self-declared skills are NEVER auto-verified.
+                years_experience=(
+                    int(meta["years_experience"])
+                    if meta.get("years_experience") is not None
+                    else 0
+                ),
+                proficiency_level=(
+                    str(meta["proficiency_level"]).strip().lower()
+                    if meta.get("proficiency_level")
+                    else ExpertSkillQualification.ProficiencyLevel.PROFICIENT
+                ),
+            )
+            try:
+                qual.full_clean()
+                qual.save()
+            except DjangoValidationError as exc:
+                _raise_drf_validation(exc)
+        elif skill_qualifications is not None:
+            changed = False
+            if meta.get("years_experience") is not None:
+                qual.years_experience = int(meta["years_experience"])
+                changed = True
+            if meta.get("proficiency_level"):
+                qual.proficiency_level = str(meta["proficiency_level"]).strip().lower()
+                changed = True
+            if changed:
+                try:
+                    qual.full_clean()
+                    qual.save(update_fields=["years_experience", "proficiency_level", "updated_at"])
+                except DjangoValidationError as exc:
+                    _raise_drf_validation(exc)
+
+
 def register_or_update_expert_profile(
     *,
     user: User,
     headline: str | None = None,
     professional_summary: str | None = None,
     availability_status: str | None = None,
+    years_of_experience: int | None = None,
+    specialty_modules: list[str] | None = None,
+    service_domains: list[str] | None = None,
     skill_slugs: list[str] | None = None,
+    skill_qualifications: list[dict[str, Any]] | None = None,
     correlation_id: str = "",
 ) -> tuple[ExpertProfile, bool]:
     """Create or update authenticated verified user's ExpertProfile (grants ZERO org RBAC roles)."""
@@ -364,6 +451,9 @@ def register_or_update_expert_profile(
                 headline=headline,
                 professional_summary=professional_summary or "",
                 availability_status=availability_status or ExpertProfile.AvailabilityStatus.AVAILABLE,
+                years_of_experience=years_of_experience if years_of_experience is not None else 0,
+                specialty_modules=specialty_modules or [],
+                service_domains=service_domains or [],
             )
         else:
             profile = existing
@@ -373,6 +463,12 @@ def register_or_update_expert_profile(
                 profile.professional_summary = professional_summary
             if availability_status is not None:
                 profile.availability_status = availability_status
+            if years_of_experience is not None:
+                profile.years_of_experience = years_of_experience
+            if specialty_modules is not None:
+                profile.specialty_modules = specialty_modules
+            if service_domains is not None:
+                profile.service_domains = service_domains
 
         try:
             profile.full_clean()
@@ -380,13 +476,15 @@ def register_or_update_expert_profile(
         except DjangoValidationError as exc:
             _raise_drf_validation(exc)
 
-        if skill_slugs is not None:
-            skills = _resolve_skills_for_assignment(skill_slugs)
-            profile.skills.set(skills)
+        _sync_expert_skill_qualifications(
+            profile=profile,
+            skill_slugs=skill_slugs,
+            skill_qualifications=skill_qualifications,
+        )
 
         return (
             ExpertProfile.objects.select_related("user")
-            .prefetch_related("skills")
+            .prefetch_related("skills", "skill_qualifications__skill")
             .get(pk=profile.pk),
             created,
         )
@@ -433,7 +531,7 @@ def discover_experts_by_skill(
 
     qs = (
         ExpertProfile.objects.select_related("user")
-        .prefetch_related("skills")
+        .prefetch_related("skills", "skill_qualifications__skill")
         .filter(
             is_active=True,
             is_collaboration_permitted=True,
@@ -467,6 +565,70 @@ def discover_experts_by_skill(
         ).distinct()
 
     return list(qs[:50])
+
+
+def recommend_experts_for_incident(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    required_skill_slugs: list[str] | None = None,
+    required_technologies: list[str] | None = None,
+    minimum_experience_years: int | None = None,
+    require_verified_skills: bool | None = None,
+    availability_status: str | None = None,
+    include_unavailable: bool = False,
+    include_weak: bool = False,
+    limit: int = 25,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    """Recommend & explain external experts for a specific incident (read-only, zero auto-grant)."""
+    return match_experts_for_incident_or_collaboration(
+        organization=organization,
+        actor=actor,
+        incident_id=incident_id,
+        required_skill_slugs=required_skill_slugs,
+        required_technologies=required_technologies,
+        minimum_experience_years=minimum_experience_years,
+        require_verified_skills=require_verified_skills,
+        availability_status=availability_status,
+        include_unavailable=include_unavailable,
+        include_weak=include_weak,
+        limit=limit,
+        resource_access_policy=resource_access_policy,
+    )
+
+
+def recommend_experts_for_collaboration(
+    *,
+    organization: Organization,
+    actor: User,
+    collab_id: uuid.UUID,
+    required_skill_slugs: list[str] | None = None,
+    required_technologies: list[str] | None = None,
+    minimum_experience_years: int | None = None,
+    require_verified_skills: bool | None = None,
+    availability_status: str | None = None,
+    include_unavailable: bool = False,
+    include_weak: bool = False,
+    limit: int = 25,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    """Recommend & explain external experts for an existing collaboration request (zero auto-grant)."""
+    return match_experts_for_incident_or_collaboration(
+        organization=organization,
+        actor=actor,
+        collab_id=collab_id,
+        required_skill_slugs=required_skill_slugs,
+        required_technologies=required_technologies,
+        minimum_experience_years=minimum_experience_years,
+        require_verified_skills=require_verified_skills,
+        availability_status=availability_status,
+        include_unavailable=include_unavailable,
+        include_weak=include_weak,
+        limit=limit,
+        resource_access_policy=resource_access_policy,
+    )
 
 
 def list_collaboration_requests(
@@ -505,6 +667,7 @@ def list_collaboration_requests(
         .prefetch_related(
             "required_skills",
             "selected_expert__skills",
+            "selected_expert__skill_qualifications__skill",
             "access_grants",
             "evidence_shares",
             "proposals",
@@ -535,18 +698,24 @@ def list_collaboration_requests(
             raise ValidationError({"status": [f"Unsupported status '{status_filter}'."]})
         qs = qs.filter(status=norm_status)
 
-    return [
-        req
-        for req in qs
-        if has_permission(
-            actor,
-            "incident.view",
-            organization,
-            resource=req.incident.service,
-            environment=req.incident.environment,
-            resource_access_policy=resource_access_policy,
-        )
-    ]
+    perm_cache: dict[tuple[uuid.UUID | None, uuid.UUID | None], bool] = {}
+
+    def _can_view_collab(req: CollaborationRequest) -> bool:
+        key = (req.incident.service_id, req.incident.environment_id)
+        allowed = perm_cache.get(key)
+        if allowed is None:
+            allowed = has_permission(
+                actor,
+                "incident.view",
+                organization,
+                resource=req.incident.service,
+                environment=req.incident.environment,
+                resource_access_policy=resource_access_policy,
+            )
+            perm_cache[key] = allowed
+        return allowed
+
+    return [req for req in qs if _can_view_collab(req)]
 
 
 def get_collaboration_request_for_org(
@@ -569,6 +738,7 @@ def get_collaboration_request_for_org(
         .prefetch_related(
             "required_skills",
             "selected_expert__skills",
+            "selected_expert__skill_qualifications__skill",
             "access_grants",
             "evidence_shares",
             "proposals",
@@ -597,6 +767,9 @@ def create_collaboration_request(
     title: str,
     problem_description: str,
     required_skill_slugs: list[str] | None = None,
+    required_technologies: list[str] | None = None,
+    minimum_experience_years: int = 0,
+    require_verified_skills: bool = False,
     selected_expert_id: uuid.UUID | None = None,
     send_invite: bool = False,
     invitation_expires_hours: int = DEFAULT_INVITATION_EXPIRES_HOURS,
@@ -696,6 +869,9 @@ def create_collaboration_request(
             selected_expert=expert,
             title=title,
             problem_description=problem_description,
+            minimum_experience_years=minimum_experience_years,
+            require_verified_skills=require_verified_skills,
+            required_technologies=required_technologies or [],
             status=initial_status,
             invited_at=now if send_invite else None,
             invitation_expires_at=(
@@ -786,6 +962,8 @@ def invite_expert_to_collaboration(
         if locked_collab.status not in {
             CollaborationRequest.Status.DRAFT,
             CollaborationRequest.Status.REQUESTED,
+            CollaborationRequest.Status.REJECTED,
+            CollaborationRequest.Status.EXPIRED,
         }:
             raise ConflictError(
                 detail=f"Cannot invite an expert when collaboration status is '{locked_collab.status}'.",
@@ -811,11 +989,15 @@ def invite_expert_to_collaboration(
                 code="expert_ineligible",
             )
 
+        previous_status = locked_collab.status
+        previous_expert_id = locked_collab.selected_expert_id
         now = timezone.now()
         locked_collab.selected_expert = expert
         locked_collab.status = CollaborationRequest.Status.REQUESTED
         locked_collab.invited_at = now
         locked_collab.invitation_expires_at = now + timedelta(hours=invitation_expires_hours)
+        locked_collab.rejected_at = None
+        locked_collab.rejection_reason = ""
         try:
             locked_collab.full_clean()
             locked_collab.save()
@@ -831,6 +1013,8 @@ def invite_expert_to_collaboration(
             metadata={
                 "collaboration_request_id": str(locked_collab.id),
                 "selected_expert_id": str(expert.id),
+                "previous_status": previous_status,
+                "previous_expert_id": str(previous_expert_id) if previous_expert_id else None,
                 "invitation_expires_at": locked_collab.invitation_expires_at.isoformat(),
             },
         )
@@ -844,6 +1028,7 @@ def invite_expert_to_collaboration(
             metadata={
                 "incident_id": str(locked_inc.id),
                 "selected_expert_id": str(expert.id),
+                "previous_status": previous_status,
             },
         )
         return get_collaboration_request_for_org(
@@ -1259,6 +1444,8 @@ def list_expert_invitations(*, user: User) -> list[CollaborationRequest]:
                 Organization.Status.ACTIVE,
             ],
         )
+        .exclude(incident__status=Incident.Status.CLOSED)
+        .exclude(incident__service__lifecycle_status=Service.LifecycleStatus.ARCHIVED)
         .filter(Q(invitation_expires_at__isnull=True) | Q(invitation_expires_at__gt=now))
         .order_by("-invited_at", "-created_at")
     )
@@ -1373,6 +1560,21 @@ def _require_active_expert_grant(
             code="collaboration_grant_expired",
         )
 
+    if collab.incident.status == Incident.Status.CLOSED:
+        record_authorization_audit(
+            organization=collab.organization,
+            actor=user,
+            action="collaboration.access_denied",
+            target_type="collaboration_request",
+            target_id=collab.id,
+            correlation_id=correlation_id,
+            metadata={"reason": "incident_closed", "required_action": required_action},
+        )
+        raise PermissionDenied(
+            detail="Incident has been closed; external collaboration access is terminated.",
+            code="incident_closed",
+        )
+
     if collab.status not in {CollaborationRequest.Status.ACCEPTED, CollaborationRequest.Status.ACTIVE}:
         raise PermissionDenied(
             detail="This collaboration session is no longer active.",
@@ -1427,6 +1629,11 @@ def accept_collaboration_invitation(
             raise PermissionDenied(
                 detail="Organization is not operational.",
                 code="organization_not_operational",
+            )
+        if locked_inc.service.is_archived:
+            raise PermissionDenied(
+                detail="Target service has been archived.",
+                code="service_archived",
             )
         if locked_inc.status == Incident.Status.CLOSED:
             raise ConflictError(
@@ -1643,6 +1850,16 @@ def get_expert_collaboration_detail(
         raise Http404("Collaboration not found.")
 
     if collab.status == CollaborationRequest.Status.REQUESTED:
+        if collab.incident.status == Incident.Status.CLOSED:
+            raise PermissionDenied(
+                detail="Incident has been closed.",
+                code="incident_closed",
+            )
+        if not collab.organization.is_operational or collab.incident.service.is_archived:
+            raise PermissionDenied(
+                detail="Target organization or service is not operational.",
+                code="collaboration_scope_unavailable",
+            )
         if (
             collab.invitation_expires_at is not None
             and timezone.now() >= collab.invitation_expires_at
@@ -2356,16 +2573,25 @@ def list_org_knowledge_articles(
         )
 
     articles: list[KnowledgeArticle] = []
+    perm_cache: dict[tuple[uuid.UUID | None, uuid.UUID | None], bool] = {}
     for article in qs:
         if article.source_incident_id is not None:
-            if not has_permission(
-                actor,
-                "incident.view",
-                organization,
-                resource=article.source_incident.service,
-                environment=article.source_incident.environment,
-                resource_access_policy=resource_access_policy,
-            ):
+            key = (
+                article.source_incident.service_id,
+                article.source_incident.environment_id,
+            )
+            allowed = perm_cache.get(key)
+            if allowed is None:
+                allowed = has_permission(
+                    actor,
+                    "incident.view",
+                    organization,
+                    resource=article.source_incident.service,
+                    environment=article.source_incident.environment,
+                    resource_access_policy=resource_access_policy,
+                )
+                perm_cache[key] = allowed
+            if not allowed:
                 continue
         articles.append(article)
     return articles
@@ -2461,6 +2687,20 @@ def create_knowledge_article(
             article.save()
         except DjangoValidationError as exc:
             _raise_drf_validation(exc)
+
+        if source_incident is not None:
+            _record_incident_collaboration_timeline(
+                organization=locked_org,
+                incident=source_incident,
+                actor=actor,
+                actor_membership=actor_membership,
+                summary=f"Captured knowledge draft '{article.title}' from incident"
+                + (f" and collaboration '{source_collab.title}'." if source_collab else "."),
+                metadata={
+                    "knowledge_article_id": str(article.id),
+                    "source_collaboration_id": str(source_collab.id) if source_collab else None,
+                },
+            )
 
         record_authorization_audit(
             organization=locked_org,
@@ -3206,6 +3446,11 @@ def accept_collaboration_proposal(
         )
         if proposal is None:
             raise Http404("Proposal not found.")
+        if locked_inc.service.is_archived:
+            raise PermissionDenied(
+                detail="Target service has been archived.",
+                code="service_archived",
+            )
         if locked_inc.status == Incident.Status.CLOSED:
             raise ConflictError(
                 detail="Cannot accept a proposal for a closed incident.",
@@ -3441,4 +3686,70 @@ def decline_collaboration_proposal(
             .prefetch_related("expert__skills")
             .get(pk=proposal.pk)
         )
+
+
+def expire_stale_collaborations_and_grants(
+    *,
+    now: datetime | None = None,
+    batch_limit: int = 500,
+    dry_run: bool = False,
+) -> dict[str, int]:
+    """Expire overdue CollaborationAccessGrants and REQUESTED CollaborationRequests idempotently.
+
+    Intended for scheduled operational sweeps; preserves full audit history and never resurrects
+    revoked/completed records.
+    """
+    cutoff = now or timezone.now()
+    bounded_limit = max(1, min(int(batch_limit), 5000))
+
+    with transaction.atomic():
+        overdue_grant_ids = list(
+            CollaborationAccessGrant.objects.filter(
+                status=CollaborationAccessGrant.Status.ACTIVE,
+                expires_at__lte=cutoff,
+            )
+            .order_by("expires_at", "id")
+            .values_list("id", flat=True)[:bounded_limit]
+        )
+        overdue_invitation_ids = list(
+            CollaborationRequest.objects.filter(
+                status=CollaborationRequest.Status.REQUESTED,
+                invitation_expires_at__isnull=False,
+                invitation_expires_at__lte=cutoff,
+            )
+            .order_by("invitation_expires_at", "id")
+            .values_list("id", flat=True)[:bounded_limit]
+        )
+
+        if dry_run:
+            return {
+                "expired_grants": len(overdue_grant_ids),
+                "expired_invitations": len(overdue_invitation_ids),
+            }
+
+        expired_grants = 0
+        if overdue_grant_ids:
+            expired_grants = CollaborationAccessGrant.objects.filter(
+                id__in=overdue_grant_ids,
+                status=CollaborationAccessGrant.Status.ACTIVE,
+            ).update(
+                status=CollaborationAccessGrant.Status.EXPIRED,
+                updated_at=cutoff,
+            )
+
+        expired_invitations = 0
+        if overdue_invitation_ids:
+            expired_invitations = CollaborationRequest.objects.filter(
+                id__in=overdue_invitation_ids,
+                status=CollaborationRequest.Status.REQUESTED,
+            ).update(
+                status=CollaborationRequest.Status.EXPIRED,
+                updated_at=cutoff,
+            )
+
+    return {
+        "expired_grants": expired_grants,
+        "expired_invitations": expired_invitations,
+    }
+
 

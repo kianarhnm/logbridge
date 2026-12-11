@@ -5,6 +5,7 @@ from __future__ import annotations
 from rest_framework import serializers
 
 from apps.collaboration.models import CollaborationRequest, ExpertProfile
+from apps.collaboration.serializers import _serialize_expert_qualifications
 from apps.organizations.models import Organization
 from apps.platform_admin.models import SupportAccessSession
 from apps.rbac.models import AuthorizationAuditLog
@@ -51,6 +52,7 @@ class PlatformExpertSerializer(serializers.ModelSerializer):
     user_email = serializers.EmailField(source="user.email", read_only=True)
     full_name = serializers.SerializerMethodField()
     skill_names = serializers.SerializerMethodField()
+    skill_qualifications = serializers.SerializerMethodField()
     is_eligible_for_collaboration = serializers.BooleanField(read_only=True)
 
     class Meta:
@@ -63,10 +65,14 @@ class PlatformExpertSerializer(serializers.ModelSerializer):
             "headline",
             "professional_summary",
             "availability_status",
+            "years_of_experience",
+            "specialty_modules",
+            "service_domains",
             "is_active",
             "is_collaboration_permitted",
             "is_eligible_for_collaboration",
             "skill_names",
+            "skill_qualifications",
             "created_at",
             "updated_at",
         ]
@@ -81,11 +87,35 @@ class PlatformExpertSerializer(serializers.ModelSerializer):
     def get_skill_names(self, obj: ExpertProfile) -> list[str]:
         return [skill.name for skill in obj.skills.all()]
 
+    def get_skill_qualifications(self, obj: ExpertProfile) -> list[dict]:
+        return _serialize_expert_qualifications(obj)
+
 
 class PlatformExpertModerationSerializer(serializers.Serializer):
     """Validated payload for verifying or suspending an external expert."""
 
     reason = serializers.CharField(max_length=500, required=False, allow_blank=True, default="")
+
+
+class PlatformExpertVerifySkillsSerializer(serializers.Serializer):
+    """Validated payload for Platform Admin per-skill verification."""
+
+    verified_skill_slugs = serializers.ListField(
+        child=serializers.CharField(max_length=80),
+        required=False,
+        default=list,
+    )
+    unverify_skill_slugs = serializers.ListField(
+        child=serializers.CharField(max_length=80),
+        required=False,
+        default=list,
+    )
+    verification_note = serializers.CharField(
+        max_length=240,
+        required=False,
+        allow_blank=True,
+        default="",
+    )
 
 
 class PlatformAuditLogSerializer(serializers.ModelSerializer):

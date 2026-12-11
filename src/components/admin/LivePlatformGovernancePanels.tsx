@@ -21,12 +21,14 @@ import {
   PlatformAuditLogDto,
   PlatformExpertDto,
   PlatformMarketplaceOpsDto,
+  PlatformObservabilityDto,
   PlatformOrganizationSummaryDto,
   PlatformOverviewDto,
   SupportAccessSessionDto,
   SupportSessionInspectDto,
   approveOrgSupportSession,
   denyOrgSupportSession,
+  getPlatformObservability,
   getPlatformOverview,
   inspectSupportSessionOrg,
   listOrgSupportSessions,
@@ -1394,3 +1396,255 @@ export const LiveOrgSupportConsentPanel: React.FC<{ orgSlug: string }> = ({ orgS
     </div>
   );
 };
+
+export const LiveAdminObservabilityPanel: React.FC<LiveAdminPanelProps> = ({
+  onSwitchToDemo,
+}) => {
+  const { t } = useUiPreferences();
+  const { apiBearerToken } = useAuthSession();
+  const clientOptions = useMemo(
+    () => ({ bearerToken: apiBearerToken.trim() || undefined }),
+    [apiBearerToken]
+  );
+
+  const [data, setData] = useState<PlatformObservabilityDto | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [errorStatus, setErrorStatus] = useState<number | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const loadObservability = useCallback(async () => {
+    setLoading(true);
+    setErrorStatus(null);
+    setErrorMessage(null);
+    try {
+      const obs = await getPlatformObservability(clientOptions);
+      setData(obs);
+    } catch (err) {
+      handlePlatformError(err, setErrorStatus, setErrorMessage);
+    } finally {
+      setLoading(false);
+    }
+  }, [clientOptions]);
+
+  useEffect(() => {
+    void loadObservability();
+  }, [loadObservability]);
+
+  if (loading && !data) {
+    return (
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4" aria-busy="true">
+        {Array.from({ length: 4 }).map((_, idx) => (
+          <div
+            key={idx}
+            className="h-28 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] animate-pulse"
+          />
+        ))}
+      </div>
+    );
+  }
+
+  if (errorMessage) {
+    return (
+      <LiveBackendErrorGate
+        errorStatus={errorStatus}
+        errorMessage={errorMessage}
+        onAuthenticated={() => void loadObservability()}
+        onRetry={() => void loadObservability()}
+        onSwitchToDemo={onSwitchToDemo}
+      />
+    );
+  }
+
+  if (!data) {
+    return (
+      <EmptyState
+        title={t('داده رصدپذیری موجود نیست', 'No Observability Snapshot Available')}
+        description={t(
+          'امکان دریافت شاخص‌های زنده پلتفرم وجود نداشت.',
+          'Unable to retrieve live platform diagnostics.'
+        )}
+      />
+    );
+  }
+
+  const overdueSweepTotal =
+    data.access_governance.overdue_grants_pending_sweep +
+    data.access_governance.overdue_invitations_pending_sweep +
+    data.access_governance.overdue_support_sessions_pending_sweep;
+
+  return (
+    <div className="space-y-5">
+      <div className="flex items-center justify-between flex-wrap gap-3">
+        <p className="text-xs text-[var(--text-secondary)]">
+          {t(
+            'سلامت زنده پایگاه‌داده، زمان پاسخ API و صف‌های عملیاتی (کاملاً ایزوله از داده‌های مشتریان).',
+            'Live database connectivity, API latency distribution, and governance backlog (tenant-isolated).'
+          )}
+        </p>
+        <button
+          type="button"
+          onClick={() => void loadObservability()}
+          disabled={loading}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs font-semibold hover:bg-[var(--bg-surface)] cursor-pointer disabled:opacity-50"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <span>{t('به‌روزرسانی', 'Refresh')}</span>
+        </button>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <div className="p-4 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-bold text-[var(--text-muted)]">
+              {t('پایگاه‌داده PostgreSQL', 'PostgreSQL Database')}
+            </span>
+            <StatusBadge
+              label={data.database.status.toUpperCase()}
+              tone={data.database.status === 'connected' ? 'success' : 'critical'}
+              dot
+            />
+          </div>
+          <p className="text-2xl font-extrabold font-mono tabular-nums">
+            {data.database.ping_latency_ms.toFixed(2)} ms
+          </p>
+          <p className="text-[11px] text-[var(--text-secondary)] tabular-nums">
+            {t('مایگریشن‌های اعمال‌شده:', 'Applied migrations:')} {data.database.applied_migrations}
+          </p>
+        </div>
+
+        <div className="p-4 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-bold text-[var(--text-muted)]">
+              {t('تاخیر API (P95)', 'HTTP Runtime (P95)')}
+            </span>
+            <StatusBadge
+              label={`${data.http_runtime.server_error_rate_pct}% 5xx`}
+              tone={data.http_runtime.server_error_requests > 0 ? 'warning' : 'success'}
+            />
+          </div>
+          <p className="text-2xl font-extrabold font-mono tabular-nums">
+            {data.http_runtime.p95_latency_ms.toFixed(1)} ms
+          </p>
+          <p className="text-[11px] text-[var(--text-secondary)] tabular-nums">
+            {t('کل درخواست‌ها:', 'Requests:')} {data.http_runtime.total_requests} ·{' '}
+            {t('میانگین:', 'Avg:')} {data.http_runtime.avg_latency_ms.toFixed(1)} ms
+          </p>
+        </div>
+
+        <div className="p-4 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-bold text-[var(--text-muted)]">
+              {t('پایپ‌لاین تله‌متری (۲۴ ساعت)', 'Telemetry Pipeline (24h)')}
+            </span>
+            <StatusBadge
+              label={
+                data.telemetry_pipeline_24h.failed_records > 0
+                  ? `${data.telemetry_pipeline_24h.failed_records} FAILED`
+                  : 'HEALTHY'
+              }
+              tone={data.telemetry_pipeline_24h.failed_records > 0 ? 'warning' : 'success'}
+            />
+          </div>
+          <p className="text-2xl font-extrabold font-mono tabular-nums">
+            {data.telemetry_pipeline_24h.processed_records} / {data.telemetry_pipeline_24h.total_records}
+          </p>
+          <p className="text-[11px] text-[var(--text-secondary)] tabular-nums">
+            {t('قابل تلاش مجدد:', 'Retryable:')} {data.telemetry_pipeline_24h.retryable_failed_records} ·{' '}
+            {t('ادغام‌های فعال:', 'Active integrations:')} {data.integrations.active}/{data.integrations.total}
+          </p>
+        </div>
+
+        <div className="p-4 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-bold text-[var(--text-muted)]">
+              {t('صف پاکسازی دسترسی‌ها', 'Access Governance Sweep')}
+            </span>
+            <StatusBadge
+              label={overdueSweepTotal > 0 ? `${overdueSweepTotal} OVERDUE` : 'CLEAN'}
+              tone={overdueSweepTotal > 0 ? 'warning' : 'success'}
+            />
+          </div>
+          <p className="text-2xl font-extrabold font-mono tabular-nums">
+            {data.access_governance.active_collaboration_grants}
+          </p>
+          <p className="text-[11px] text-[var(--text-secondary)] tabular-nums">
+            {t('مجوز فعال · رد دسترسی ۲۴س:', 'Active grants · 24h denials:')}{' '}
+            {data.access_governance.denied_authorization_events_24h}
+          </p>
+        </div>
+      </div>
+
+      <div className="space-y-2">
+        <div className="flex items-center justify-between">
+          <h3 className="text-xs font-extrabold uppercase tracking-wider text-[var(--text-muted)]">
+            {t(
+              'رخدادهای اخیر تاخیر یا خطای ۵xx در سرور',
+              'Recent Slow Requests & Server Errors (Sanitized Route Groups)'
+            )}
+          </h3>
+          <span className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">
+            {t('نمونه پنجره:', 'Sample size:')} {data.http_runtime.window_sample_size}
+          </span>
+        </div>
+
+        {data.http_runtime.recent_anomalies.length === 0 ? (
+          <EmptyState
+            title={t('هیچ خطای سرور یا درخواست کندی ثبت نشده است', 'No Slow Requests or Server Errors Recorded')}
+            description={t(
+              'همه مسیرهای API در پنجره جاری با تاخیر عادی و بدون خطای 5xx پاسخ داده‌اند.',
+              'All observed API route groups responded within latency thresholds with zero 5xx errors.'
+            )}
+          />
+        ) : (
+          <DataTable
+            rows={data.http_runtime.recent_anomalies}
+            keyExtractor={(row) => `${row.timestamp}-${row.correlation_id}-${row.path_group}`}
+            columns={[
+              {
+                key: 'kind',
+                header: t('نوع', 'Kind'),
+                render: (row) => (
+                  <StatusBadge
+                    label={row.kind === 'server_error' ? '5XX ERROR' : 'SLOW'}
+                    tone={row.kind === 'server_error' ? 'critical' : 'warning'}
+                  />
+                ),
+              },
+              {
+                key: 'route',
+                header: t('مسیر', 'Route Group'),
+                render: (row) => (
+                  <span className="font-mono font-semibold">
+                    {row.method} {row.path_group}
+                  </span>
+                ),
+              },
+              {
+                key: 'status',
+                header: t('کد وضعیت', 'Status'),
+                render: (row) => <span className="font-mono tabular-nums">{row.status_code}</span>,
+              },
+              {
+                key: 'duration',
+                header: t('زمان پاسخ', 'Latency'),
+                render: (row) => (
+                  <span className="font-mono tabular-nums">{row.duration_ms.toFixed(1)} ms</span>
+                ),
+              },
+              {
+                key: 'corr',
+                header: 'Correlation ID',
+                render: (row) => (
+                  <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                    {row.correlation_id}
+                  </span>
+                ),
+              },
+            ]}
+          />
+        )}
+      </div>
+    </div>
+  );
+};
+

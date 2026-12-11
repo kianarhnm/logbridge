@@ -3,26 +3,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { Suspense, lazy } from 'react';
+import React from 'react';
 import { Link } from 'react-router-dom';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
 import { CANONICAL_MODULES } from '../../demo/modulesMeta';
 import { ConceptualArchitectureDiagram } from '../../components/explanation/ConceptualArchitectureDiagram';
+import { HeroPipelineAnimation } from '../../components/explanation/HeroPipelineAnimation';
 import {
+  ArrowDown,
   ArrowRight,
   BookOpen,
-  CheckCircle2,
   Lock,
   Plug,
   ShieldCheck,
   Users,
 } from 'lucide-react';
-
-const Lazy3DCore = lazy(() =>
-  import('../../components/common/Signature3DLogAnimation').then((m) => ({
-    default: m.Signature3DLogAnimation,
-  }))
-);
 
 export const LandingPage: React.FC = () => {
   const { lang, t } = useUiPreferences();
@@ -31,56 +26,115 @@ export const LandingPage: React.FC = () => {
     {
       num: '01',
       title: t('اتصال و دریافت رویداد', 'Connect & Ingest'),
-      desc: t('اتصال به ابزارهای پایش فعلی و گروه‌بندی در ۶ ماژول.', 'Connect existing monitoring tools across 6 operational modules.'),
+      desc: t(
+        'اتصال به ابزارهای پایش فعلی و گروه‌بندی در ۶ ماژول عملیاتی.',
+        'Connect existing monitoring tools across 6 operational modules.'
+      ),
     },
     {
       num: '02',
-      title: t('تبدیل به رخداد', 'Manage Incidents'),
-      desc: t('همبسته‌سازی هشدارها و مدیریت چرخه عمر رخداد.', 'Correlate alerts into structured incidents with priority & ownership.'),
+      title: t('تبدیل به رخداد', 'Correlate Incidents'),
+      desc: t(
+        'همبسته‌سازی هشدارها و مدیریت ساختاریافته چرخه عمر رخداد.',
+        'Correlate alerts into structured incidents with priority & ownership.'
+      ),
     },
     {
       num: '03',
-      title: t('پالایش و تایید اسرار', 'Sanitize & Approve'),
-      desc: t('حذف داده‌های حساس و تایید انسانی آرتیفکت پیش از اشتراک.', 'Redact secrets and approve the exact shareable artifact.'),
+      title: t('پالایش و تأیید انسانی', 'Sanitize & Approve'),
+      desc: t(
+        'حذف داده‌های حساس و «تأیید انسانی» نسخه شواهد پیش از اشتراک.',
+        'Redact secrets and approve the exact shareable artifact before release.'
+      ),
     },
     {
       num: '04',
-      title: t('انتخاب متخصص تاییدشده', 'Select Vetted Expert'),
-      desc: t('انتشار پرونده پالایش‌شده و انتخاب یک پروپوزال.', 'Invite verified specialists and select a single remediation proposal.'),
+      title: t('انتخاب متخصص تأییدشده', 'Select Vetted Expert'),
+      desc: t(
+        'انتشار پرونده پالایش‌شده و انتخاب یک پروپوزال اصلاحی.',
+        'Invite verified specialists and select a single remediation proposal.'
+      ),
     },
     {
       num: '05',
       title: t('همکاری و حفظ دانش', 'Collaborate & Archive'),
-      desc: t('حل مسئله در اتاق امن و ثبت در پایگاه دانش سازمان.', 'Resolve inside an isolated room and archive the approved runbook.'),
+      desc: t(
+        'حل مسئله در اتاق امن و ثبت راه‌حل در پایگاه دانش سازمان.',
+        'Resolve inside an isolated room and archive the approved runbook.'
+      ),
+    },
+  ];
+
+  const differentiators = [
+    {
+      icon: Plug,
+      title: t('مکمل ابزارهای مانیتورینگ موجود', 'Complements Your Monitoring Stack'),
+      desc:
+        lang === 'fa' ? (
+          <>
+            به جای تعویض زیرساخت پایش فعلی، هشدارها و لاگ‌های{' '}
+            <span className="bidi-tech font-medium">Sentry</span>،{' '}
+            <span className="bidi-tech font-medium">Zabbix</span> و{' '}
+            <span className="bidi-tech font-medium">Prometheus</span> را در یک چرخه رخداد یکپارچه می‌کند.
+          </>
+        ) : (
+          'Connects to Sentry, Zabbix, and Prometheus so engineering teams keep their agents while gaining unified incident governance.'
+        ),
+    },
+    {
+      icon: Lock,
+      title: t('دروازه محرمانگی با ابطال خودکار تأیید', 'Privacy Gate With Approval Invalidation'),
+      desc: t(
+        'داده‌های حساس قبل از خروج از سازمان پالایش می‌شوند؛ هر ویرایش تأیید قبلی را باطل می‌کند و تا «تأیید انسانی» مدیر، پرونده منتشر نمی‌شود.',
+        'Raw telemetry stays inside your tenant. Sanitized artifacts track version digests, and any edit invalidates prior sharing approval.'
+      ),
+    },
+    {
+      icon: BookOpen,
+      title: t('حفظ راه‌حل‌های تأییدشده به عنوان دانش', 'Resolutions Preserved as Runbooks'),
+      desc: t(
+        'همکاری متخصص صرفاً با ثبت گزارش حل نهایی و تأیید مدیر بسته می‌شود تا دانش فنی همیشه درون سازمان باقی بماند.',
+        'Approved expert Resolution Reports close the incident and automatically archive root-cause runbooks into your Knowledge Base.'
+      ),
     },
   ];
 
   return (
-    <div className="space-y-14 pb-12">
-      {/* Hero Section: Directly answers Problem, Audience, How it works, Differentiation, Expert Collaboration */}
+    <div className="space-y-16 sm:space-y-20 pb-14">
+      {/* Hero Section: Editorial Value Prop + Operational Flow Pipeline */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-8 sm:pt-12">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
-          <div className="lg:col-span-6 space-y-5">
-            <span className="inline-flex items-center gap-2 text-xs font-bold text-emerald-700 dark:text-emerald-400">
-              <ShieldCheck className="w-4 h-4" />
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-center">
+          <div className="lg:col-span-5 space-y-5">
+            <span className="inline-flex items-center gap-2 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+              <ShieldCheck className="w-4 h-4 shrink-0" />
               <span>
-                {t(
-                  'برای تیم‌های مهندسی، DevOps و عملیات فناوری اطلاعات',
+                {lang === 'fa' ? (
+                  <>
+                    برای تیم‌های مهندسی، <span className="bidi-tech">DevOps</span> و عملیات فناوری اطلاعات
+                  </>
+                ) : (
                   'For Engineering, DevOps & IT Operations Teams'
                 )}
               </span>
             </span>
 
-            <h1 className="text-3xl sm:text-4xl lg:text-5xl font-extrabold tracking-tight leading-tight text-[var(--text-primary)]">
+            <h1 className="text-3xl sm:text-4xl lg:text-[2.65rem] font-bold tracking-tight leading-snug sm:leading-[1.22] text-[var(--text-primary)]">
               {t(
                 'مدیریت رخدادهای فنی و همکاری امن با متخصصان، بدون افشای داده‌های محرمانه',
                 'Resolve Complex Incidents With Verified Experts—Without Exposing Raw Secrets'
               )}
             </h1>
 
-            <p className="text-sm sm:text-base text-[var(--text-secondary)] leading-relaxed">
-              {t(
-                'LogBridge جایگزین Sentry، Zabbix یا Prometheus نیست؛ بلکه رویدادهای آن‌ها را به رخدادهای ساختاریافته تبدیل می‌کند، شواهد حساس را با تایید انسانی پالایش می‌کند و مسیر امن همکاری با متخصصان و ذخیره دانش سازمانی را می‌سازد.',
+            <p className="text-sm sm:text-[15px] text-[var(--text-secondary)] leading-relaxed">
+              {lang === 'fa' ? (
+                <>
+                  <span className="bidi-tech font-semibold text-[var(--text-primary)]">LogBridge</span> جایگزین{' '}
+                  <span className="bidi-tech">Sentry</span>، <span className="bidi-tech">Zabbix</span> یا{' '}
+                  <span className="bidi-tech">Prometheus</span> نیست؛ بلکه رویدادهای آن‌ها را به رخدادهای ساختاریافته
+                  تبدیل می‌کند، شواهد حساس را با تأیید انسانی پالایش می‌کند و مسیر امن همکاری با متخصصان و ذخیره دانش
+                  سازمانی را می‌سازد.
+                </>
+              ) : (
                 'LogBridge does not replace Sentry, Zabbix, or Prometheus. It turns their scattered alerts into structured incidents, sanitizes sensitive evidence under explicit admin approval, connects vetted specialists, and preserves approved fixes as organizational knowledge.'
               )}
             </p>
@@ -88,187 +142,181 @@ export const LandingPage: React.FC = () => {
             <div className="flex flex-wrap items-center gap-3 pt-1">
               <Link
                 to="/login"
-                className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold whitespace-nowrap shadow-sm transition"
+                className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-semibold whitespace-nowrap shadow-sm transition"
               >
                 <span>{t('ورود به دموی تعاملی', 'Explore Interactive Demo')}</span>
                 <ArrowRight className="w-4 h-4 rtl:rotate-180" />
               </Link>
               <Link
                 to="/register-organization"
-                className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] hover:border-emerald-500 text-xs sm:text-sm font-bold whitespace-nowrap transition"
+                className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] hover:border-emerald-500 text-xs sm:text-sm font-semibold whitespace-nowrap transition"
               >
                 <span>{t('شروع فضای کار سازمان', 'Create Org Workspace')}</span>
               </Link>
               <Link
                 to="/experts/apply"
-                className="inline-flex items-center gap-1.5 px-3 py-3 text-xs sm:text-sm font-bold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-2.5 py-2.5 text-xs sm:text-sm font-semibold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap"
               >
                 <span>{t('ثبت‌نام متخصصان', 'Apply as Expert')}</span>
               </Link>
             </div>
 
-            <div className="grid grid-cols-3 gap-4 pt-3 border-t border-[var(--border-subtle)] text-xs">
+            <div className="grid grid-cols-3 gap-4 pt-4 border-t border-[var(--border-subtle)] text-xs">
               <div>
-                <span className="font-mono font-extrabold text-lg text-emerald-600 dark:text-emerald-400 tabular-nums block">
+                <span className="font-mono font-bold text-lg text-emerald-600 dark:text-emerald-400 tabular-nums block">
                   6
                 </span>
-                <span className="text-[var(--text-secondary)]">{t('ماژول پایش یکپارچه', 'Monitoring Modules')}</span>
-              </div>
-              <div>
-                <span className="font-mono font-extrabold text-lg text-emerald-600 dark:text-emerald-400 block">
-                  {t('تایید انسانی', 'Human Gate')}
+                <span className="text-[var(--text-secondary)]">
+                  {t('ماژول پایش یکپارچه', 'Monitoring Modules')}
                 </span>
-                <span className="text-[var(--text-secondary)]">{t('کنترل اشتراک شواهد', 'Before Expert Sharing')}</span>
               </div>
               <div>
-                <span className="font-mono font-extrabold text-lg text-emerald-600 dark:text-emerald-400 tabular-nums block">
+                <span className="font-bold text-base sm:text-lg text-emerald-600 dark:text-emerald-400 block">
+                  {t('تأیید انسانی', 'Human Gate')}
+                </span>
+                <span className="text-[var(--text-secondary)]">
+                  {t('کنترل اشتراک شواهد', 'Before Expert Sharing')}
+                </span>
+              </div>
+              <div>
+                <span className="font-mono font-bold text-lg text-emerald-600 dark:text-emerald-400 tabular-nums block">
                   4
                 </span>
-                <span className="text-[var(--text-secondary)]">{t('محیط مجزای دسترسی', 'Isolated Workspaces')}</span>
+                <span className="text-[var(--text-secondary)]">
+                  {t('محیط مجزای دسترسی', 'Isolated Workspaces')}
+                </span>
               </div>
             </div>
           </div>
 
-          <div className="lg:col-span-6">
-            <Suspense
-              fallback={
-                <div className="h-[360px] rounded-2xl bg-neutral-900 border border-neutral-800 flex items-center justify-center text-xs font-mono text-neutral-400">
-                  Loading Telemetry Core Visualization...
-                </div>
-              }
-            >
-              <Lazy3DCore variant="hero" />
-            </Suspense>
+          <div className="lg:col-span-7">
+            <HeroPipelineAnimation />
           </div>
         </div>
       </section>
 
-      {/* Core 5-Stage End-to-End Flow */}
-      <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
-          <div>
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+      {/* Core 5-Stage Sequential Pipeline Track (Open connected progression, no card grid) */}
+      <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2 pb-3 border-b border-[var(--border-subtle)]">
+          <div className="space-y-1">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400 block">
               {t('جریان اصلی محصول', 'Core Workflow')}
             </span>
-            <h2 className="text-xl sm:text-2xl font-extrabold">
-              {t('از هشدار خام تا راه‌حل تاییدشده و پایگاه دانش', 'From Raw Telemetry to Verified Resolution & Runbooks')}
+            <h2 className="text-xl sm:text-2xl font-bold text-[var(--text-primary)]">
+              {t(
+                'از هشدار خام تا راه‌حل تأییدشده و پایگاه دانش',
+                'From Raw Telemetry to Verified Resolution & Runbooks'
+              )}
             </h2>
           </div>
-          <Link to="/how-it-works" className="text-xs font-bold text-emerald-600 dark:text-emerald-400 hover:underline whitespace-nowrap">
+          <Link
+            to="/how-it-works"
+            className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:underline whitespace-nowrap"
+          >
             {t('مشاهده جزئیات کامل مراحل ←', 'Full 15-Step Breakdown →')}
           </Link>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-          {mvpStages.map((stage) => (
-            <div
-              key={stage.num}
-              className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-2"
-            >
-              <span className="font-mono text-xs font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
-                {stage.num}
-              </span>
-              <h3 className="text-sm font-extrabold text-[var(--text-primary)]">{stage.title}</h3>
+        <ol className="grid grid-cols-1 lg:grid-cols-5 gap-6 lg:gap-3 relative">
+          {mvpStages.map((stage, index) => (
+            <li key={stage.num} className="relative flex flex-col gap-2.5 lg:pe-4">
+              {/* Top progression rail */}
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-xs font-bold text-emerald-700 dark:text-emerald-400 tabular-nums shrink-0">
+                  {stage.num}
+                </span>
+                <span aria-hidden="true" className="h-px flex-1 bg-emerald-500/35" />
+                {index < mvpStages.length - 1 && (
+                  <span aria-hidden="true" className="text-emerald-600 dark:text-emerald-400 shrink-0">
+                    <ArrowRight className="w-3.5 h-3.5 hidden lg:block rtl:rotate-180" />
+                    <ArrowDown className="w-3.5 h-3.5 lg:hidden" />
+                  </span>
+                )}
+              </div>
+
+              <h3 className="text-sm font-bold text-[var(--text-primary)]">{stage.title}</h3>
               <p className="text-xs text-[var(--text-secondary)] leading-relaxed">{stage.desc}</p>
-            </div>
+            </li>
           ))}
-        </div>
+        </ol>
       </section>
 
-      {/* Why LogBridge Differs */}
+      {/* Why LogBridge Differs — Open Divided Editorial Columns */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-          {[
-            {
-              icon: Plug,
-              title: t('مکمل ابزارهای مانیتورینگ موجود', 'Complements Your Monitoring Stack'),
-              desc: t(
-                'به جای تعویض زیرساخت پایش فعلی، هشدارها و لاگ‌های Sentry، Zabbix و Prometheus را در یک چرخه رخداد یکپارچه می‌کند.',
-                'Connects to Sentry, Zabbix, and Prometheus so engineering teams keep their agents while gaining unified incident governance.'
-              ),
-            },
-            {
-              icon: Lock,
-              title: t('پالایش کنترل‌شده با ابطال خودکار تایید', 'Privacy Gate With Approval Invalidation'),
-              desc: t(
-                'داده‌های حساس قبل از خروج از سازمان پالایش می‌شوند؛ هر ویرایش تایید قبلی را باطل می‌کند و تا امضای مدیر چیزی منتشر نمی‌شود.',
-                'Raw telemetry stays inside your tenant. Sanitized artifacts track version digests, and any edit invalidates prior sharing approval.'
-              ),
-            },
-            {
-              icon: BookOpen,
-              title: t('حفظ راه‌حل‌های تاییدشده به عنوان دانش', 'Resolutions Preserved as Runbooks'),
-              desc: t(
-                'همکاری متخصص صرفاً با ثبت گزارش حل نهایی و تایید مدیر بسته می‌شود تا دانش فنی همیشه درون سازمان باقی بماند.',
-                'Approved expert Resolution Reports close the incident and automatically archive root-cause runbooks into your Knowledge Base.'
-              ),
-            },
-          ].map((card, i) => {
-            const Icon = card.icon;
+        <div className="border-y border-[var(--border-subtle)] bg-[var(--bg-surface)]/50 rounded-2xl grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x rtl:md:divide-x-reverse divide-[var(--border-subtle)]">
+          {differentiators.map((item, i) => {
+            const Icon = item.icon;
             return (
-              <div
-                key={i}
-                className="p-6 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3"
-              >
-                <div className="w-9 h-9 rounded-xl bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
-                  <Icon className="w-5 h-5" />
+              <div key={i} className="p-6 sm:p-7 space-y-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-xl bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                    <Icon className="w-4 h-4" />
+                  </div>
+                  <h3 className="text-sm sm:text-[15px] font-bold text-[var(--text-primary)]">
+                    {item.title}
+                  </h3>
                 </div>
-                <h3 className="text-base font-extrabold text-[var(--text-primary)]">{card.title}</h3>
-                <p className="text-xs text-[var(--text-secondary)] leading-relaxed">{card.desc}</p>
+                <p className="text-xs sm:text-[13px] text-[var(--text-secondary)] leading-relaxed">
+                  {item.desc}
+                </p>
               </div>
             );
           })}
         </div>
       </section>
 
-      {/* 6 Canonical Monitoring Domains Preview */}
+      {/* 6 Canonical Monitoring Modules — Crisp Hairline Matrix */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-          <div>
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+          <div className="space-y-1">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400 block">
               {t('ساختار پایش استاندارد', 'Canonical Taxonomy')}
             </span>
-            <h2 className="text-xl sm:text-2xl font-extrabold">{t('۶ ماژول یکپارچه پایش فنی', 'Six Canonical Monitoring Modules')}</h2>
+            <h2 className="text-xl sm:text-2xl font-bold text-[var(--text-primary)]">
+              {t('۶ ماژول یکپارچه پایش فنی', 'Six Canonical Monitoring Modules')}
+            </h2>
           </div>
-          <Link to="/domains" className="text-xs font-bold text-emerald-600 dark:text-emerald-400 hover:underline whitespace-nowrap">
+          <Link
+            to="/domains"
+            className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:underline whitespace-nowrap"
+          >
             {t('مشاهده جزئیات ۶ ماژول ←', 'Explore All 6 Modules →')}
           </Link>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-px bg-[var(--border-subtle)] rounded-2xl overflow-hidden border border-[var(--border-subtle)]">
           {CANONICAL_MODULES.map((m) => (
             <div
               key={m.id}
-              className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-2"
+              className="p-5 sm:p-6 bg-[var(--bg-card)] hover:bg-[var(--bg-surface)] transition-colors space-y-2"
             >
-              <div className="flex items-center justify-between">
-                <span className="font-mono text-xs font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono text-xs font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums">
                   0{m.order} · {m.shortTitle[lang]}
                 </span>
-                <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
               </div>
-              <h3 className="text-sm font-extrabold">{m.title[lang]}</h3>
+              <h3 className="text-sm font-bold text-[var(--text-primary)]">{m.title[lang]}</h3>
               <p className="text-xs text-[var(--text-secondary)] leading-relaxed">{m.subtitle[lang]}</p>
             </div>
           ))}
         </div>
       </section>
 
-      {/* Interactive Conceptual Architecture Diagram */}
+      {/* Interactive Three-Zone Operational Architecture Diagram */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <ConceptualArchitectureDiagram />
       </section>
 
       {/* CTA Strip */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="p-7 sm:p-8 rounded-3xl bg-neutral-900 dark:bg-[#292426] border border-neutral-800 text-white flex flex-col md:flex-row items-center justify-between gap-6">
+        <div className="p-7 sm:p-9 rounded-3xl bg-neutral-900 dark:bg-[#292426] border border-neutral-800 text-white flex flex-col md:flex-row items-center justify-between gap-6">
           <div className="space-y-2">
-            <h2 className="text-xl sm:text-2xl font-extrabold">
+            <h2 className="text-xl sm:text-2xl font-bold">
               {t('آماده آزمودن هر ۴ محیط LogBridge هستید؟', 'Ready to Walk Through All 4 LogBridge Environments?')}
             </h2>
-            <p className="text-xs sm:text-sm text-neutral-300 max-w-2xl">
+            <p className="text-xs sm:text-sm text-neutral-300 max-w-2xl leading-relaxed">
               {t(
-                'با حساب‌های دموی تفکیک‌شده وارد کنسول سازمان، میزکار متخصصان تاییدشده و پنل مدیر کل پلتفرم شوید.',
+                'با حساب‌های دموی تفکیک‌شده وارد کنسول سازمان، میزکار متخصصان تأییدشده و پنل مدیر کل پلتفرم شوید.',
                 'Sign in with role-isolated demo accounts to test Organization Onboarding, Incident Triage, Sanitization Approval, Expert Collaboration, and Platform Governance.'
               )}
             </p>
@@ -276,14 +324,14 @@ export const LandingPage: React.FC = () => {
           <div className="flex flex-wrap gap-3 shrink-0">
             <Link
               to="/login"
-              className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl bg-emerald-500 hover:bg-emerald-600 text-neutral-950 font-extrabold text-xs whitespace-nowrap transition"
+              className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl bg-emerald-500 hover:bg-emerald-600 text-neutral-950 font-bold text-xs whitespace-nowrap transition"
             >
               <Users className="w-4 h-4" />
               <span>{t('انتخاب حساب دمو', 'Choose Demo Account')}</span>
             </Link>
             <Link
               to="/docs"
-              className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl border border-neutral-700 hover:border-emerald-400 text-white font-bold text-xs whitespace-nowrap transition"
+              className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl border border-neutral-700 hover:border-emerald-400 text-white font-semibold text-xs whitespace-nowrap transition"
             >
               <span>{t('مطالعه مستندات معماری', 'Read Architecture Docs')}</span>
             </Link>

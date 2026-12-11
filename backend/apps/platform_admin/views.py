@@ -19,6 +19,7 @@ from apps.platform_admin.serializers import (
     PlatformAuditLogSerializer,
     PlatformExpertModerationSerializer,
     PlatformExpertSerializer,
+    PlatformExpertVerifySkillsSerializer,
     PlatformMarketplaceOpsSerializer,
     PlatformOrganizationActionSerializer,
     PlatformOrganizationSummarySerializer,
@@ -30,6 +31,7 @@ from apps.platform_admin.serializers import (
 from apps.platform_admin.services import (
     approve_org_support_session,
     deny_org_support_session,
+    get_platform_observability,
     get_platform_overview,
     inspect_org_via_support_session,
     list_org_support_sessions,
@@ -43,6 +45,7 @@ from apps.platform_admin.services import (
     revoke_org_support_session,
     revoke_platform_support_session,
     update_platform_organization_status,
+    verify_platform_expert_skills,
 )
 
 
@@ -72,6 +75,17 @@ class PlatformOverviewView(APIView):
     def get(self, request: Request) -> Response:
         overview = get_platform_overview(actor=request.user)
         return Response({"overview": overview}, status=status.HTTP_200_OK)
+
+
+class PlatformObservabilityView(APIView):
+    """Platform-wide sanitized health, latency, and pipeline backlog observability."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(tags=["Platform Governance"], summary="Get platform runtime and pipeline observability")
+    def get(self, request: Request) -> Response:
+        observability = get_platform_observability(actor=request.user)
+        return Response({"observability": observability}, status=status.HTTP_200_OK)
 
 
 class PlatformOrganizationListView(APIView):
@@ -246,6 +260,32 @@ class PlatformExpertSuspendView(APIView):
             is_collaboration_permitted=False,
             reason=serializer.validated_data.get("reason", ""),
             correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {"expert": PlatformExpertSerializer(expert).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class PlatformExpertVerifySkillsView(APIView):
+    """Verify or unverify specific technical skills on an external ExpertProfile."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Platform Governance"],
+        summary="Verify or unverify specific expert technical skills",
+        request=PlatformExpertVerifySkillsSerializer,
+        responses={200: PlatformExpertSerializer()},
+    )
+    def post(self, request: Request, expert_id: uuid.UUID) -> Response:
+        serializer = PlatformExpertVerifySkillsSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        expert = verify_platform_expert_skills(
+            actor=request.user,
+            expert_id=expert_id,
+            correlation_id=_get_correlation_id(request),
+            **serializer.validated_data,
         )
         return Response(
             {"expert": PlatformExpertSerializer(expert).data},

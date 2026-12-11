@@ -6,8 +6,10 @@ from apps.platform_admin.views import (
     PlatformAuditLogListView,
     PlatformExpertListView,
     PlatformExpertSuspendView,
+    PlatformExpertVerifySkillsView,
     PlatformExpertVerifyView,
     PlatformMarketplaceOpsListView,
+    PlatformObservabilityView,
     PlatformOrganizationListView,
     PlatformOrganizationReactivateView,
     PlatformOrganizationSuspendView,
@@ -19,6 +21,7 @@ from apps.platform_admin.views import (
 
 urlpatterns = [
     path("overview/", PlatformOverviewView.as_view(), name="platform-overview"),
+    path("observability/", PlatformObservabilityView.as_view(), name="platform-observability"),
     path("organizations/", PlatformOrganizationListView.as_view(), name="platform-org-list"),
     path(
         "organizations/<uuid:org_id>/suspend/",
@@ -35,6 +38,11 @@ urlpatterns = [
         "experts/<uuid:expert_id>/verify/",
         PlatformExpertVerifyView.as_view(),
         name="platform-expert-verify",
+    ),
+    path(
+        "experts/<uuid:expert_id>/verify-skills/",
+        PlatformExpertVerifySkillsView.as_view(),
+        name="platform-expert-verify-skills",
     ),
     path(
         "experts/<uuid:expert_id>/suspend/",

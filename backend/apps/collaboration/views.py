@@ -29,6 +29,7 @@ from apps.collaboration.serializers import (
     EvidenceShareSummarySerializer,
     ExpertCollaborationSerializer,
     ExpertDiscoverySerializer,
+    ExpertMatchCriteriaSerializer,
     ExpertOwnProfileSerializer,
     ExpertProfileWriteSerializer,
     ExpertProposalOwnSerializer,
@@ -43,6 +44,7 @@ from apps.collaboration.serializers import (
     OrganizationResolutionReviewSerializer,
     PublicKnowledgeArticleSerializer,
     SkillSerializer,
+    serialize_expert_match_response,
 )
 from apps.collaboration.services import (
     accept_collaboration_invitation,
@@ -80,6 +82,8 @@ from apps.collaboration.services import (
     preview_evidence_for_collaboration,
     publish_collaboration_to_marketplace,
     publish_knowledge_article,
+    recommend_experts_for_collaboration,
+    recommend_experts_for_incident,
     register_or_update_expert_profile,
     reject_collaboration_invitation,
     review_expert_resolution,
@@ -88,6 +92,7 @@ from apps.collaboration.services import (
     submit_expert_resolution,
     withdraw_expert_proposal,
 )
+from apps.core.pagination import StandardResultsSetPagination
 from apps.organizations.tenancy import resolve_organization_for_user
 
 
@@ -106,6 +111,20 @@ def _parse_optional_uuid(raw_value: str | None, param_name: str) -> uuid.UUID | 
         return uuid.UUID(raw_value.strip())
     except ValueError as exc:
         raise ValidationError({param_name: [f"Query parameter '{param_name}' must be a valid UUID."]}) from exc
+
+
+def _paginated_or_list_response(
+    *,
+    request: Request,
+    items: list[object],
+    serializer_cls: type,
+) -> Response:
+    if "page" in request.query_params or "page_size" in request.query_params:
+        paginator = StandardResultsSetPagination()
+        page = paginator.paginate_queryset(items, request)
+        if page is not None:
+            return paginator.get_paginated_response(serializer_cls(page, many=True).data)
+    return Response({"results": serializer_cls(items, many=True).data}, status=status.HTTP_200_OK)
 
 
 # ---------------------------------------------------------------------------
@@ -154,6 +173,111 @@ class OrganizationExpertDiscoveryView(APIView):
         )
 
 
+def _parse_match_query_params(request: Request) -> dict[str, object]:
+    raw_skills = request.query_params.get("skills")
+    skill_slugs: list[str] | None = None
+    if raw_skills is not None:
+        skill_slugs = [s.strip() for s in raw_skills.split(",") if s.strip()]
+
+    raw_techs = request.query_params.get("technologies")
+    techs: list[str] | None = None
+    if raw_techs is not None:
+        techs = [s.strip() for s in raw_techs.split(",") if s.strip()]
+
+    payload: dict[str, object] = {}
+    if skill_slugs is not None:
+        payload["required_skill_slugs"] = skill_slugs
+    if techs is not None:
+        payload["required_technologies"] = techs
+    if "min_experience_years" in request.query_params and request.query_params.get("min_experience_years", "").strip():
+        payload["minimum_experience_years"] = request.query_params.get("min_experience_years")
+    if "require_verified_skills" in request.query_params:
+        raw_ver = (request.query_params.get("require_verified_skills") or "").strip().lower()
+        if raw_ver in {"true", "1", "yes"}:
+            payload["require_verified_skills"] = True
+        elif raw_ver in {"false", "0", "no"}:
+            payload["require_verified_skills"] = False
+    if request.query_params.get("availability_status"):
+        payload["availability_status"] = request.query_params.get("availability_status")
+    if "include_unavailable" in request.query_params:
+        payload["include_unavailable"] = (request.query_params.get("include_unavailable") or "").strip().lower() in {"true", "1", "yes"}
+    if "limit" in request.query_params and request.query_params.get("limit", "").strip():
+        payload["limit"] = request.query_params.get("limit")
+    serializer = ExpertMatchCriteriaSerializer(data=payload)
+    serializer.is_valid(raise_exception=True)
+    return dict(serializer.validated_data)
+
+
+class OrganizationIncidentExpertMatchView(APIView):
+    """Recommend & explain external experts for an incident without auto-granting access."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(tags=["Collaboration"], summary="Recommend matched experts for an incident")
+    def get(self, request: Request, slug: str, incident_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        criteria = _parse_match_query_params(request)
+        match_payload = recommend_experts_for_incident(
+            organization=org,
+            actor=request.user,
+            incident_id=incident_id,
+            **criteria,
+        )
+        return Response(serialize_expert_match_response(match_payload), status=status.HTTP_200_OK)
+
+    @extend_schema(
+        tags=["Collaboration"],
+        summary="Recommend matched experts for an incident using explicit criteria",
+        request=ExpertMatchCriteriaSerializer,
+    )
+    def post(self, request: Request, slug: str, incident_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = ExpertMatchCriteriaSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        match_payload = recommend_experts_for_incident(
+            organization=org,
+            actor=request.user,
+            incident_id=incident_id,
+            **serializer.validated_data,
+        )
+        return Response(serialize_expert_match_response(match_payload), status=status.HTTP_200_OK)
+
+
+class OrganizationCollaborationExpertMatchView(APIView):
+    """Recommend & explain external experts for a collaboration request without auto-granting access."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(tags=["Collaboration"], summary="Recommend matched experts for a collaboration request")
+    def get(self, request: Request, slug: str, collab_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        criteria = _parse_match_query_params(request)
+        match_payload = recommend_experts_for_collaboration(
+            organization=org,
+            actor=request.user,
+            collab_id=collab_id,
+            **criteria,
+        )
+        return Response(serialize_expert_match_response(match_payload), status=status.HTTP_200_OK)
+
+    @extend_schema(
+        tags=["Collaboration"],
+        summary="Recommend matched experts for a collaboration request using explicit criteria",
+        request=ExpertMatchCriteriaSerializer,
+    )
+    def post(self, request: Request, slug: str, collab_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = ExpertMatchCriteriaSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        match_payload = recommend_experts_for_collaboration(
+            organization=org,
+            actor=request.user,
+            collab_id=collab_id,
+            **serializer.validated_data,
+        )
+        return Response(serialize_expert_match_response(match_payload), status=status.HTTP_200_OK)
+
+
 class OrganizationCollaborationListCreateView(APIView):
     """List incident-scoped collaboration requests or create a new request."""
 
@@ -176,9 +300,10 @@ class OrganizationCollaborationListCreateView(APIView):
             incident_id=_parse_optional_uuid(request.query_params.get("incident_id"), "incident_id"),
             status_filter=request.query_params.get("status"),
         )
-        return Response(
-            {"results": CollaborationRequestOrgSerializer(items, many=True).data},
-            status=status.HTTP_200_OK,
+        return _paginated_or_list_response(
+            request=request,
+            items=items,
+            serializer_cls=CollaborationRequestOrgSerializer,
         )
 
     @extend_schema(
@@ -514,9 +639,10 @@ class OrganizationKnowledgeArticleListCreateView(APIView):
             ),
             search=request.query_params.get("search"),
         )
-        return Response(
-            {"results": KnowledgeArticleOrgSerializer(articles, many=True).data},
-            status=status.HTTP_200_OK,
+        return _paginated_or_list_response(
+            request=request,
+            items=articles,
+            serializer_cls=KnowledgeArticleOrgSerializer,
         )
 
     @extend_schema(
@@ -910,9 +1036,10 @@ class PublicKnowledgeArticleListView(APIView):
             search=request.query_params.get("search"),
             module=request.query_params.get("module"),
         )
-        return Response(
-            {"results": PublicKnowledgeArticleSerializer(articles, many=True).data},
-            status=status.HTTP_200_OK,
+        return _paginated_or_list_response(
+            request=request,
+            items=articles,
+            serializer_cls=PublicKnowledgeArticleSerializer,
         )
 
 
@@ -1086,9 +1213,10 @@ class ExpertMarketplaceOpportunityListView(APIView):
             skill_slug=request.query_params.get("skill"),
             search=request.query_params.get("search"),
         )
-        return Response(
-            {"results": MarketplaceOpportunitySerializer(items, many=True).data},
-            status=status.HTTP_200_OK,
+        return _paginated_or_list_response(
+            request=request,
+            items=items,
+            serializer_cls=MarketplaceOpportunitySerializer,
         )
 
 

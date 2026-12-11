@@ -8,6 +8,7 @@ from apps.collaboration.views import (
     OrganizationCollaborationCancelView,
     OrganizationCollaborationCompleteView,
     OrganizationCollaborationDetailView,
+    OrganizationCollaborationExpertMatchView,
     OrganizationCollaborationInviteView,
     OrganizationCollaborationListCreateView,
     OrganizationCollaborationMessagesView,
@@ -20,6 +21,7 @@ from apps.collaboration.views import (
     OrganizationEvidencePreviewView,
     OrganizationEvidenceShareView,
     OrganizationExpertDiscoveryView,
+    OrganizationIncidentExpertMatchView,
     OrganizationKnowledgeArticleApproveView,
     OrganizationKnowledgeArticleDetailView,
     OrganizationKnowledgeArticleListCreateView,
@@ -29,6 +31,11 @@ from apps.collaboration.views import (
 urlpatterns = [
     path("experts/", OrganizationExpertDiscoveryView.as_view(), name="org-expert-discovery"),
     path(
+        "incidents/<uuid:incident_id>/match-experts/",
+        OrganizationIncidentExpertMatchView.as_view(),
+        name="org-incident-match-experts",
+    ),
+    path(
         "collaborations/",
         OrganizationCollaborationListCreateView.as_view(),
         name="org-collab-list-create",
@@ -37,6 +44,11 @@ urlpatterns = [
         "collaborations/<uuid:collab_id>/",
         OrganizationCollaborationDetailView.as_view(),
         name="org-collab-detail",
+    ),
+    path(
+        "collaborations/<uuid:collab_id>/match-experts/",
+        OrganizationCollaborationExpertMatchView.as_view(),
+        name="org-collab-match-experts",
     ),
     path(
         "collaborations/<uuid:collab_id>/invite/",

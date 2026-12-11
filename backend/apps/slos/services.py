@@ -371,18 +371,24 @@ def list_slos(
         qs = qs.filter(status=ServiceLevelObjective.Status.ACTIVE)
 
     candidates = list(qs)
-    visible = [
-        slo
-        for slo in candidates
-        if has_permission(
-            actor,
-            "slo.view",
-            organization,
-            resource=slo.service,
-            environment=slo.environment,
-            resource_access_policy=resource_access_policy,
-        )
-    ]
+    perm_cache: dict[tuple[uuid.UUID | None, uuid.UUID | None], bool] = {}
+
+    def _can_view_slo(slo: ServiceLevelObjective) -> bool:
+        key = (slo.service_id, slo.environment_id)
+        allowed = perm_cache.get(key)
+        if allowed is None:
+            allowed = has_permission(
+                actor,
+                "slo.view",
+                organization,
+                resource=slo.service,
+                environment=slo.environment,
+                resource_access_policy=resource_access_policy,
+            )
+            perm_cache[key] = allowed
+        return allowed
+
+    visible = [slo for slo in candidates if _can_view_slo(slo)]
 
     if not visible:
         _assert_any_scope_permission(

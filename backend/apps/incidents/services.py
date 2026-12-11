@@ -751,18 +751,24 @@ def list_incidents(
         )
 
     candidates = list(qs)
-    visible = [
-        inc
-        for inc in candidates
-        if has_permission(
-            actor,
-            "incident.view",
-            organization,
-            resource=inc.service,
-            environment=inc.environment,
-            resource_access_policy=resource_access_policy,
-        )
-    ]
+    perm_cache: dict[tuple[uuid.UUID | None, uuid.UUID | None], bool] = {}
+
+    def _can_view_inc(inc: Incident) -> bool:
+        key = (inc.service_id, inc.environment_id)
+        allowed = perm_cache.get(key)
+        if allowed is None:
+            allowed = has_permission(
+                actor,
+                "incident.view",
+                organization,
+                resource=inc.service,
+                environment=inc.environment,
+                resource_access_policy=resource_access_policy,
+            )
+            perm_cache[key] = allowed
+        return allowed
+
+    visible = [inc for inc in candidates if _can_view_inc(inc)]
 
     if not visible:
         _assert_any_scope_permission(
@@ -1084,18 +1090,24 @@ def list_incident_alerts(
         .filter(organization=organization, incident=incident)
         .order_by("-is_primary", "-correlated_at")
     )
-    return [
-        link.alert
-        for link in links
-        if has_permission(
-            actor,
-            "incident.view",
-            organization,
-            resource=link.alert.service,
-            environment=link.alert.environment,
-            resource_access_policy=resource_access_policy,
-        )
-    ]
+    perm_cache: dict[tuple[uuid.UUID | None, uuid.UUID | None], bool] = {}
+
+    def _can_view_alert(alert: Alert) -> bool:
+        key = (alert.service_id, alert.environment_id)
+        allowed = perm_cache.get(key)
+        if allowed is None:
+            allowed = has_permission(
+                actor,
+                "incident.view",
+                organization,
+                resource=alert.service,
+                environment=alert.environment,
+                resource_access_policy=resource_access_policy,
+            )
+            perm_cache[key] = allowed
+        return allowed
+
+    return [link.alert for link in links if _can_view_alert(link.alert)]
 
 
 def get_incident_evidence_and_health_context(
@@ -1604,6 +1616,81 @@ def _transition_incident_status(
                 metadata=meta,
                 occurred_at=now,
             )
+
+            if target_status == Incident.Status.CLOSED:
+                from apps.collaboration.models import (
+                    CollaborationAccessGrant,
+                    CollaborationMessage,
+                    CollaborationRequest,
+                )
+
+                open_collabs = list(
+                    CollaborationRequest.objects.select_for_update(of=("self",), no_key=True)
+                    .filter(
+                        organization=locked_org,
+                        incident=incident,
+                        status__in=list(CollaborationRequest.NON_TERMINAL_STATUSES),
+                    )
+                    .order_by("id")
+                )
+                revoked_grants_count = CollaborationAccessGrant.objects.filter(
+                    organization=locked_org,
+                    incident=incident,
+                    status=CollaborationAccessGrant.Status.ACTIVE,
+                ).update(
+                    status=CollaborationAccessGrant.Status.REVOKED,
+                    revoked_at=now,
+                    revoked_by=actor,
+                    revoked_by_membership=actor_membership,
+                    revocation_reason="Incident closed.",
+                    updated_at=now,
+                )
+                terminated_collab_ids: list[str] = []
+                for collab in open_collabs:
+                    prev_collab_status = collab.status
+                    if prev_collab_status in {
+                        CollaborationRequest.Status.ACCEPTED,
+                        CollaborationRequest.Status.ACTIVE,
+                    }:
+                        collab.status = CollaborationRequest.Status.COMPLETED
+                        collab.completed_at = now
+                        collab.completed_by = actor
+                        collab.completed_by_membership = actor_membership
+                    else:
+                        collab.status = CollaborationRequest.Status.CANCELLED
+                        collab.cancelled_at = now
+                        collab.cancelled_by = actor
+                        collab.cancelled_by_membership = actor_membership
+                    collab.full_clean()
+                    collab.save()
+                    terminated_collab_ids.append(str(collab.id))
+                    if prev_collab_status != CollaborationRequest.Status.DRAFT:
+                        CollaborationMessage.objects.create(
+                            organization=locked_org,
+                            collaboration_request=collab,
+                            sender=actor,
+                            sender_role=CollaborationMessage.SenderRole.SYSTEM,
+                            message_type=CollaborationMessage.MessageType.SYSTEM,
+                            content=(
+                                f"Incident closed by {actor.email}. "
+                                "External collaboration terminated and access grants revoked."
+                            ),
+                        )
+
+                if revoked_grants_count > 0 or terminated_collab_ids:
+                    record_authorization_audit(
+                        organization=locked_org,
+                        actor=actor,
+                        action="collaboration.access_revoked",
+                        target_type="incident",
+                        target_id=incident.id,
+                        correlation_id=correlation_id,
+                        metadata={
+                            "reason": "incident_closed",
+                            "revoked_grants_count": revoked_grants_count,
+                            "terminated_collaboration_ids": terminated_collab_ids,
+                        },
+                    )
 
             record_authorization_audit(
                 organization=locked_org,
