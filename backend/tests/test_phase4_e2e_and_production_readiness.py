@@ -75,6 +75,20 @@ def _auth_client(user: AccountUser) -> APIClient:
     return client
 
 
+def _format_unexpected_response(resp) -> str:
+    headers = getattr(resp, "headers", None)
+    content_type = headers.get("Content-Type", "") if headers is not None else resp.get("Content-Type", "")
+    if hasattr(resp, "data"):
+        body = repr(resp.data)
+    else:
+        raw_content = getattr(resp, "content", b"")
+        if isinstance(raw_content, bytes):
+            body = raw_content.decode("utf-8", errors="replace")[:500]
+        else:
+            body = str(raw_content)[:500]
+    return f"status={resp.status_code}, content_type={content_type!r}, body={body}"
+
+
 def _ingest_webhook_event(
     *,
     key_id: str,
@@ -87,7 +101,7 @@ def _ingest_webhook_event(
 ) -> dict:
     client = APIClient()
     resp = client.post(
-        "/api/v1/telemetry/ingest/webhook/",
+        "/api/v1/telemetry/webhooks/generic/",
         {
             "event_type": event_type,
             "severity": severity,
@@ -96,11 +110,10 @@ def _ingest_webhook_event(
             "attributes": attributes or {},
         },
         format="json",
-        HTTP_X_INGESTION_KEY_ID=key_id,
-        HTTP_X_INGESTION_SECRET=raw_secret,
+        HTTP_AUTHORIZATION=f"Bearer {key_id}.{raw_secret}",
     )
-    assert resp.status_code in (200, 201, 202), resp.data
-    return resp.data
+    assert resp.status_code in (200, 201, 202), _format_unexpected_response(resp)
+    return resp.data if hasattr(resp, "data") else resp.json()
 
 
 def _setup_three_tier_org(*, prefix: str):
@@ -708,11 +721,11 @@ class TestPhase4EndToEndAndProductionReadiness:
             ).status_code
             == 200
         )
-        public_kb = e2_client.get("/api/v1/knowledge/?search=PostgreSQL")
+        public_kb = e2_client.get("/api/v1/knowledge/public/?search=PostgreSQL")
         assert public_kb.status_code == 200
         assert any(item["id"] == article_id for item in public_kb.data["results"])
 
-        paged_kb = e2_client.get("/api/v1/knowledge/?search=PostgreSQL&page=1&page_size=1")
+        paged_kb = e2_client.get("/api/v1/knowledge/public/?search=PostgreSQL&page=1&page_size=1")
         assert paged_kb.status_code == 200
         assert paged_kb.data["count"] >= 1
         assert len(paged_kb.data["results"]) == 1
@@ -776,7 +789,7 @@ class TestPhase4EndToEndAndProductionReadiness:
 
         # Unauthenticated health probe returns correlation + timing headers
         anon = APIClient()
-        health_resp = anon.get("/api/v1/health/", HTTP_X_CORRELATION_ID="corr-health-check-01")
+        health_resp = anon.get("/api/health/", HTTP_X_CORRELATION_ID="corr-health-check-01")
         assert health_resp.status_code == 200
         assert health_resp["X-Correlation-ID"] == "corr-health-check-01"
         assert float(health_resp["X-Response-Time-Ms"]) >= 0.0

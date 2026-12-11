@@ -5,7 +5,7 @@ LogBridge is implemented as a Django 5 + DRF + PostgreSQL 16 modular monolith (`
 
 | App | Domain Responsibility |
 | --- | --- |
-| `apps.core` | Health probes (`/api/v1/health/`), request correlation & latency middleware (`RequestObservabilityMiddleware`), bounded runtime observability collector, pagination, sanitized error envelopes. |
+| `apps.core` | Health probes (`/api/health/`), request correlation & latency middleware (`RequestObservabilityMiddleware`), bounded runtime observability collector, pagination, sanitized error envelopes. |
 | `apps.accounts` | Custom email-based `User`, JWT access tokens (short-lived + `tv` version revocation), rotated `HttpOnly` refresh cookies, CSRF protection, email verification & password reset flows. |
 | `apps.organizations` | Multi-tenant `Organization` isolation, `OrganizationMembership`, member invitations, `404` anti-enumeration cross-tenant boundary enforcement. |
 | `apps.rbac` | Centralized catalog-backed RBAC (`Permission`, `Role`, `MembershipRole`, `ResourceMembershipRole`, `ServiceAccessGrant`, `EnvironmentAccessGrant`, `AuthorizationAuditLog`). Supports global, organization, service, and restricted-environment scopes. |

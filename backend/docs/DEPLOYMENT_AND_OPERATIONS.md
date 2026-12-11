@@ -16,7 +16,7 @@
   - Propagates incoming sanitized `X-Correlation-ID` / `X-Request-ID` or generates a UUID4 correlation ID.
   - Emits `X-Correlation-ID` and `X-Response-Time-Ms` headers on every response.
   - Records bounded in-process latency (avg, p95, max), 4xx/5xx counts, and slow requests (`LOGBRIDGE_SLOW_REQUEST_MS`, default `1000` ms) without logging Authorization headers, cookies, or request bodies.
-- **Public Health Probe**: `GET /api/v1/health/` executes `SELECT 1` and returns `200 {"status": "ok", "database": "connected"}` or `503 {"status": "error", "database": "unavailable"}`.
+- **Public Health Probe**: `GET /api/health/` executes `SELECT 1` and returns `200 {"status": "ok", "database": "connected"}` or `503 {"status": "error", "database": "unavailable"}`.
 - **Platform Admin Observability (`GET /api/v1/platform/observability/`)**:
   - Restricted strictly to verified `PlatformAdmin` superusers.
   - Returns live DB probe latency, applied migration count, bounded HTTP runtime latency/error metrics, 24h `RawTelemetryRecord` ingestion health (processed/duplicate/failed/retryable counts), `ServiceIntegration` status counts, and overdue grant/invitation/support-session sweep backlogs.

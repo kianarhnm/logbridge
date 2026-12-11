@@ -21,6 +21,8 @@ from datetime import timedelta
 
 import pytest
 from django.contrib.auth import get_user_model
+from django.db import transaction
+from django.db.models import Max
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -204,28 +206,40 @@ def _setup_org_stack(*, prefix: str = "p3"):
         description="Elevated 5xx errors and SQL pool timeouts on order-api.",
         severity="critical",
     )
-    IncidentRootCauseAssessment.objects.create(
-        organization=org,
-        incident=incident,
-        assessment_version=1,
-        trigger_reason="test_seed",
-        is_latest=True,
-        top_candidate_service=db_svc,
-        top_confidence_score=0.88,
-        top_confidence_level=IncidentRootCauseAssessment.ConfidenceLevel.HIGH,
-        assessment_payload={
-            "candidates": [
-                {
-                    "service_id": str(db_svc.id),
-                    "service_slug": db_svc.slug,
-                    "service_name": db_svc.name,
-                    "score": 0.88,
-                    "confidence_level": "high",
-                    "classification": "primary_suspect",
-                }
-            ]
-        },
-    )
+    with transaction.atomic():
+        IncidentRootCauseAssessment.objects.filter(
+            organization=org,
+            incident=incident,
+            is_latest=True,
+        ).update(is_latest=False, updated_at=timezone.now())
+        next_version = (
+            IncidentRootCauseAssessment.objects.filter(incident=incident).aggregate(
+                max_ver=Max("assessment_version")
+            )["max_ver"]
+            or 0
+        ) + 1
+        IncidentRootCauseAssessment.objects.create(
+            organization=org,
+            incident=incident,
+            assessment_version=next_version,
+            trigger_reason="test_seed",
+            is_latest=True,
+            top_candidate_service=db_svc,
+            top_confidence_score=0.88,
+            top_confidence_level=IncidentRootCauseAssessment.ConfidenceLevel.HIGH,
+            assessment_payload={
+                "candidates": [
+                    {
+                        "service_id": str(db_svc.id),
+                        "service_slug": db_svc.slug,
+                        "service_name": db_svc.name,
+                        "score": 0.88,
+                        "confidence_level": "high",
+                        "classification": "primary_suspect",
+                    }
+                ]
+            },
+        )
     return {
         "platform_admin": platform_admin,
         "admin_client": admin_client,
