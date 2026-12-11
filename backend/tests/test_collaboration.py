@@ -30,12 +30,19 @@ from rest_framework.test import APIClient
 
 from apps.accounts.models import User as AccountUser
 from apps.accounts.tokens import issue_token_pair_for_user
+from apps.alerts.models import Alert, AlertRule
 from apps.collaboration.models import (
     CollaborationAccessGrant,
     CollaborationMessage,
     CollaborationRequest,
     EvidenceShare,
 )
+from apps.collaboration.sanitization import (
+    find_unsafe_patterns,
+    redact_sensitive_text,
+    validate_sanitized_payload_safe,
+)
+from apps.incidents.models import IncidentAlert
 from apps.incidents.services import create_incident
 from apps.monitoring.services import activate_organization_module, assign_service_monitoring_module
 from apps.organizations.models import Organization, OrganizationMembership
@@ -924,3 +931,286 @@ def test_concurrency_races_accept_cancel_and_evidence_versioning() -> None:
         collaboration_request=req3,
         status=CollaborationAccessGrant.Status.ACTIVE,
     ).exists()
+
+
+@pytest.mark.django_db
+def test_evidence_sharing_validation_sanitization_and_access_controls() -> None:
+    """Regression suite covering evidence sharing contracts, sanitization, RBAC, tenancy, and grants."""
+    import hashlib
+
+    ctx = _setup_northstar_stack(prefix="evcov")
+    org = ctx["org"]
+    owner = ctx["owner"]
+    owner_client = ctx["owner_client"]
+    svc = ctx["service"]
+    staging = ctx["staging"]
+    staging_inc = ctx["staging_incident"]
+    prod_inc = ctx["prod_incident"]
+
+    # Add LogEvent + correlated Alert containing Authorization: Bearer, secret assignments, and internal host/IP
+    now = timezone.now()
+    bearer_log = LogEvent.objects.create(
+        organization=org,
+        service=svc,
+        environment=staging,
+        raw_record=ctx["raw_rec"],
+        monitoring_module=CanonicalModule.SOFTWARE,
+        event_type="AUTH_HEADER_LEAK_FAILURE",
+        occurred_at=now,
+        received_at=now,
+        severity=LogEvent.Severity.CRITICAL,
+        message=(
+            "Upstream timeout with Authorization: Bearer secret_prod_jwt_abc123 "
+            "and password=PlaintextSecretPass42 token=sk_live_abc1234567890"
+        ),
+        attributes={
+            "db_password": "SuperSecretDbPassword!",
+            "internal_ip": "10.24.8.15",
+            "host": "db.internal",
+        },
+        fingerprint=hashlib.sha256(b"evcov-bearer-log-fp").hexdigest(),
+    )
+    rule = AlertRule.objects.create(
+        organization=org,
+        service=svc,
+        environment=staging,
+        name="Auth Header Failure Rule",
+        monitoring_module=CanonicalModule.SOFTWARE,
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={"event_type": "AUTH_HEADER_LEAK_FAILURE"},
+        severity=LogEvent.Severity.CRITICAL,
+        created_by=owner,
+    )
+    alert = Alert.objects.create(
+        organization=org,
+        service=svc,
+        environment=staging,
+        rule=rule,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Auth Header Failure Alert",
+        description="Failed calling upstream Authorization: Bearer api_secret_tok_999",
+        severity=LogEvent.Severity.CRITICAL,
+        first_detected_at=now,
+        last_detected_at=now,
+        fingerprint=hashlib.sha256(b"evcov-alert-fp").hexdigest(),
+        last_log_event=bearer_log,
+    )
+    IncidentAlert.objects.create(
+        organization=org,
+        incident=staging_inc,
+        alert=alert,
+        is_primary=True,
+    )
+
+    expert_user = _create_verified_user(email="evcov.expert@external.dev")
+    expert_client = _auth_client(expert_user)
+    expert_id = expert_client.post(
+        "/api/v1/expert/profile/",
+        {"headline": "Evidence Security Specialist", "skill_slugs": ["postgresql"]},
+        format="json",
+    ).data["expert_profile"]["id"]
+
+    collab_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/",
+        {
+            "incident_id": str(staging_inc.id),
+            "title": "Sanitization and scope validation check",
+            "problem_description": "Verify Authorization: Bearer redaction and scope checks.",
+            "required_skill_slugs": ["postgresql"],
+            "selected_expert_id": expert_id,
+            "send_invite": True,
+        },
+        format="json",
+    )
+    assert collab_resp.status_code == 201
+    collab_id = collab_resp.data["collaboration"]["id"]
+    assert expert_client.post(
+        f"/api/v1/expert/collaborations/{collab_id}/accept/",
+        {},
+        format="json",
+    ).status_code == 200
+
+    # 1. Valid evidence sharing with Authorization: Bearer + alerts + log_events + service_health (and default scope)
+    preview_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/evidence-preview/",
+        {"shared_scope": {"categories": ["incident_summary", "alerts", "log_events", "service_health"]}},
+        format="json",
+    )
+    assert preview_resp.status_code == 200
+
+    share_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/evidence-shares/",
+        {"shared_scope": {"categories": ["incident_summary", "alerts", "log_events", "service_health"]}},
+        format="json",
+    )
+    assert share_resp.status_code == 201
+    share_payload_text = str(share_resp.data["evidence_share"]["shared_payload"])
+
+    default_share_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/evidence-shares/",
+        {},
+        format="json",
+    )
+    assert default_share_resp.status_code == 201
+    assert default_share_resp.data["evidence_share"]["version"] == 2
+
+    # 2 & 3. Unsupported categories and missing/malformed shared_scope -> HTTP 400
+    invalid_scope_payloads = [
+        {"shared_scope": {"categories": ["raw_telemetry"]}},
+        {"shared_scope": {"categories": ["unknown_category"]}},
+        {"shared_scope": {"categories": [123]}},
+        {"shared_scope": {"categories": [""]}},
+        {"shared_scope": {"categories": []}},
+        {"shared_scope": {"categories": None}},
+        {"shared_scope": {"categories": "log_events"}},
+        {"shared_scope": {"unexpected_key": ["alerts"]}},
+        {"shared_scope": "not-an-object"},
+        {"shared_scope": None},
+    ]
+    for bad_body in invalid_scope_payloads:
+        assert (
+            owner_client.post(
+                f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/evidence-preview/",
+                bad_body,
+                format="json",
+            ).status_code
+            == 400
+        )
+        assert (
+            owner_client.post(
+                f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/evidence-shares/",
+                bad_body,
+                format="json",
+            ).status_code
+            == 400
+        )
+
+    # 7. Evidence sanitization and restricted-data exclusion
+    for leaked_secret in (
+        "secret_prod_jwt_abc123",
+        "api_secret_tok_999",
+        "PlaintextSecretPass42",
+        "sk_live_abc1234567890",
+        "SuperSecretDbPassword!",
+        "RAW_TELEMETRY_SECRET_DO_NOT_EXPOSE",
+        "PROD_ONLY_CONFIDENTIAL_EVENT",
+        "db.internal",
+        "10.24.8.15",
+    ):
+        assert leaked_secret not in share_payload_text
+
+    # Redaction must be idempotent while unredacted bypass strings remain rejected
+    cleaned_auth, _ = redact_sensitive_text("Authorization: Bearer secret_prod_jwt_abc123")
+    assert find_unsafe_patterns(cleaned_auth) == []
+    validate_sanitized_payload_safe({"message": cleaned_auth}, path="shared_payload")
+    assert find_unsafe_patterns("password=[REDACTED]real_secret") == ["secret_assignment"]
+    assert find_unsafe_patterns("Authorization: Bearer [REDACTED_TOKEN]leak") == [
+        "secret_assignment"
+    ]
+    with pytest.raises(DjangoValidationError):
+        validate_sanitized_payload_safe(
+            {"message": "password=[REDACTED]real_secret"},
+            path="shared_payload",
+        )
+
+    # 5. Unauthorized org access (403 for missing evidence permissions & missing restricted env access)
+    limited_member_user = _create_verified_user(email="evcov.viewer@northstar.dev")
+    limited_membership = _add_member(org, limited_member_user)
+    viewer_role = create_custom_role(
+        organization=org,
+        name="Collab Viewer Only",
+        scope_type=ScopeType.ORGANIZATION,
+        permission_codes=["organization.view", "incident.view", "expert_request.view"],
+        actor=owner,
+    )
+    assign_role_to_membership(
+        organization=org,
+        membership_id=limited_membership.id,
+        role_id=viewer_role.id,
+        actor=owner,
+    )
+    limited_client = _auth_client(limited_member_user)
+    assert (
+        limited_client.post(
+            f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/evidence-preview/",
+            {"shared_scope": {"categories": ["incident_summary"]}},
+            format="json",
+        ).status_code
+        == 403
+    )
+    assert (
+        limited_client.post(
+            f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/evidence-shares/",
+            {"shared_scope": {"categories": ["incident_summary"]}},
+            format="json",
+        ).status_code
+        == 403
+    )
+
+    org_admin = _create_verified_user(email="evcov.admin@northstar.dev")
+    admin_membership = _add_member(org, org_admin)
+    admin_role = org.roles.get(slug="organization-admin")
+    assign_role_to_membership(
+        organization=org,
+        membership_id=admin_membership.id,
+        role_id=admin_role.id,
+        actor=owner,
+    )
+    admin_client = _auth_client(org_admin)
+    prod_collab = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/",
+        {
+            "incident_id": str(prod_inc.id),
+            "title": "Restricted Production Collab",
+            "problem_description": "Restricted environment evidence check.",
+        },
+        format="json",
+    )
+    assert prod_collab.status_code == 201
+    prod_collab_id = prod_collab.data["collaboration"]["id"]
+    assert (
+        admin_client.post(
+            f"/api/v1/organizations/{org.slug}/collaborations/{prod_collab_id}/evidence-shares/",
+            {"shared_scope": {"categories": ["incident_summary"]}},
+            format="json",
+        ).status_code
+        == 403
+    )
+
+    # 6. Cross-tenant isolation (404 anti-enumeration)
+    other_owner = _create_verified_user(email="evcov.other@southstar.dev")
+    other_client = _auth_client(other_owner)
+    _create_org_via_api(other_client, name="Southstar Corp", slug="evcov-southstar")
+    for method, url in (
+        ("get", f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/evidence-shares/"),
+        ("post", f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/evidence-shares/"),
+        ("post", f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/evidence-preview/"),
+    ):
+        resp = getattr(other_client, method)(
+            url,
+            {"shared_scope": {"categories": ["incident_summary"]}},
+            format="json",
+        )
+        assert resp.status_code == 404
+
+    # 4. Expired and revoked access grants immediately block expert evidence access (403)
+    grant = CollaborationAccessGrant.objects.get(collaboration_request_id=collab_id)
+    CollaborationAccessGrant.objects.filter(pk=grant.pk).update(
+        expires_at=timezone.now() - timedelta(minutes=5)
+    )
+    assert (
+        expert_client.get(f"/api/v1/expert/collaborations/{collab_id}/evidence/").status_code
+        == 403
+    )
+    assert (
+        owner_client.post(
+            f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/revoke-access/",
+            {"reason": "Evidence check revocation"},
+            format="json",
+        ).status_code
+        == 200
+    )
+    assert (
+        expert_client.get(f"/api/v1/expert/collaborations/{collab_id}/evidence/").status_code
+        == 403
+    )

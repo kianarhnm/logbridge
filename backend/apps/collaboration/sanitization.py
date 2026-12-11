@@ -70,7 +70,10 @@ _REDACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "secret_assignment",
         re.compile(
-            r"(?i)\b(password|passwd|secret|client_secret|api_key|apikey|token|access_token|refresh_token|authorization|private_key)\b(\s*[:=]\s*)([^\s,;'\"]+)"
+            r"(?i)\b(password|passwd|secret|client_secret|api_key|apikey|token|access_token|refresh_token|authorization|private_key)\b"
+            r"(\s*[:=]\s*)"
+            r"(?!(?:\[REDACTED(?:_[A-Z0-9_]+)?\]|Bearer\s+\[REDACTED_TOKEN\])(?=$|[\s,;'\")\}\]]))"
+            r"([^\s,;'\"]+)"
         ),
         r"\1\2[REDACTED]",
     ),

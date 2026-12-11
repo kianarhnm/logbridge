@@ -123,11 +123,29 @@ def _resolve_skills_for_assignment(skill_items: list[dict[str, Any]] | list[str]
 
 
 def _normalize_shared_scope(shared_scope: dict[str, Any] | None) -> dict[str, Any]:
-    raw_categories = (
-        shared_scope.get("categories")
-        if isinstance(shared_scope, dict) and shared_scope.get("categories") is not None
-        else DEFAULT_EVIDENCE_CATEGORIES
-    )
+    if shared_scope is None:
+        raw_categories: Any = DEFAULT_EVIDENCE_CATEGORIES
+    elif not isinstance(shared_scope, dict):
+        raise ValidationError(
+            {"shared_scope": ["shared_scope must be a JSON object."]},
+            code="invalid_shared_scope",
+        )
+    else:
+        unexpected_keys = set(shared_scope.keys()) - {"categories"}
+        if unexpected_keys:
+            raise ValidationError(
+                {
+                    "shared_scope": [
+                        f"Unsupported shared_scope key(s): {', '.join(sorted(unexpected_keys))}."
+                    ]
+                },
+                code="invalid_shared_scope",
+            )
+        if "categories" in shared_scope:
+            raw_categories = shared_scope["categories"]
+        else:
+            raw_categories = DEFAULT_EVIDENCE_CATEGORIES
+
     if not isinstance(raw_categories, list) or not raw_categories:
         raise ValidationError(
             {"shared_scope": ["Select at least one evidence category to share."]},
@@ -135,7 +153,12 @@ def _normalize_shared_scope(shared_scope: dict[str, Any] | None) -> dict[str, An
         )
     normalized_categories: list[str] = []
     for cat in raw_categories:
-        code = str(cat).strip().lower()
+        if not isinstance(cat, str) or not cat.strip():
+            raise ValidationError(
+                {"shared_scope": [f"Unsupported evidence category '{cat}'."]},
+                code="unsupported_evidence_category",
+            )
+        code = cat.strip().lower()
         if code not in ALLOWED_EVIDENCE_CATEGORIES:
             raise ValidationError(
                 {"shared_scope": [f"Unsupported evidence category '{cat}'."]},
