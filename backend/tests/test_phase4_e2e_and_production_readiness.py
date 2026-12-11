@@ -14,6 +14,7 @@ Covers all 8 required end-to-end scenarios plus Phase 4 security, reliability, a
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import timedelta
 
 import pytest
@@ -333,7 +334,8 @@ class TestPhase4EndToEndAndProductionReadiness:
     def test_scenario_8_and_3_and_4_and_5_and_6_cascade_rca_matching_close_revocation_and_sweep(
         self,
     ):
-        stack = _setup_three_tier_org(prefix="p4cascade")
+        prefix = f"p4cascade-{uuid.uuid4().hex[:8]}"
+        stack = _setup_three_tier_org(prefix=prefix)
         org = stack["org"]
         owner = stack["owner"]
         owner_client = stack["owner_client"]
