@@ -548,11 +548,14 @@ def correlate_alert_to_incident(
             if new_incident.last_alert_at is not None
             else detected_at
         )
-        Incident.objects.filter(pk=new_incident.pk).update(
-            occurrence_count=F("occurrence_count") + 1,
-            last_alert_at=new_last_alert,
-            updated_at=now,
-        )
+        race_update_kwargs: dict[str, Any] = {
+            "occurrence_count": F("occurrence_count") + 1,
+            "last_alert_at": new_last_alert,
+            "updated_at": now,
+        }
+        if _SEVERITY_RANK.get(alert.severity, 0) > _SEVERITY_RANK.get(new_incident.severity, 0):
+            race_update_kwargs["severity"] = alert.severity
+        Incident.objects.filter(pk=new_incident.pk).update(**race_update_kwargs)
         new_incident.refresh_from_db()
         if existing_link is None:
             IncidentAlert.objects.create(

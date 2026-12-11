@@ -57,6 +57,22 @@ ALLOWED_ALERT_TRANSITIONS: dict[str, frozenset[str]] = {
     Alert.Status.RESOLVED: frozenset({Alert.Status.REOPENED}),
 }
 
+_ALERT_SEVERITY_RANK: dict[str, int] = {
+    LogEvent.Severity.DEBUG: 1,
+    LogEvent.Severity.INFO: 2,
+    LogEvent.Severity.WARNING: 3,
+    LogEvent.Severity.ERROR: 4,
+    LogEvent.Severity.CRITICAL: 5,
+}
+
+
+def _max_severity(*severities: str) -> str:
+    """Return the highest-ranking valid LogEvent.Severity among inputs (never downgrades)."""
+    valid = [sev for sev in severities if sev in _ALERT_SEVERITY_RANK]
+    if not valid:
+        return LogEvent.Severity.ERROR
+    return max(valid, key=lambda sev: _ALERT_SEVERITY_RANK[sev])
+
 
 def _resolve_rule_target_scope(
     *,
@@ -1088,11 +1104,14 @@ def _increment_existing_active_alert(
         and (now - active_alert.last_notified_at) < timedelta(seconds=rule.cooldown_seconds)
     )
     new_last_detected = max(active_alert.last_detected_at, log_event.occurred_at)
+    effective_severity = _max_severity(active_alert.severity, rule.severity, log_event.severity)
     update_kwargs: dict[str, Any] = {
         "occurrence_count": F("occurrence_count") + 1,
         "last_detected_at": new_last_detected,
         "updated_at": now,
     }
+    if effective_severity != active_alert.severity:
+        update_kwargs["severity"] = effective_severity
     if log_event.occurred_at >= active_alert.last_detected_at:
         update_kwargs["last_log_event"] = log_event
     if not in_cooldown:
@@ -1274,8 +1293,14 @@ def evaluate_alerts_for_log_event(log_event: LogEvent) -> list[AlertRuleEvaluati
 
             if resolved_alert is not None and rule.reopen_on_recurrence:
                 new_last_detected = max(resolved_alert.last_detected_at, log_event.occurred_at)
+                reopened_severity = _max_severity(
+                    resolved_alert.severity,
+                    rule.severity,
+                    log_event.severity,
+                )
                 Alert.objects.filter(pk=resolved_alert.pk).update(
                     status=Alert.Status.REOPENED,
+                    severity=reopened_severity,
                     reopened_at=now,
                     reopened_by=None,
                     reopened_by_membership=None,
@@ -1369,7 +1394,7 @@ def evaluate_alerts_for_log_event(log_event: LogEvent) -> list[AlertRuleEvaluati
                 monitoring_module=rule.monitoring_module,
                 title=title,
                 description=description,
-                severity=rule.severity,
+                severity=_max_severity(rule.severity, log_event.severity),
                 status=Alert.Status.OPEN,
                 first_detected_at=log_event.occurred_at,
                 last_detected_at=log_event.occurred_at,

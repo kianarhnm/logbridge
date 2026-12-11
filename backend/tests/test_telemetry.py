@@ -25,6 +25,7 @@ Covers:
 
 from __future__ import annotations
 
+import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -42,6 +43,9 @@ from rest_framework.test import APIClient
 
 from apps.accounts.models import User as AccountUser
 from apps.accounts.tokens import issue_token_pair_for_user
+from apps.alerts.models import Alert, AlertRule
+from apps.alerts.services import create_alert_rule
+from apps.incidents.models import Incident
 from apps.monitoring.services import (
     activate_organization_module,
     assign_service_monitoring_module,
@@ -73,11 +77,15 @@ from apps.telemetry.models import (
     MAX_TELEMETRY_PAYLOAD_BYTES,
     IngestionCredential,
     LogEvent,
+    MetricPoint,
+    MetricSeries,
     RawTelemetryRecord,
 )
 from apps.telemetry.services import (
+    NormalizationError,
     compute_event_fingerprint,
     create_ingestion_credential,
+    normalize_generic_webhook_payload,
     reprocess_raw_telemetry_record,
 )
 
@@ -926,3 +934,287 @@ def test_webhook_rate_limiting_and_hard_delete_blocks() -> None:
         raw.delete()
     with pytest.raises(DjangoValidationError):
         event.delete()
+
+
+@pytest.mark.django_db
+def test_digest_and_fingerprint_validators_enforce_normalized_sha256_hex() -> None:
+    """Telemetry and alert digest/fingerprint fields normalize hex and reject non-SHA256 values on persistence and API paths."""
+    sync_permission_catalog()
+    owner = _create_verified_user(email="tel.sha256@example.com")
+    owner_client = _auth_client(owner)
+    org = _create_org_via_api(owner_client, name="SHA256 Ops", slug="sha256-ops")
+    service, env = _setup_software_service_and_env(owner=owner, org=org)
+    cred, secret = create_ingestion_credential(
+        organization=org,
+        actor=owner,
+        service_id=service.id,
+        environment_id=env.id,
+        name="sha256-hook",
+    )
+    rule = create_alert_rule(
+        organization=org,
+        actor=owner,
+        service_id=service.id,
+        environment_id=env.id,
+        name="SHA256 Event Rule",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={"event_type": "sha256.api.alert"},
+        severity=LogEvent.Severity.ERROR,
+        cooldown_seconds=0,
+    )
+
+    now = timezone.now()
+    valid_upper = hashlib.sha256(b"valid-sha256-seed").hexdigest().upper()
+    valid_lower = valid_upper.lower()
+
+    raw = RawTelemetryRecord.objects.create(
+        organization=org,
+        credential=cred,
+        service=service,
+        environment=env,
+        payload_bytes=2,
+        payload={},
+        payload_hash=f"  {valid_upper}  ",
+    )
+    raw.refresh_from_db()
+    assert raw.payload_hash == valid_lower
+
+    log_event = LogEvent.objects.create(
+        organization=org,
+        service=service,
+        environment=env,
+        raw_record=raw,
+        event_type="app.check",
+        severity=LogEvent.Severity.ERROR,
+        message="Valid fingerprint",
+        occurred_at=now,
+        received_at=now,
+        fingerprint=f"  {valid_upper}  ",
+    )
+    log_event.refresh_from_db()
+    assert log_event.fingerprint == valid_lower
+
+    series = MetricSeries.objects.create(
+        organization=org,
+        service=service,
+        environment=env,
+        name="http_requests_total",
+        metric_type=MetricSeries.MetricType.SUM,
+        series_fingerprint=valid_upper,
+    )
+    series.refresh_from_db()
+    assert series.series_fingerprint == valid_lower
+
+    point = MetricPoint.objects.create(
+        organization=org,
+        service=service,
+        environment=env,
+        series=series,
+        timestamp=now,
+        value=1.0,
+        point_fingerprint=valid_upper,
+    )
+    point.refresh_from_db()
+    assert point.point_fingerprint == valid_lower
+
+    persisted_alert = Alert.objects.create(
+        organization=org,
+        service=service,
+        environment=env,
+        rule=rule,
+        title="Valid hex alert",
+        first_detected_at=now,
+        last_detected_at=now,
+        fingerprint=f"  {valid_upper}  ",
+        last_log_event=log_event,
+    )
+    persisted_alert.refresh_from_db()
+    assert persisted_alert.fingerprint == valid_lower
+
+    # Verify invalid digests cannot persist via Model.objects.create()
+    invalid_values = ("fp-e2e-1", "a" * 63, "a" * 65, "g" * 64, "   ")
+    for idx, bad in enumerate(invalid_values):
+        with pytest.raises(DjangoValidationError) as cred_exc:
+            IngestionCredential.objects.create(
+                organization=org,
+                service=service,
+                environment=env,
+                name=f"bad-cred-{idx}",
+                secret_hash=bad,
+                created_by=owner,
+            )
+        assert "secret_hash" in cred_exc.value.message_dict
+
+        with pytest.raises(DjangoValidationError) as raw_exc:
+            RawTelemetryRecord.objects.create(
+                organization=org,
+                credential=cred,
+                service=service,
+                environment=env,
+                payload_bytes=2,
+                payload={},
+                payload_hash=bad,
+            )
+        assert "payload_hash" in raw_exc.value.message_dict
+
+        with pytest.raises(DjangoValidationError) as log_exc:
+            LogEvent.objects.create(
+                organization=org,
+                service=service,
+                environment=env,
+                raw_record=raw,
+                event_type="app.check",
+                severity=LogEvent.Severity.ERROR,
+                message="Bad fingerprint",
+                occurred_at=now,
+                received_at=now,
+                fingerprint=bad,
+            )
+        assert "fingerprint" in log_exc.value.message_dict
+
+        with pytest.raises(DjangoValidationError) as series_exc:
+            MetricSeries.objects.create(
+                organization=org,
+                service=service,
+                environment=env,
+                name=f"bad_series_{idx}",
+                metric_type=MetricSeries.MetricType.GAUGE,
+                series_fingerprint=bad,
+            )
+        assert "series_fingerprint" in series_exc.value.message_dict
+
+        with pytest.raises(DjangoValidationError) as point_exc:
+            MetricPoint.objects.create(
+                organization=org,
+                service=service,
+                environment=env,
+                series=series,
+                timestamp=now,
+                value=2.0,
+                point_fingerprint=bad,
+            )
+        assert "point_fingerprint" in point_exc.value.message_dict
+
+        with pytest.raises(DjangoValidationError) as alert_exc:
+            Alert.objects.create(
+                organization=org,
+                service=service,
+                environment=env,
+                rule=rule,
+                title=f"Bad hex alert {idx}",
+                first_detected_at=now,
+                last_detected_at=now,
+                fingerprint=bad,
+            )
+        assert "fingerprint" in alert_exc.value.message_dict
+
+    # Verify real HTTP webhook ingestion produces valid lowercase 64-char SHA-256 hex across Raw -> Log -> Alert -> Incident
+    hook_client = APIClient()
+    api_resp = hook_client.post(
+        "/api/v1/telemetry/webhooks/generic/",
+        data=json.dumps(
+            {
+                "event_id": "sha256-api-1",
+                "event_type": "sha256.api.alert",
+                "severity": "error",
+                "message": "Verify end-to-end SHA-256 digests",
+            }
+        ),
+        content_type="application/json",
+        HTTP_AUTHORIZATION=f"Bearer {cred.key_id}.{secret}",
+    )
+    assert api_resp.status_code == 201
+    api_body = api_resp.json()
+    api_raw = RawTelemetryRecord.objects.get(pk=api_body["raw_record_id"])
+    api_log = LogEvent.objects.get(pk=api_body["log_event_id"])
+    api_alert = Alert.objects.get(rule=rule, last_log_event=api_log)
+    api_incident = Incident.objects.get(organization=org, source_alert=api_alert)
+    for digest in (
+        api_raw.payload_hash,
+        api_log.fingerprint,
+        api_alert.fingerprint,
+        api_incident.correlation_key,
+    ):
+        assert len(digest) == 64
+        assert digest == digest.lower()
+        assert all(ch in "0123456789abcdef" for ch in digest)
+
+
+
+@pytest.mark.django_db
+def test_webhook_normalization_preserves_all_severities_and_aliases() -> None:
+    """Webhook normalization and ingestion preserve canonical severities and supported aliases."""
+    now = timezone.now()
+    expected_map = {
+        "debug": LogEvent.Severity.DEBUG,
+        "trace": LogEvent.Severity.DEBUG,
+        "info": LogEvent.Severity.INFO,
+        "informational": LogEvent.Severity.INFO,
+        "warn": LogEvent.Severity.WARNING,
+        "warning": LogEvent.Severity.WARNING,
+        "err": LogEvent.Severity.ERROR,
+        "error": LogEvent.Severity.ERROR,
+        "crit": LogEvent.Severity.CRITICAL,
+        "critical": LogEvent.Severity.CRITICAL,
+        "fatal": LogEvent.Severity.CRITICAL,
+    }
+    for raw_level, expected_severity in expected_map.items():
+        normalized = normalize_generic_webhook_payload(
+            payload={
+                "event_type": "severity.check",
+                "severity": raw_level.upper(),
+                "message": f"Check {raw_level}",
+            },
+            received_at=now,
+        )
+        assert normalized["severity"] == expected_severity
+
+    with pytest.raises(NormalizationError) as bad_sev:
+        normalize_generic_webhook_payload(
+            payload={
+                "event_type": "severity.check",
+                "severity": "unknown-level",
+                "message": "Invalid",
+            },
+            received_at=now,
+        )
+    assert bad_sev.value.code == "invalid_severity"
+
+    sync_permission_catalog()
+    owner = _create_verified_user(email="tel.sev@example.com")
+    owner_client = _auth_client(owner)
+    org = _create_org_via_api(owner_client, name="Severity Ops", slug="severity-ops")
+    service, env = _setup_software_service_and_env(owner=owner, org=org)
+    cred, secret = create_ingestion_credential(
+        organization=org,
+        actor=owner,
+        service_id=service.id,
+        environment_id=env.id,
+        name="severity-hook",
+    )
+
+    hook_client = APIClient()
+    for idx, (raw_level, expected_severity) in enumerate(
+        (
+            ("warning", LogEvent.Severity.WARNING),
+            ("error", LogEvent.Severity.ERROR),
+            ("critical", LogEvent.Severity.CRITICAL),
+            ("fatal", LogEvent.Severity.CRITICAL),
+        )
+    ):
+        resp = hook_client.post(
+            "/api/v1/telemetry/webhooks/generic/",
+            data=json.dumps(
+                {
+                    "event_id": f"sev-evt-{idx}",
+                    "event_type": "billing.check",
+                    "severity": raw_level,
+                    "message": f"Webhook {raw_level}",
+                }
+            ),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {cred.key_id}.{secret}",
+        )
+        assert resp.status_code == 201
+        event = LogEvent.objects.get(organization=org, source_event_id=f"sev-evt-{idx}")
+        assert event.severity == expected_severity

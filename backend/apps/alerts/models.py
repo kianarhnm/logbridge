@@ -14,6 +14,7 @@ Design invariants:
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from django.conf import settings
@@ -32,6 +33,8 @@ from apps.core.models import UUIDTimestampedModel
 from apps.monitoring.models import normalize_canonical_module_code
 from apps.rbac.catalog import CanonicalModule
 from apps.telemetry.models import LogEvent
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class AlertRule(UUIDTimestampedModel):
@@ -482,10 +485,12 @@ class Alert(UUIDTimestampedModel):
             raise ValidationError({"severity": f"Unsupported severity '{self.severity}'."})
         if self.status not in self.Status.values:
             raise ValidationError({"status": f"Unsupported alert status '{self.status}'."})
-        if not self.fingerprint or len(self.fingerprint) != 64:
+        fp = self.fingerprint.strip().lower() if isinstance(self.fingerprint, str) else ""
+        if not _SHA256_HEX_RE.fullmatch(fp):
             raise ValidationError(
                 {"fingerprint": "Alert fingerprint must be a 64-character SHA-256 hex digest."}
             )
+        self.fingerprint = fp
         if self.occurrence_count < 1:
             raise ValidationError(
                 {"occurrence_count": "Alert occurrence_count must be >= 1."}

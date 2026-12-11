@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import math
+import re
 import secrets
 from datetime import datetime
 from typing import Any
@@ -32,6 +33,18 @@ from django.utils import timezone
 
 from apps.core.models import UUIDTimestampedModel
 from apps.rbac.catalog import CanonicalModule
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _validate_sha256_hex(value: Any, *, field_name: str, error_message: str) -> str:
+    """Normalize and validate that a digest/fingerprint is a 64-character lowercase SHA-256 hex string."""
+    if not isinstance(value, str):
+        raise ValidationError({field_name: error_message})
+    normalized = value.strip().lower()
+    if not _SHA256_HEX_RE.fullmatch(normalized):
+        raise ValidationError({field_name: error_message})
+    return normalized
 
 MAX_TELEMETRY_PAYLOAD_BYTES = 65536
 MAX_OTLP_PAYLOAD_BYTES = 1_048_576
@@ -236,10 +249,11 @@ class IngestionCredential(UUIDTimestampedModel):
         if not self.key_id:
             raise ValidationError({"key_id": "Credential key_id cannot be blank."})
 
-        if not self.secret_hash or len(self.secret_hash) != 64:
-            raise ValidationError(
-                {"secret_hash": "Credential secret_hash must be a valid SHA-256 hex digest."}
-            )
+        self.secret_hash = _validate_sha256_hex(
+            self.secret_hash,
+            field_name="secret_hash",
+            error_message="Credential secret_hash must be a valid SHA-256 hex digest.",
+        )
 
         if self.source_type != self.SourceType.GENERIC_WEBHOOK:
             raise ValidationError(
@@ -436,10 +450,11 @@ class RawTelemetryRecord(UUIDTimestampedModel):
             raise ValidationError(
                 {"payload_bytes": f"Payload exceeds {max_bytes} bytes."}
             )
-        if not self.payload_hash or len(self.payload_hash) != 64:
-            raise ValidationError(
-                {"payload_hash": "Payload hash must be a 64-character SHA-256 hex digest."}
-            )
+        self.payload_hash = _validate_sha256_hex(
+            self.payload_hash,
+            field_name="payload_hash",
+            error_message="Payload hash must be a 64-character SHA-256 hex digest.",
+        )
         if self.credential_id is None and self.integration_credential_id is None:
             raise ValidationError(
                 {"credential": "A scoped webhook credential or integration credential is required."}
@@ -653,10 +668,11 @@ class LogEvent(UUIDTimestampedModel):
         if self.severity not in self.Severity.values:
             raise ValidationError({"severity": f"Unsupported severity '{self.severity}'."})
 
-        if not self.fingerprint or len(self.fingerprint) != 64:
-            raise ValidationError(
-                {"fingerprint": "Event fingerprint must be a 64-character SHA-256 hex digest."}
-            )
+        self.fingerprint = _validate_sha256_hex(
+            self.fingerprint,
+            field_name="fingerprint",
+            error_message="Event fingerprint must be a 64-character SHA-256 hex digest.",
+        )
 
         if self.attributes is None:
             self.attributes = {}
@@ -823,10 +839,11 @@ class MetricSeries(UUIDTimestampedModel):
             raise ValidationError({"metric_type": f"Unsupported metric_type '{self.metric_type}'."})
         if self.temporality not in self.Temporality.values:
             raise ValidationError({"temporality": f"Unsupported temporality '{self.temporality}'."})
-        if not self.series_fingerprint or len(self.series_fingerprint) != 64:
-            raise ValidationError(
-                {"series_fingerprint": "Series fingerprint must be a 64-character SHA-256 hex digest."}
-            )
+        self.series_fingerprint = _validate_sha256_hex(
+            self.series_fingerprint,
+            field_name="series_fingerprint",
+            error_message="Series fingerprint must be a 64-character SHA-256 hex digest.",
+        )
         if self.attributes is None:
             self.attributes = {}
         elif not isinstance(self.attributes, dict):
@@ -955,10 +972,11 @@ class MetricPoint(UUIDTimestampedModel):
         self.value = float(self.value)
         if self.value_type not in self.ValueType.values:
             raise ValidationError({"value_type": f"Unsupported value_type '{self.value_type}'."})
-        if not self.point_fingerprint or len(self.point_fingerprint) != 64:
-            raise ValidationError(
-                {"point_fingerprint": "Point fingerprint must be a 64-character SHA-256 hex digest."}
-            )
+        self.point_fingerprint = _validate_sha256_hex(
+            self.point_fingerprint,
+            field_name="point_fingerprint",
+            error_message="Point fingerprint must be a 64-character SHA-256 hex digest.",
+        )
         if not isinstance(self.timestamp, datetime):
             raise ValidationError({"timestamp": "Metric point timestamp must be a valid datetime."})
         if self.series_id is not None:

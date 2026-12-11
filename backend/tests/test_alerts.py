@@ -34,6 +34,7 @@ from apps.accounts.models import User as AccountUser
 from apps.accounts.tokens import issue_token_pair_for_user
 from apps.alerts.models import Alert, AlertRule, AlertRuleEvaluation
 from apps.alerts.services import create_alert_rule, evaluate_alerts_for_log_event
+from apps.incidents.models import Incident
 from apps.monitoring.services import (
     activate_organization_module,
     assign_service_monitoring_module,
@@ -905,3 +906,246 @@ def test_concurrent_alert_creation_and_atomic_occurrence_counts() -> None:
     alerts = list(Alert.objects.filter(rule=rule))
     assert len(alerts) == 1
     assert alerts[0].occurrence_count == workers
+
+
+@pytest.mark.django_db
+def test_alert_and_incident_severity_escalate_monotonically_on_higher_severity_events() -> None:
+    """Matching CRITICAL LogEvents escalate ERROR alerts and incidents without downgrading later."""
+    sync_permission_catalog()
+    owner = _create_verified_user(email="alert.sev.esc@example.com")
+    owner_client = _auth_client(owner)
+    org = _create_org_via_api(owner_client, name="Escalation Ops", slug="escalation-ops")
+    service, staging, _, stg_key, stg_sec, _, _ = _setup_service_with_software_webhook(
+        owner=owner,
+        org=org,
+    )
+
+    escalating_rule = create_alert_rule(
+        organization=org,
+        actor=owner,
+        service_id=service.id,
+        environment_id=staging.id,
+        name="Billing Timeout Escalation",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={
+            "event_type": "BILLING_TIMEOUT",
+            "severity_in": [LogEvent.Severity.ERROR, LogEvent.Severity.CRITICAL],
+        },
+        severity=LogEvent.Severity.ERROR,
+        cooldown_seconds=0,
+    )
+
+    status_1, _ = _post_webhook(
+        key_id=stg_key,
+        secret=stg_sec,
+        payload={
+            "event_id": "esc-1",
+            "event_type": "BILLING_TIMEOUT",
+            "severity": "error",
+            "message": "Initial billing timeout",
+        },
+    )
+    assert status_1 == 201
+
+    alert = Alert.objects.get(rule=escalating_rule)
+    assert alert.severity == LogEvent.Severity.ERROR
+    assert alert.occurrence_count == 1
+    incident = Incident.objects.get(organization=org, source_alert=alert)
+    assert incident.severity == LogEvent.Severity.ERROR
+
+    status_2, _ = _post_webhook(
+        key_id=stg_key,
+        secret=stg_sec,
+        payload={
+            "event_id": "esc-2",
+            "event_type": "BILLING_TIMEOUT",
+            "severity": "critical",
+            "message": "Database pool exhausted",
+        },
+    )
+    assert status_2 == 201
+
+    alert.refresh_from_db()
+    incident.refresh_from_db()
+    assert alert.severity == LogEvent.Severity.CRITICAL
+    assert alert.occurrence_count == 2
+    assert incident.severity == LogEvent.Severity.CRITICAL
+
+    status_3, _ = _post_webhook(
+        key_id=stg_key,
+        secret=stg_sec,
+        payload={
+            "event_id": "esc-3",
+            "event_type": "BILLING_TIMEOUT",
+            "severity": "error",
+            "message": "Follow-up error should not downgrade",
+        },
+    )
+    assert status_3 == 201
+
+    alert.refresh_from_db()
+    incident.refresh_from_db()
+    assert alert.severity == LogEvent.Severity.CRITICAL
+    assert alert.occurrence_count == 3
+    assert incident.severity == LogEvent.Severity.CRITICAL
+
+    direct_rule = create_alert_rule(
+        organization=org,
+        actor=owner,
+        service_id=service.id,
+        environment_id=staging.id,
+        name="Direct Critical Event",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={
+            "event_type": "AUTH_OUTAGE",
+            "severity_in": [LogEvent.Severity.ERROR, LogEvent.Severity.CRITICAL],
+        },
+        severity=LogEvent.Severity.ERROR,
+        cooldown_seconds=0,
+    )
+    status_4, _ = _post_webhook(
+        key_id=stg_key,
+        secret=stg_sec,
+        payload={
+            "event_id": "esc-direct-1",
+            "event_type": "AUTH_OUTAGE",
+            "severity": "critical",
+            "message": "Immediate outage",
+        },
+    )
+    assert status_4 == 201
+
+    direct_alert = Alert.objects.get(rule=direct_rule)
+    assert direct_alert.severity == LogEvent.Severity.CRITICAL
+    direct_incident = Incident.objects.get(organization=org, source_alert=direct_alert)
+    assert direct_incident.severity == LogEvent.Severity.CRITICAL
+
+    reopen_rule = create_alert_rule(
+        organization=org,
+        actor=owner,
+        service_id=service.id,
+        environment_id=staging.id,
+        name="Reopen Escalation",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={
+            "event_type": "CACHE_FAILURE",
+            "severity_in": [LogEvent.Severity.ERROR, LogEvent.Severity.CRITICAL],
+        },
+        severity=LogEvent.Severity.ERROR,
+        cooldown_seconds=0,
+        reopen_on_recurrence=True,
+    )
+    assert (
+        _post_webhook(
+            key_id=stg_key,
+            secret=stg_sec,
+            payload={
+                "event_id": "esc-reopen-1",
+                "event_type": "CACHE_FAILURE",
+                "severity": "error",
+                "message": "Cache degraded",
+            },
+        )[0]
+        == 201
+    )
+    reopen_alert = Alert.objects.get(rule=reopen_rule)
+    assert reopen_alert.severity == LogEvent.Severity.ERROR
+    reopen_incident = Incident.objects.get(organization=org, source_alert=reopen_alert)
+    assert reopen_incident.severity == LogEvent.Severity.ERROR
+    resolve_resp = owner_client.post(
+        f"/api/v1/organizations/escalation-ops/alerts/{reopen_alert.id}/resolve/",
+        {},
+        format="json",
+    )
+    assert resolve_resp.status_code == 200
+    assert (
+        _post_webhook(
+            key_id=stg_key,
+            secret=stg_sec,
+            payload={
+                "event_id": "esc-reopen-2",
+                "event_type": "CACHE_FAILURE",
+                "severity": "critical",
+                "message": "Cache completely down",
+            },
+        )[0]
+        == 201
+    )
+    reopen_alert.refresh_from_db()
+    reopen_incident.refresh_from_db()
+    assert reopen_alert.status == Alert.Status.REOPENED
+    assert reopen_alert.severity == LogEvent.Severity.CRITICAL
+    assert reopen_incident.severity == LogEvent.Severity.CRITICAL
+
+    cooldown_rule = create_alert_rule(
+        organization=org,
+        actor=owner,
+        service_id=service.id,
+        environment_id=staging.id,
+        name="Cooldown Escalation",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={
+            "event_type": "QUEUE_STALL",
+            "severity_in": [LogEvent.Severity.ERROR, LogEvent.Severity.CRITICAL],
+        },
+        severity=LogEvent.Severity.ERROR,
+        cooldown_seconds=300,
+    )
+    assert (
+        _post_webhook(
+            key_id=stg_key,
+            secret=stg_sec,
+            payload={
+                "event_id": "esc-cd-1",
+                "event_type": "QUEUE_STALL",
+                "severity": "error",
+                "message": "Queue stalled",
+            },
+        )[0]
+        == 201
+    )
+    cd_alert = Alert.objects.get(rule=cooldown_rule)
+    cd_incident = Incident.objects.get(organization=org, source_alert=cd_alert)
+    assert cd_alert.severity == LogEvent.Severity.ERROR
+    assert cd_incident.severity == LogEvent.Severity.ERROR
+
+    assert (
+        _post_webhook(
+            key_id=stg_key,
+            secret=stg_sec,
+            payload={
+                "event_id": "esc-cd-2",
+                "event_type": "QUEUE_STALL",
+                "severity": "critical",
+                "message": "Queue deadlocked during cooldown",
+            },
+        )[0]
+        == 201
+    )
+    cd_alert.refresh_from_db()
+    cd_incident.refresh_from_db()
+    assert cd_alert.severity == LogEvent.Severity.CRITICAL
+    assert cd_alert.occurrence_count == 2
+    assert cd_incident.severity == LogEvent.Severity.CRITICAL
+    assert AlertRuleEvaluation.objects.filter(
+        rule=cooldown_rule,
+        outcome=AlertRuleEvaluation.Outcome.COOLDOWN_SUPPRESSED,
+    ).count() == 1
+
+    assert (
+        _post_webhook(
+            key_id=stg_key,
+            secret=stg_sec,
+            payload={
+                "event_id": "esc-cd-3",
+                "event_type": "QUEUE_STALL",
+                "severity": "error",
+                "message": "Subsequent error during cooldown never downgrades",
+            },
+        )[0]
+        == 201
+    )
+    cd_alert.refresh_from_db()
+    cd_incident.refresh_from_db()
+    assert cd_alert.severity == LogEvent.Severity.CRITICAL
+    assert cd_incident.severity == LogEvent.Severity.CRITICAL

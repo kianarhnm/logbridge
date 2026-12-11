@@ -79,7 +79,8 @@ def _collect_incident_service_context(
 
     dependencies = list(
         ServiceDependency.objects.filter(
-            organization=organization,
+            source_service__organization=organization,
+            target_service__organization=organization,
             status=ServiceDependency.Status.ACTIVE,
         )
         .filter(Q(source_service=affected_service) | Q(target_service=affected_service))

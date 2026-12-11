@@ -47,7 +47,12 @@ from apps.rbac.services import (
     sync_permission_catalog,
 )
 from apps.services.models import Environment, ServiceDependency
-from apps.services.services import create_environment, create_service, create_service_dependency
+from apps.services.services import (
+    archive_org_dependency,
+    create_environment,
+    create_service,
+    create_service_dependency,
+)
 from apps.telemetry.models import LogEvent, RawTelemetryRecord
 from apps.telemetry.services import create_ingestion_credential
 
@@ -590,7 +595,7 @@ class TestPhase3ExpertMatchingAndE2ECollaboration:
             message="Failed connecting with Authorization: Bearer secret_prod_jwt_abc123",
             source="generic_webhook",
             attributes={"db_password": "SuperSecretDbPassword!", "internal_ip": "10.24.8.15"},
-            fingerprint="fp-e2e-1",
+            fingerprint=hashlib.sha256(b"e2e-log-fp-1").hexdigest(),
         )
 
         # Create a restricted Production incident & verify non-permitted org member cannot access it (Scenario 8)
@@ -768,7 +773,7 @@ class TestPhase3ExpertMatchingAndE2ECollaboration:
             event_type="db_pool_error",
             message="Later telemetry event AFTER approval snapshot",
             source="generic_webhook",
-            fingerprint="fp-e2e-2",
+            fingerprint=hashlib.sha256(b"e2e-log-fp-2").hexdigest(),
         )
         ev_recheck = exp_b_client.get(
             f"/api/v1/expert/collaborations/{collab_id}/evidence/"
@@ -907,3 +912,109 @@ class TestPhase3ExpertMatchingAndE2ECollaboration:
         public_list = exp_b_client.get("/api/v1/knowledge/public/")
         assert public_list.status_code == 200
         assert any(a["id"] == article_id for a in public_list.data["results"])
+
+    def test_11_matching_includes_only_active_same_tenant_dependencies(self):
+        stack = _setup_org_stack(prefix="m11")
+        owner = stack["owner"]
+        owner_client = stack["owner_client"]
+        org = stack["org"]
+        api_svc = stack["api_svc"]
+        incident = stack["incident"]
+
+        # Create downstream caller (active), inactive upstream dep, and archived upstream dep
+        edge_gw = create_service(
+            organization=org,
+            actor=owner,
+            name="Edge Gateway",
+            slug="edge-gateway",
+            service_type="network",
+        )
+        inactive_cache = create_service(
+            organization=org,
+            actor=owner,
+            name="Legacy Redis",
+            slug="legacy-redis",
+            service_type="platform_component",
+        )
+        archived_queue = create_service(
+            organization=org,
+            actor=owner,
+            name="Archived Kafka",
+            slug="archived-kafka",
+            service_type="infrastructure",
+        )
+        create_service_dependency(
+            organization=org,
+            actor=owner,
+            source_service_id=edge_gw.id,
+            target_service_id=api_svc.id,
+            status_value=ServiceDependency.Status.ACTIVE,
+        )
+        create_service_dependency(
+            organization=org,
+            actor=owner,
+            source_service_id=api_svc.id,
+            target_service_id=inactive_cache.id,
+            status_value=ServiceDependency.Status.INACTIVE,
+        )
+        dep_to_archive = create_service_dependency(
+            organization=org,
+            actor=owner,
+            source_service_id=api_svc.id,
+            target_service_id=archived_queue.id,
+            status_value=ServiceDependency.Status.ACTIVE,
+        )
+        archive_org_dependency(
+            organization=org,
+            actor=owner,
+            dependency_id=dep_to_archive.id,
+        )
+
+        # Second tenant with different service slugs & active dependencies must never leak
+        other_owner = _create_verified_user(email="m11.other@southstar.dev")
+        other_client = _auth_client(other_owner)
+        other_org = _create_org(other_client, name="Southstar Ops", slug="m11-southstar")
+        other_api = create_service(
+            organization=other_org,
+            actor=other_owner,
+            name="Other Order API",
+            slug="other-order-api",
+            service_type="application",
+        )
+        other_db = create_service(
+            organization=other_org,
+            actor=other_owner,
+            name="Other Secret DB",
+            slug="other-secret-db",
+            service_type="database",
+        )
+        create_service_dependency(
+            organization=other_org,
+            actor=other_owner,
+            source_service_id=other_api.id,
+            target_service_id=other_db.id,
+            status_value=ServiceDependency.Status.ACTIVE,
+        )
+
+        resp = owner_client.post(
+            f"/api/v1/organizations/{org.slug}/incidents/{incident.id}/match-experts/",
+            {},
+            format="json",
+        )
+        assert resp.status_code == 200
+        criteria = resp.data["criteria_summary"]
+        upstream_slugs = [d["slug"] for d in criteria["upstream_services"]]
+        downstream_slugs = [d["slug"] for d in criteria["downstream_services"]]
+        assert upstream_slugs == ["orders-postgres"]
+        assert downstream_slugs == ["edge-gateway"]
+        assert "legacy-redis" not in upstream_slugs
+        assert "archived-kafka" not in upstream_slugs
+        assert "other-secret-db" not in upstream_slugs
+        assert "other-order-api" not in downstream_slugs
+
+        cross_resp = other_client.post(
+            f"/api/v1/organizations/{other_org.slug}/incidents/{incident.id}/match-experts/",
+            {},
+            format="json",
+        )
+        assert cross_resp.status_code == 404
