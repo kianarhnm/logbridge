@@ -1568,6 +1568,7 @@ def _require_active_expert_grant(
             CollaborationAccessGrant.objects.filter(
                 pk=grant.pk,
                 status=CollaborationAccessGrant.Status.ACTIVE,
+                revoked_at__isnull=True,
             ).update(status=CollaborationAccessGrant.Status.EXPIRED, updated_at=now)
         record_authorization_audit(
             organization=collab.organization,
@@ -3735,23 +3736,22 @@ def expire_stale_collaborations_and_grants(
     bounded_limit = max(1, min(int(batch_limit), 5000))
 
     with transaction.atomic():
-        overdue_grant_ids = list(
-            CollaborationAccessGrant.objects.filter(
-                status=CollaborationAccessGrant.Status.ACTIVE,
-                expires_at__lte=cutoff,
-            )
-            .order_by("expires_at", "id")
-            .values_list("id", flat=True)[:bounded_limit]
-        )
-        overdue_invitation_ids = list(
-            CollaborationRequest.objects.filter(
-                status=CollaborationRequest.Status.REQUESTED,
-                invitation_expires_at__isnull=False,
-                invitation_expires_at__lte=cutoff,
-            )
-            .order_by("invitation_expires_at", "id")
-            .values_list("id", flat=True)[:bounded_limit]
-        )
+        grant_qs = CollaborationAccessGrant.objects.filter(
+            status=CollaborationAccessGrant.Status.ACTIVE,
+            revoked_at__isnull=True,
+            expires_at__lte=cutoff,
+        ).order_by("expires_at", "id")
+        invite_qs = CollaborationRequest.objects.filter(
+            status=CollaborationRequest.Status.REQUESTED,
+            invitation_expires_at__isnull=False,
+            invitation_expires_at__lte=cutoff,
+        ).order_by("invitation_expires_at", "id")
+        if not dry_run:
+            grant_qs = grant_qs.select_for_update(skip_locked=True)
+            invite_qs = invite_qs.select_for_update(skip_locked=True)
+
+        overdue_grant_ids = list(grant_qs.values_list("id", flat=True)[:bounded_limit])
+        overdue_invitation_ids = list(invite_qs.values_list("id", flat=True)[:bounded_limit])
 
         if dry_run:
             return {
@@ -3764,6 +3764,7 @@ def expire_stale_collaborations_and_grants(
             expired_grants = CollaborationAccessGrant.objects.filter(
                 id__in=overdue_grant_ids,
                 status=CollaborationAccessGrant.Status.ACTIVE,
+                revoked_at__isnull=True,
             ).update(
                 status=CollaborationAccessGrant.Status.EXPIRED,
                 updated_at=cutoff,
@@ -3783,5 +3784,3 @@ def expire_stale_collaborations_and_grants(
         "expired_grants": expired_grants,
         "expired_invitations": expired_invitations,
     }
-
-

@@ -27,6 +27,7 @@ from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, close_old_connections, transaction
 from django.utils import timezone
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.test import APIClient
 
 from apps.accounts.models import User as AccountUser
@@ -35,6 +36,7 @@ from apps.alerts.models import Alert, AlertRule
 from apps.collaboration.models import (
     CollaborationAccessGrant,
     CollaborationMessage,
+    CollaborationProposal,
     CollaborationRequest,
     EvidenceShare,
 )
@@ -43,7 +45,10 @@ from apps.collaboration.sanitization import (
     redact_sensitive_text,
     validate_sanitized_payload_safe,
 )
-from apps.collaboration.services import expire_stale_collaborations_and_grants
+from apps.collaboration.services import (
+    accept_collaboration_proposal,
+    expire_stale_collaborations_and_grants,
+)
 from apps.incidents.models import IncidentAlert
 from apps.incidents.services import create_incident
 from apps.monitoring.services import activate_organization_module, assign_service_monitoring_module
@@ -1320,3 +1325,204 @@ def test_collaboration_access_grant_lifecycle_constraints_and_boundaries() -> No
     second_sweep = expire_stale_collaborations_and_grants(now=grant.expires_at)
     assert second_sweep["expired_grants"] == 0
 
+    # Concurrent sweep idempotency & revoked-grant protection
+    conc_inc = create_incident(
+        organization=org,
+        actor=owner,
+        service_id=ctx["service"].id,
+        environment_id=ctx["staging_env"].id,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Concurrent grant sweep incident",
+        description="Verify concurrent expiry sweep and revocation behavior.",
+        severity=LogEvent.Severity.ERROR,
+    )
+    conc_collab = CollaborationRequest.objects.create(
+        organization=org,
+        incident=conc_inc,
+        title="Concurrent grant expiry check",
+        problem_description="Test concurrent grant sweep.",
+        requested_by=owner,
+        requested_by_membership=ctx["owner_membership"],
+        selected_expert=grant.expert,
+        is_open_marketplace=False,
+        status=CollaborationRequest.Status.ACTIVE,
+    )
+    past_ref = timezone.now()
+    conc_grant = CollaborationAccessGrant.objects.create(
+        organization=org,
+        collaboration_request=conc_collab,
+        expert=grant.expert,
+        incident=conc_inc,
+        approved_by=owner,
+        approved_by_membership=ctx["owner_membership"],
+        starts_at=past_ref - timedelta(hours=3),
+        expires_at=past_ref - timedelta(minutes=1),
+        status=CollaborationAccessGrant.Status.ACTIVE,
+    )
+    sweep_barrier = Barrier(2)
+
+    def _sweep_worker() -> int:
+        close_old_connections()
+        try:
+            sweep_barrier.wait()
+            res = expire_stale_collaborations_and_grants(now=past_ref)
+            return res["expired_grants"]
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        s1 = pool.submit(_sweep_worker)
+        s2 = pool.submit(_sweep_worker)
+        assert s1.result() + s2.result() == 1
+
+    conc_grant.refresh_from_db()
+    assert conc_grant.status == CollaborationAccessGrant.Status.EXPIRED
+
+    # Revoked grant (even if expired) must never be transitioned to EXPIRED by sweep
+    rev_inc = create_incident(
+        organization=org,
+        actor=owner,
+        service_id=ctx["service"].id,
+        environment_id=ctx["staging_env"].id,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Revoked grant protection incident",
+        description="Verify revoked grants stay revoked after expiry cutoff.",
+        severity=LogEvent.Severity.ERROR,
+    )
+    rev_collab = CollaborationRequest.objects.create(
+        organization=org,
+        incident=rev_inc,
+        title="Revoked grant protection check",
+        problem_description="Test revoked grant immutability across sweeps.",
+        requested_by=owner,
+        requested_by_membership=ctx["owner_membership"],
+        selected_expert=grant.expert,
+        is_open_marketplace=False,
+        status=CollaborationRequest.Status.ACTIVE,
+    )
+    rev_grant = CollaborationAccessGrant.objects.create(
+        organization=org,
+        collaboration_request=rev_collab,
+        expert=grant.expert,
+        incident=rev_inc,
+        approved_by=owner,
+        approved_by_membership=ctx["owner_membership"],
+        starts_at=past_ref - timedelta(hours=4),
+        expires_at=past_ref - timedelta(minutes=5),
+        revoked_at=past_ref - timedelta(hours=1),
+        revoked_by=owner,
+        revoked_by_membership=ctx["owner_membership"],
+        revocation_reason="Revoked before expiry",
+        status=CollaborationAccessGrant.Status.REVOKED,
+    )
+    rev_sweep = expire_stale_collaborations_and_grants(now=past_ref)
+    assert rev_sweep["expired_grants"] == 0
+    rev_grant.refresh_from_db()
+    assert rev_grant.status == CollaborationAccessGrant.Status.REVOKED
+
+    # accept_collaboration_proposal rejects invalid grant_duration_hours (bool, <= 0, > max)
+    prop_inc = create_incident(
+        organization=org,
+        actor=owner,
+        service_id=ctx["service"].id,
+        environment_id=ctx["staging_env"].id,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Proposal duration validation incident",
+        description="Verify grant duration boundary checks.",
+        severity=LogEvent.Severity.ERROR,
+    )
+    prop_collab = CollaborationRequest.objects.create(
+        organization=org,
+        incident=prop_inc,
+        title="Proposal duration validation",
+        problem_description="Validate grant_duration_hours bounds.",
+        requested_by=owner,
+        requested_by_membership=ctx["owner_membership"],
+        is_open_marketplace=True,
+        status=CollaborationRequest.Status.REQUESTED,
+    )
+    proposal = CollaborationProposal.objects.create(
+        organization=org,
+        collaboration_request=prop_collab,
+        expert=grant.expert,
+        proposal_summary="Investigate DB pool saturation.",
+        status=CollaborationProposal.Status.SUBMITTED,
+    )
+    for bad_hours in (True, 0, -4, 9999):
+        with pytest.raises(DRFValidationError):
+            accept_collaboration_proposal(
+                organization=org,
+                actor=owner,
+                collab_id=prop_collab.id,
+                proposal_id=proposal.id,
+                grant_duration_hours=bad_hours,  # type: ignore[arg-type]
+            )
+
+
+@pytest.mark.django_db
+def test_collaboration_request_sanitization_and_redacted_placeholders() -> None:
+    """Reject genuine secrets/bypass patterns on CollaborationRequest create while accepting redacted placeholders."""
+    ctx = _setup_northstar_stack(prefix="crsan")
+    org = ctx["org"]
+    owner_client = ctx["owner_client"]
+    staging_inc = ctx["staging_incident"]
+
+    initial_count = CollaborationRequest.objects.filter(organization=org).count()
+
+    # Genuine unredacted credentials and placeholder bypass suffixes must be rejected with HTTP 400
+    secret_payloads = [
+        {
+            "title": "Upstream auth failure",
+            "problem_description": "Observed Authorization: Bearer super_secret_prod_jwt_12345 on gateway.",
+        },
+        {
+            "title": "Database pool leak",
+            "problem_description": "DSN leaked postgres://admin:supersecret@db.internal:5432/prod in trace.",
+        },
+        {
+            "title": "Config leak",
+            "problem_description": "Captured password=PlaintextSecretPass42 during retry.",
+        },
+        {
+            "title": "Authorization: Bearer leak_in_title_999",
+            "problem_description": "Clean description text.",
+        },
+        {
+            "title": "Bypass check 1",
+            "problem_description": "Attempted Authorization: Bearer [REDACTED_TOKEN]extra suffix.",
+        },
+        {
+            "title": "Bypass check 2",
+            "problem_description": "Attempted password=[REDACTED]leaked_suffix in body.",
+        },
+    ]
+    for bad_fields in secret_payloads:
+        resp = owner_client.post(
+            f"/api/v1/organizations/{org.slug}/collaborations/",
+            {
+                "incident_id": str(staging_inc.id),
+                "required_skill_slugs": ["postgresql"],
+                **bad_fields,
+            },
+            format="json",
+        )
+        assert resp.status_code == 400
+
+    assert CollaborationRequest.objects.filter(organization=org).count() == initial_count
+
+    # Properly redacted placeholders must be accepted cleanly with HTTP 201
+    safe_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/",
+        {
+            "incident_id": str(staging_inc.id),
+            "title": "Investigate redacted upstream token failure",
+            "problem_description": (
+                "Observed Authorization: Bearer [REDACTED_TOKEN] and [REDACTED_CONNECTION_URI] "
+                "with password=[REDACTED] during incident triage."
+            ),
+            "required_skill_slugs": ["postgresql"],
+        },
+        format="json",
+    )
+    assert safe_resp.status_code == 201
+    assert CollaborationRequest.objects.filter(organization=org).count() == initial_count + 1

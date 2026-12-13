@@ -143,6 +143,15 @@ describe('Phase 4 Organization Usage Visibility & Governance Integration', () =>
           },
         });
       }
+      if (url.includes('/api/v1/organizations/meridian-cloud/usage/?window_days=90')) {
+        return makeJsonResponse({
+          usage: {
+            ...SAMPLE_USAGE_30D,
+            window_days: 90,
+            telemetry_volume: { ...SAMPLE_USAGE_30D.telemetry_volume, raw_records_window: 9090 },
+          },
+        });
+      }
       if (url.includes('/api/v1/organizations/meridian-cloud/usage/?window_days=30')) {
         return makeJsonResponse({ usage: SAMPLE_USAGE_30D });
       }
@@ -173,10 +182,15 @@ describe('Phase 4 Organization Usage Visibility & Governance Integration', () =>
       expect(screen.getByText(/incident\.view_denied/i)).toBeTruthy();
     });
 
-    // Switch rolling window to 7d
+    // Switch rolling window to 7d and 90d
     fireEvent.click(screen.getByRole('button', { name: '7d' }));
     await waitFor(() => {
       expect(screen.getByText('777')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '90d' }));
+    await waitFor(() => {
+      expect(screen.getByText('9090')).toBeTruthy();
     });
 
     // Explicitly switch to Demo Billing Sandbox
@@ -186,12 +200,15 @@ describe('Phase 4 Organization Usage Visibility & Governance Integration', () =>
     });
   });
 
-  it('shows restricted audit notice when audit_access_granted=false and handles backend errors without silent demo fallback', async () => {
+  it('shows restricted audit notice when audit_access_granted=false and handles 403/503 errors without silent demo fallback', async () => {
     let attempt = 0;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
       attempt += 1;
       if (attempt === 1) {
-        return makeJsonResponse({ detail: 'Forbidden or offline' }, 503);
+        return makeJsonResponse({ detail: 'Permission organization.view is required.' }, 403);
+      }
+      if (attempt === 2) {
+        return makeJsonResponse({ detail: 'Backend temporarily unavailable' }, 503);
       }
       return makeJsonResponse({
         usage: {
@@ -211,7 +228,14 @@ describe('Phase 4 Organization Usage Visibility & Governance Integration', () =>
     renderBillingForOrg('meridian-cloud');
 
     await waitFor(() => {
-      expect(screen.getByText(/Forbidden or offline/i)).toBeTruthy();
+      expect(screen.getByText(/Permission organization\.view is required/i)).toBeTruthy();
+      expect(screen.queryByText(/Simulated subscription controls/i)).toBeNull();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Retry/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Backend temporarily unavailable/i)).toBeTruthy();
     });
 
     fireEvent.click(screen.getByRole('button', { name: /Retry/i }));

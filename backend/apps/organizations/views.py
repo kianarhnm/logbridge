@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import uuid
 
-from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema, inline_serializer
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    OpenApiResponse,
+    extend_schema,
+    inline_serializer,
+)
 from rest_framework import status
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import IsAuthenticated
@@ -50,10 +55,7 @@ from apps.organizations.tenancy import (
     resolve_organization_for_user,
     scope_queryset_to_organization,
 )
-from apps.organizations.usage import (
-    get_organization_usage_summary,
-    parse_usage_window_days,
-)
+from apps.organizations.usage import get_organization_usage_summary, parse_usage_window_days
 from apps.rbac.engine import require_permission, resolve_organization_permission
 from apps.rbac.models import AuthorizationAuditLog
 from apps.rbac.services import record_authorization_audit

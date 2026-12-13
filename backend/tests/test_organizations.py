@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from datetime import timedelta
@@ -17,6 +18,11 @@ from rest_framework.test import APIClient
 
 from apps.accounts.models import User as AccountUser
 from apps.accounts.tokens import hash_security_token, issue_token_pair_for_user
+from apps.collaboration.models import (
+    CollaborationAccessGrant,
+    CollaborationRequest,
+    ExpertProfile,
+)
 from apps.incidents.services import create_incident
 from apps.monitoring.services import activate_organization_module, assign_service_monitoring_module
 from apps.organizations.models import (
@@ -670,3 +676,209 @@ def test_organization_usage_visibility_and_audit_permissions() -> None:
     assert plain_client_a.get("/api/v1/organizations/usage-alpha/usage/").status_code == 403
     assert client_b.get("/api/v1/organizations/usage-alpha/usage/").status_code == 404
 
+    # Empty dataset org returns zero counts cleanly without errors
+    empty_resp = client_b.get("/api/v1/organizations/usage-beta/usage/")
+    assert empty_resp.status_code == 200
+    empty_usage = empty_resp.json()["usage"]
+    assert empty_usage["telemetry_volume"]["raw_records_window"] == 0
+    assert empty_usage["collaboration_and_knowledge"]["active_expert_grants"] == 0
+    assert empty_usage["collaboration_and_knowledge"]["overdue_expert_grants"] == 0
+
+    # Cross-tenant audit-logs -> 404; viewer lacking audit.view -> 403
+    assert client_b.get("/api/v1/organizations/usage-alpha/audit-logs/").status_code == 404
+    assert viewer_client_a.get("/api/v1/organizations/usage-alpha/audit-logs/").status_code == 403
+
+
+@pytest.mark.django_db
+def test_organization_usage_grant_lifecycle_metrics_and_windows() -> None:
+    """Verify active vs future vs overdue vs revoked grant counts and 7/30/90-day windows."""
+    sync_permission_catalog()
+    owner = _create_verified_user(email="ugrant.owner@example.com")
+    expert_user = _create_verified_user(email="ugrant.expert@external.dev")
+    client = _auth_client(owner)
+
+    assert (
+        client.post(
+            "/api/v1/organizations/",
+            {"name": "Usage Grant Org", "slug": "usage-grant-org"},
+            format="json",
+        ).status_code
+        == 201
+    )
+    org = Organization.objects.get(slug="usage-grant-org")
+    owner_mem = OrganizationMembership.objects.get(organization=org, user=owner)
+    activate_organization_module(
+        organization=org,
+        actor=owner,
+        module_code=CanonicalModule.SOFTWARE,
+    )
+    svc = create_service(
+        organization=org,
+        actor=owner,
+        name="Ledger API",
+        slug="ledger-api",
+    )
+    assign_service_monitoring_module(
+        organization=org,
+        service_id=svc.id,
+        actor=owner,
+        module_code=CanonicalModule.SOFTWARE,
+    )
+    env = create_environment(
+        organization=org,
+        actor=owner,
+        service_id=svc.id,
+        name="Production",
+        slug="production",
+        environment_type=Environment.EnvironmentType.PRODUCTION,
+    )
+    cred, _ = create_ingestion_credential(
+        organization=org,
+        actor=owner,
+        service_id=svc.id,
+        environment_id=env.id,
+        name="ugrant-ingestor",
+    )
+    expert = ExpertProfile.objects.create(
+        user=expert_user,
+        headline="Distributed Ledger Specialist",
+        availability_status=ExpertProfile.AvailabilityStatus.AVAILABLE,
+    )
+
+    now = timezone.now()
+
+    def _make_collab_for_incident(title: str) -> tuple[object, CollaborationRequest]:
+        inc = create_incident(
+            organization=org,
+            actor=owner,
+            service_id=svc.id,
+            environment_id=env.id,
+            monitoring_module=CanonicalModule.SOFTWARE,
+            title=title,
+            description=title,
+            severity=LogEvent.Severity.ERROR,
+        )
+        req = CollaborationRequest.objects.create(
+            organization=org,
+            incident=inc,
+            title=title,
+            problem_description="Grant usage metric test.",
+            requested_by=owner,
+            requested_by_membership=owner_mem,
+            selected_expert=expert,
+            is_open_marketplace=False,
+            status=CollaborationRequest.Status.ACTIVE,
+        )
+        return inc, req
+
+    # 1. Active and currently valid grant (started in past, expires in future) -> active=1, overdue=0
+    inc_active, req_active = _make_collab_for_incident("Active grant incident")
+    CollaborationAccessGrant.objects.create(
+        organization=org,
+        collaboration_request=req_active,
+        expert=expert,
+        incident=inc_active,
+        approved_by=owner,
+        approved_by_membership=owner_mem,
+        starts_at=now - timedelta(hours=1),
+        expires_at=now + timedelta(hours=12),
+        status=CollaborationAccessGrant.Status.ACTIVE,
+    )
+
+    # 2. Future-starting grant -> NOT counted in active_expert_grants or overdue_expert_grants
+    inc_future, req_future = _make_collab_for_incident("Future grant incident")
+    CollaborationAccessGrant.objects.create(
+        organization=org,
+        collaboration_request=req_future,
+        expert=expert,
+        incident=inc_future,
+        approved_by=owner,
+        approved_by_membership=owner_mem,
+        starts_at=now + timedelta(hours=2),
+        expires_at=now + timedelta(hours=10),
+        status=CollaborationAccessGrant.Status.ACTIVE,
+    )
+
+    # 3. Expired but not revoked grant (boundary expires_at <= now) -> overdue=1, NOT active
+    inc_overdue, req_overdue = _make_collab_for_incident("Overdue grant incident")
+    CollaborationAccessGrant.objects.create(
+        organization=org,
+        collaboration_request=req_overdue,
+        expert=expert,
+        incident=inc_overdue,
+        approved_by=owner,
+        approved_by_membership=owner_mem,
+        starts_at=now - timedelta(hours=4),
+        expires_at=now - timedelta(seconds=1),
+        status=CollaborationAccessGrant.Status.ACTIVE,
+    )
+
+    # 4. Revoked and expired grant -> NEVER counted in active or overdue
+    inc_revoked, req_revoked = _make_collab_for_incident("Revoked expired grant incident")
+    CollaborationAccessGrant.objects.create(
+        organization=org,
+        collaboration_request=req_revoked,
+        expert=expert,
+        incident=inc_revoked,
+        approved_by=owner,
+        approved_by_membership=owner_mem,
+        starts_at=now - timedelta(hours=6),
+        expires_at=now - timedelta(hours=1),
+        revoked_at=now - timedelta(hours=2),
+        revoked_by=owner,
+        revoked_by_membership=owner_mem,
+        revocation_reason="Revoked prior to expiry",
+        status=CollaborationAccessGrant.Status.REVOKED,
+    )
+
+    # 5. Edge case: row with revoked_at set and expired even if status remained ACTIVE -> NEVER overdue
+    inc_anom, req_anom = _make_collab_for_incident("Revoked timestamp guard incident")
+    anom_grant = CollaborationAccessGrant.objects.create(
+        organization=org,
+        collaboration_request=req_anom,
+        expert=expert,
+        incident=inc_anom,
+        approved_by=owner,
+        approved_by_membership=owner_mem,
+        starts_at=now - timedelta(hours=6),
+        expires_at=now - timedelta(hours=1),
+        status=CollaborationAccessGrant.Status.ACTIVE,
+    )
+    CollaborationAccessGrant.objects.filter(pk=anom_grant.pk).update(
+        revoked_at=now - timedelta(hours=2),
+    )
+
+    # Telemetry records at 2d, 15d, and 45d ago to test 7/30/90d rolling window boundaries
+    for tag, age_days in (("2d", 2), ("15d", 15), ("45d", 45)):
+        RawTelemetryRecord.objects.create(
+            organization=org,
+            service=svc,
+            environment=env,
+            credential=cred,
+            monitoring_module=CanonicalModule.SOFTWARE,
+            payload={"tag": tag},
+            payload_bytes=100,
+            payload_hash=hashlib.sha256(f"win-{tag}".encode()).hexdigest(),
+            processing_status=RawTelemetryRecord.ProcessingStatus.PROCESSED,
+            received_at=now - timedelta(days=age_days),
+        )
+
+    resp_7 = client.get("/api/v1/organizations/usage-grant-org/usage/?window_days=7")
+    assert resp_7.status_code == 200
+    data_7 = resp_7.json()["usage"]
+    assert data_7["collaboration_and_knowledge"]["active_expert_grants"] == 1
+    assert data_7["collaboration_and_knowledge"]["overdue_expert_grants"] == 1
+    assert data_7["telemetry_volume"]["raw_records_window"] == 1
+    assert data_7["telemetry_volume"]["payload_bytes_window"] == 100
+
+    resp_30 = client.get("/api/v1/organizations/usage-grant-org/usage/?window_days=30")
+    assert resp_30.status_code == 200
+    data_30 = resp_30.json()["usage"]
+    assert data_30["telemetry_volume"]["raw_records_window"] == 2
+    assert data_30["telemetry_volume"]["payload_bytes_window"] == 200
+
+    resp_90 = client.get("/api/v1/organizations/usage-grant-org/usage/?window_days=90")
+    assert resp_90.status_code == 200
+    data_90 = resp_90.json()["usage"]
+    assert data_90["telemetry_volume"]["raw_records_window"] == 3
+    assert data_90["telemetry_volume"]["payload_bytes_window"] == 300
