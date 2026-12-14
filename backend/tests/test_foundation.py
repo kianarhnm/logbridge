@@ -14,7 +14,7 @@ from django.db import IntegrityError, OperationalError, transaction
 from django.urls import reverse
 from rest_framework.test import APIClient
 
-from config.settings.base import build_postgres_database_config
+from config.settings.base import build_postgres_database_config, build_redis_cache_config
 
 User = get_user_model()
 
@@ -81,6 +81,35 @@ def test_prod_settings_fail_fast_when_required_env_missing(monkeypatch: pytest.M
         import config.settings.prod as prod_mod
 
         importlib.reload(prod_mod)
+
+
+def test_prod_redis_cache_config_and_fail_closed_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify config.settings.prod uses shared RedisCache and fails closed on missing/invalid REDIS_URL."""
+    cfg = build_redis_cache_config("rediss://cache.logbridge.example:6379/0")
+    assert cfg["default"]["BACKEND"] == "django.core.cache.backends.redis.RedisCache"
+    assert cfg["default"]["LOCATION"] == "rediss://cache.logbridge.example:6379/0"
+
+    with pytest.raises(ImproperlyConfigured, match="REDIS_URL"):
+        build_redis_cache_config("http://cache.logbridge.example:6379/0")
+
+    monkeypatch.setenv("DJANGO_SECRET_KEY", "test-production-secret-key-at-least-32-chars")
+    monkeypatch.setenv("ALLOWED_HOSTS", "api.logbridge.example")
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://app.logbridge.example")
+    monkeypatch.setenv("CSRF_TRUSTED_ORIGINS", "https://app.logbridge.example")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@db.example.com:5432/logbridge")
+    monkeypatch.delenv("REDIS_URL", raising=False)
+
+    import config.settings.prod as prod_mod
+
+    with pytest.raises(ImproperlyConfigured, match="REDIS_URL"):
+        importlib.reload(prod_mod)
+
+    monkeypatch.setenv("REDIS_URL", "redis://cache.logbridge.example:6379/0")
+    importlib.reload(prod_mod)
+    assert prod_mod.CACHES["default"]["BACKEND"] == "django.core.cache.backends.redis.RedisCache"
+    assert prod_mod.CACHES["default"]["LOCATION"] == "redis://cache.logbridge.example:6379/0"
 
 
 @pytest.mark.django_db

@@ -4,8 +4,12 @@ from django.urls import path
 
 from apps.incidents.views import (
     IncidentAcknowledgeView,
+    IncidentAffectedServiceRemoveView,
+    IncidentAffectedServicesView,
+    IncidentAlertLinkView,
     IncidentAlertsView,
     IncidentAssignView,
+    IncidentAuditLogsView,
     IncidentCloseView,
     IncidentCorrelationDecisionView,
     IncidentCorrelationDetailView,
@@ -16,6 +20,9 @@ from apps.incidents.views import (
     IncidentInvestigateView,
     IncidentListCreateView,
     IncidentNotesCreateView,
+    IncidentPostmortemPublishView,
+    IncidentPostmortemView,
+    IncidentPriorityView,
     IncidentReopenView,
     IncidentResolveView,
     IncidentSeverityView,
@@ -59,9 +66,39 @@ urlpatterns = [
         name="org-incident-timeline",
     ),
     path(
+        "incidents/<uuid:incident_id>/audit-logs/",
+        IncidentAuditLogsView.as_view(),
+        name="org-incident-audit-logs",
+    ),
+    path(
         "incidents/<uuid:incident_id>/alerts/",
         IncidentAlertsView.as_view(),
         name="org-incident-alerts",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/alerts/link/",
+        IncidentAlertLinkView.as_view(),
+        name="org-incident-alert-link",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/affected-services/",
+        IncidentAffectedServicesView.as_view(),
+        name="org-incident-affected-services",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/affected-services/<uuid:service_id>/",
+        IncidentAffectedServiceRemoveView.as_view(),
+        name="org-incident-affected-service-remove",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/postmortem/",
+        IncidentPostmortemView.as_view(),
+        name="org-incident-postmortem",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/postmortem/publish/",
+        IncidentPostmortemPublishView.as_view(),
+        name="org-incident-postmortem-publish",
     ),
     path(
         "incidents/<uuid:incident_id>/evidence/",
@@ -87,6 +124,11 @@ urlpatterns = [
         "incidents/<uuid:incident_id>/severity/",
         IncidentSeverityView.as_view(),
         name="org-incident-severity",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/priority/",
+        IncidentPriorityView.as_view(),
+        name="org-incident-priority",
     ),
     path(
         "incidents/<uuid:incident_id>/notes/",

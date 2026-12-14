@@ -30,7 +30,13 @@ from apps.accounts.models import User as AccountUser
 from apps.accounts.tokens import issue_token_pair_for_user
 from apps.alerts.models import Alert, AlertRule
 from apps.alerts.services import create_alert_rule, evaluate_alerts_for_log_event, resolve_alert
-from apps.incidents.models import Incident, IncidentAlert, IncidentTimelineEvent
+from apps.incidents.models import (
+    Incident,
+    IncidentAffectedService,
+    IncidentAlert,
+    IncidentTimelineEvent,
+    PostIncidentReview,
+)
 from apps.integrations.services import create_opentelemetry_integration
 from apps.monitoring.services import activate_organization_module, assign_service_monitoring_module
 from apps.organizations.models import Organization, OrganizationMembership, Team, TeamMembership
@@ -1209,3 +1215,354 @@ def test_incident_reopen_lifecycle_rbac_and_correlation_guard() -> None:
     )
     assert conflict_resp.status_code == 400
 
+
+@pytest.mark.django_db
+def test_incident_priority_affected_services_manual_alert_linking_and_audit_logs() -> None:
+    """Phase 4.3: priority updates & filters, affected services CRUD, manual alert linking, and audit logs RBAC."""
+    owner, owner_client, org, svc, staging, _, _ = _setup_org_stack(prefix="inc-p43")
+    downstream_svc = create_service(
+        organization=org,
+        actor=owner,
+        name="Notifications Worker",
+        slug="notifications-worker",
+    )
+    assign_service_monitoring_module(
+        organization=org,
+        service_id=downstream_svc.id,
+        actor=owner,
+        module_code=CanonicalModule.SOFTWARE,
+    )
+
+    _, _, foreign_org, foreign_svc, _, _, _ = _setup_org_stack(prefix="inc-p43-foreign")
+    foreign_rule = create_alert_rule(
+        organization=foreign_org,
+        actor=foreign_org.memberships.get(is_owner=True).user,
+        service_id=foreign_svc.id,
+        name="Foreign Rule",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={"event_type": "foreign.err"},
+        severity=LogEvent.Severity.ERROR,
+    )
+    foreign_alert = Alert.objects.create(
+        organization=foreign_org,
+        service=foreign_svc,
+        rule=foreign_rule,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Foreign Alert",
+        severity=LogEvent.Severity.ERROR,
+        status=Alert.Status.OPEN,
+        fingerprint="f" * 64,
+    )
+
+    # Create incident with severity=warning -> defaults to priority P3
+    create_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(staging.id),
+            "monitoring_module": CanonicalModule.SOFTWARE,
+            "title": "Latency degradation on checkout staging",
+            "severity": LogEvent.Severity.WARNING,
+        },
+        format="json",
+    )
+    assert create_resp.status_code == 201
+    inc = create_resp.json()["incident"]
+    assert inc["priority"] == Incident.Priority.P3
+
+    # Update priority via dedicated endpoint + check timeline/audit log
+    pri_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc['id']}/priority/",
+        {"priority": Incident.Priority.P1, "reason": "Customer checkout impacted"},
+        format="json",
+    )
+    assert pri_resp.status_code == 200
+    assert pri_resp.json()["incident"]["priority"] == Incident.Priority.P1
+
+    # Filter & order by priority
+    filter_resp = owner_client.get(
+        f"/api/v1/organizations/{org.slug}/incidents/?priority=P1&ordering=priority"
+    )
+    assert filter_resp.status_code == 200
+    assert [row["id"] for row in filter_resp.json()["results"]] == [inc["id"]]
+
+    # Add secondary affected service, reject primary service and cross-tenant service
+    add_aff_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc['id']}/affected-services/",
+        {
+            "service_id": str(downstream_svc.id),
+            "impact_role": IncidentAffectedService.ImpactRole.DOWNSTREAM,
+            "notes": "Receipt notifications delayed behind checkout pool.",
+        },
+        format="json",
+    )
+    assert add_aff_resp.status_code == 201
+    assert add_aff_resp.json()["affected_service"]["impact_role"] == "downstream"
+
+    assert (
+        owner_client.post(
+            f"/api/v1/organizations/{org.slug}/incidents/{inc['id']}/affected-services/",
+            {"service_id": str(svc.id), "impact_role": "impacted"},
+            format="json",
+        ).status_code
+        == 400
+    )
+    assert (
+        owner_client.post(
+            f"/api/v1/organizations/{org.slug}/incidents/{inc['id']}/affected-services/",
+            {"service_id": str(foreign_svc.id), "impact_role": "impacted"},
+            format="json",
+        ).status_code
+        == 404
+    )
+
+    # Manual alert linking escalates severity when linked alert is higher severity & exposes correlated_incidents
+    local_rule = create_alert_rule(
+        organization=org,
+        actor=owner,
+        service_id=svc.id,
+        environment_id=staging.id,
+        name="Checkout Critical Burst",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={"event_type": "checkout.502"},
+        severity=LogEvent.Severity.CRITICAL,
+    )
+    local_alert = Alert.objects.create(
+        organization=org,
+        service=svc,
+        environment=staging,
+        rule=local_rule,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Checkout 502 Critical Surge",
+        severity=LogEvent.Severity.CRITICAL,
+        status=Alert.Status.OPEN,
+        occurrence_count=3,
+        fingerprint="1" * 64,
+    )
+    link_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc['id']}/alerts/link/",
+        {"alert_id": str(local_alert.id)},
+        format="json",
+    )
+    assert link_resp.status_code == 201
+    assert link_resp.json()["linked"] is True
+    assert link_resp.json()["incident"]["severity"] == LogEvent.Severity.CRITICAL
+
+    # Cross-tenant alert link returns 404
+    assert (
+        owner_client.post(
+            f"/api/v1/organizations/{org.slug}/incidents/{inc['id']}/alerts/link/",
+            {"alert_id": str(foreign_alert.id)},
+            format="json",
+        ).status_code
+        == 404
+    )
+
+    # Alert list exposes correlated_incidents
+    alerts_resp = owner_client.get(f"/api/v1/organizations/{org.slug}/alerts/")
+    assert alerts_resp.status_code == 200
+    matched_alert = next(a for a in alerts_resp.json()["results"] if a["id"] == str(local_alert.id))
+    assert any(ci["id"] == inc["id"] for ci in matched_alert["correlated_incidents"])
+
+    # Remove secondary affected service succeeds (204)
+    del_aff_resp = owner_client.delete(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc['id']}/affected-services/{downstream_svc.id}/"
+    )
+    assert del_aff_resp.status_code == 204
+
+    # Audit logs endpoint requires audit.view (viewer without audit.view gets 403, owner gets 200)
+    viewer = _create_verified_user(email="p43.viewer@logbridge.dev")
+    viewer_mem = _add_member(org, viewer)
+    view_role = create_custom_role(
+        organization=org,
+        actor=owner,
+        name="Incident No Audit",
+        permission_codes=["incident.view", "alerts.view"],
+    )
+    assign_role_to_membership(
+        organization=org,
+        actor=owner,
+        membership_id=viewer_mem.id,
+        role_id=view_role.id,
+    )
+    viewer_client = _auth_client(viewer)
+    assert (
+        viewer_client.get(
+            f"/api/v1/organizations/{org.slug}/incidents/{inc['id']}/audit-logs/"
+        ).status_code
+        == 403
+    )
+    assert (
+        viewer_client.post(
+            f"/api/v1/organizations/{org.slug}/incidents/{inc['id']}/alerts/link/",
+            {"alert_id": str(local_alert.id)},
+            format="json",
+        ).status_code
+        == 403
+    )
+
+    audit_resp = owner_client.get(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc['id']}/audit-logs/"
+    )
+    assert audit_resp.status_code == 200
+    actions = {entry["action"] for entry in audit_resp.json()["results"]}
+    assert "incident.priority_changed" in actions
+    assert "incident.alert_linked" in actions
+
+
+@pytest.mark.django_db
+def test_post_incident_review_draft_publish_rbac_and_isolation() -> None:
+    """Phase 4.3: structured Post-Incident Review draft, validation gates, publish workflow, and RBAC."""
+    owner, owner_client, org, svc, staging, _, _ = _setup_org_stack(prefix="inc-pir")
+    owner_mem = org.memberships.get(user=owner)
+
+    viewer = _create_verified_user(email="pir.viewer@logbridge.dev")
+    viewer_mem = _add_member(org, viewer)
+    view_role = create_custom_role(
+        organization=org,
+        actor=owner,
+        name="PIR Viewer",
+        permission_codes=["incident.view"],
+    )
+    assign_role_to_membership(
+        organization=org,
+        actor=owner,
+        membership_id=viewer_mem.id,
+        role_id=view_role.id,
+    )
+    viewer_client = _auth_client(viewer)
+
+    responder = _create_verified_user(email="pir.responder@logbridge.dev")
+    responder_mem = _add_member(org, responder)
+    resp_role = create_custom_role(
+        organization=org,
+        actor=owner,
+        name="PIR Editor",
+        permission_codes=["incident.view", "incident.update", "service.view"],
+    )
+    assign_role_to_membership(
+        organization=org,
+        actor=owner,
+        membership_id=responder_mem.id,
+        role_id=resp_role.id,
+    )
+    responder_client = _auth_client(responder)
+
+    _, _, _, foreign_svc, _, _, _ = _setup_org_stack(prefix="inc-pir-foreign")
+    foreign_owner_mem = foreign_svc.organization.memberships.get(is_owner=True)
+
+    inc_id = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(staging.id),
+            "title": "Checkout DB pool saturation",
+            "severity": LogEvent.Severity.ERROR,
+        },
+        format="json",
+    ).json()["incident"]["id"]
+
+    owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/resolve/",
+        {"resolution_summary": "Increased PgBouncer max_client_conn."},
+        format="json",
+    )
+
+    # Initial GET returns review=None and persisted incident_facts
+    initial_get = viewer_client.get(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/postmortem/"
+    )
+    assert initial_get.status_code == 200
+    assert initial_get.json()["review"] is None
+    assert initial_get.json()["incident_facts"]["incident_id"] == inc_id
+    assert len(initial_get.json()["incident_facts"]["suggested_timeline"]) >= 2
+
+    # Viewer cannot edit or publish
+    assert (
+        viewer_client.put(
+            f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/postmortem/",
+            {"summary": "Unauthorized edit"},
+            format="json",
+        ).status_code
+        == 403
+    )
+
+    # Reject foreign organization follow-up owner membership or foreign service
+    bad_owner_resp = responder_client.put(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/postmortem/",
+        {
+            "summary": "Draft summary",
+            "follow_up_tasks": [
+                {
+                    "title": "Add saturation alert",
+                    "owner_membership_id": str(foreign_owner_mem.id),
+                    "status": "open",
+                    "priority": "P1",
+                }
+            ],
+        },
+        format="json",
+    )
+    assert bad_owner_resp.status_code == 400
+
+    # Save incomplete draft (missing root_cause) -> publish must fail 400
+    draft_resp = responder_client.put(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/postmortem/",
+        {
+            "status": PostIncidentReview.Status.IN_REVIEW,
+            "summary": "PgBouncer saturation delayed checkout requests for 14 minutes.",
+            "root_cause": "",
+            "contributing_factors": ["Spike in retry storms from mobile client v4.2"],
+            "detection_and_response_timeline": [
+                {
+                    "timestamp": "2026-12-12T10:00:00Z",
+                    "event_type": "detected",
+                    "summary": "Alert triggered on p95 checkout latency.",
+                }
+            ],
+            "follow_up_tasks": [
+                {
+                    "title": "Enforce jittered client backoff",
+                    "description": "Cap retries to 2 attempts with exponential jitter.",
+                    "owner_membership_id": str(owner_mem.id),
+                    "status": "open",
+                    "priority": "P1",
+                }
+            ],
+            "affected_service_ids": [str(svc.id)],
+        },
+        format="json",
+    )
+    assert draft_resp.status_code == 200
+    draft_data = draft_resp.json()["review"]
+    assert draft_data["status"] == PostIncidentReview.Status.IN_REVIEW
+    assert draft_data["follow_up_tasks"][0]["description"] == "Cap retries to 2 attempts with exponential jitter."
+
+    assert (
+        responder_client.post(
+            f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/postmortem/publish/",
+            {},
+            format="json",
+        ).status_code
+        == 400
+    )
+
+    # Complete root_cause then publish succeeds
+    assert (
+        responder_client.patch(
+            f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/postmortem/",
+            {"root_cause": "Unbounded connection pool exhaustion under retry storm."},
+            format="json",
+        ).status_code
+        == 200
+    )
+    publish_resp = responder_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/postmortem/publish/",
+        {},
+        format="json",
+    )
+    assert publish_resp.status_code == 200
+    pub = publish_resp.json()["review"]
+    assert pub["status"] == PostIncidentReview.Status.PUBLISHED
+    assert pub["published_at"] is not None
+    assert pub["published_by_email"] == responder.email

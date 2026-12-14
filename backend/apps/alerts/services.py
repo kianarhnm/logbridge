@@ -2111,6 +2111,10 @@ def list_alerts(
             "last_log_event",
             "last_metric_point__series",
         )
+        .prefetch_related(
+            "incident_links__incident__service",
+            "incident_links__incident__environment",
+        )
         .filter(organization=organization)
         .order_by("-last_detected_at", "-created_at")
     )
@@ -2189,6 +2193,10 @@ def get_alert(
             "rule",
             "last_log_event",
             "last_metric_point__series",
+        )
+        .prefetch_related(
+            "incident_links__incident__service",
+            "incident_links__incident__environment",
         )
         .filter(organization=organization, pk=alert_id)
         .first()

@@ -18,12 +18,22 @@ from rest_framework.test import APIClient
 
 from apps.accounts.models import User as AccountUser
 from apps.accounts.tokens import hash_security_token, issue_token_pair_for_user
+from apps.alerts.models import Alert, AlertRule
+from apps.alerts.services import create_alert_rule
 from apps.collaboration.models import (
     CollaborationAccessGrant,
     CollaborationRequest,
     ExpertProfile,
 )
-from apps.incidents.services import create_incident
+from apps.incidents.models import Incident
+from apps.incidents.services import (
+    acknowledge_incident,
+    add_incident_affected_service,
+    create_incident,
+    publish_post_incident_review,
+    resolve_incident,
+    upsert_post_incident_review,
+)
 from apps.monitoring.services import activate_organization_module, assign_service_monitoring_module
 from apps.organizations.models import (
     Department,
@@ -37,12 +47,14 @@ from apps.rbac.catalog import CanonicalModule
 from apps.rbac.models import AuthorizationAuditLog
 from apps.rbac.services import (
     assign_role_to_membership,
+    create_custom_role,
     record_authorization_audit,
     sync_permission_catalog,
 )
-from apps.services.models import Environment
+from apps.services.models import Environment, Service, ServiceDependency
 from apps.services.services import create_environment, create_service
-from apps.telemetry.models import LogEvent, RawTelemetryRecord
+from apps.slos.models import ServiceLevelObjective, SLOEvaluationSnapshot
+from apps.telemetry.models import LogEvent, MetricPoint, MetricSeries, RawTelemetryRecord
 from apps.telemetry.services import create_ingestion_credential
 
 User = get_user_model()
@@ -882,3 +894,507 @@ def test_organization_usage_grant_lifecycle_metrics_and_windows() -> None:
     data_90 = resp_90.json()["usage"]
     assert data_90["telemetry_volume"]["raw_records_window"] == 3
     assert data_90["telemetry_volume"]["payload_bytes_window"] == 300
+
+
+@pytest.mark.django_db
+def test_unified_operations_overview_metrics_ranges_and_rbac_isolation() -> None:
+    """Verify Unified Operations Overview aggregation, time ranges, honest nulls, and tenant/RBAC boundaries."""
+    sync_permission_catalog()
+    owner = _create_verified_user(email="ops.owner@example.com")
+    viewer = _create_verified_user(email="ops.viewer@example.com")
+    plain_member = _create_verified_user(email="ops.plain@example.com")
+    outsider = _create_verified_user(email="ops.outsider@example.com")
+
+    owner_client = _auth_client(owner)
+    outsider_client = _auth_client(outsider)
+    assert (
+        owner_client.post(
+            "/api/v1/organizations/",
+            {"name": "Ops Alpha", "slug": "ops-alpha"},
+            format="json",
+        ).status_code
+        == 201
+    )
+    assert (
+        outsider_client.post(
+            "/api/v1/organizations/",
+            {"name": "Ops Beta", "slug": "ops-beta"},
+            format="json",
+        ).status_code
+        == 201
+    )
+    org = Organization.objects.get(slug="ops-alpha")
+
+    # Empty org: honest zero counts and None for error_rate/latency/availability
+    empty_res = owner_client.get("/api/v1/organizations/ops-alpha/operations/overview/")
+    assert empty_res.status_code == 200
+    empty_ov = empty_res.json()["overview"]
+    assert empty_ov["range"] == "24h"
+    assert empty_ov["overall_health"]["status"] == "no_data"
+    assert empty_ov["overall_health"]["total_services"] == 0
+    assert empty_ov["telemetry"]["error_rate_pct"] is None
+    assert empty_ov["telemetry"]["latency_avg_ms"] is None
+    assert empty_ov["telemetry"]["latency_p95_ms"] is None
+    assert empty_ov["telemetry"]["latency_source"] == "none"
+    assert empty_ov["slos"]["availability_pct"] is None
+    assert empty_ov["slos"]["availability_source"] == "none"
+
+    # Invalid range returns 400
+    assert (
+        owner_client.get("/api/v1/organizations/ops-alpha/operations/overview/?range=99d").status_code
+        == 400
+    )
+
+    # Cross-tenant returns 404; member without organization.view returns 403
+    assert outsider_client.get("/api/v1/organizations/ops-alpha/operations/overview/").status_code == 404
+    OrganizationMembership.objects.create(
+        organization=org,
+        user=plain_member,
+        status=OrganizationMembership.Status.ACTIVE,
+        is_owner=False,
+        joined_at=timezone.now(),
+    )
+    assert _auth_client(plain_member).get("/api/v1/organizations/ops-alpha/operations/overview/").status_code == 403
+
+    # Seed services, monitoring module, dependencies, telemetry, alerts, incidents, SLOs
+    activate_organization_module(
+        organization=org,
+        actor=owner,
+        module_code=CanonicalModule.SOFTWARE,
+    )
+    svc_api = create_service(
+        organization=org,
+        actor=owner,
+        name="Checkout API",
+        slug="checkout-api",
+        criticality=Service.Criticality.TIER_1_CRITICAL,
+    )
+    svc_db = create_service(
+        organization=org,
+        actor=owner,
+        name="Orders DB",
+        slug="orders-db",
+        criticality=Service.Criticality.TIER_1_CRITICAL,
+    )
+    for svc in (svc_api, svc_db):
+        assign_service_monitoring_module(
+            organization=org,
+            service_id=svc.id,
+            actor=owner,
+            module_code=CanonicalModule.SOFTWARE,
+        )
+
+    env_api_prod = create_environment(
+        organization=org,
+        actor=owner,
+        service_id=svc_api.id,
+        name="Production",
+        slug="production",
+        environment_type=Environment.EnvironmentType.PRODUCTION,
+    )
+    env_db_prod = create_environment(
+        organization=org,
+        actor=owner,
+        service_id=svc_db.id,
+        name="Production",
+        slug="production",
+        environment_type=Environment.EnvironmentType.PRODUCTION,
+    )
+    cred_api, _ = create_ingestion_credential(
+        organization=org,
+        actor=owner,
+        service_id=svc_api.id,
+        environment_id=env_api_prod.id,
+        name="checkout-prod-key",
+    )
+    ServiceDependency.objects.create(
+        source_service=svc_api,
+        target_service=svc_db,
+        dependency_type=ServiceDependency.DependencyType.HARD,
+        protocol=ServiceDependency.Protocol.SQL,
+        status=ServiceDependency.Status.ACTIVE,
+        created_by=owner,
+    )
+
+    now = timezone.now()
+    raw_rec = RawTelemetryRecord.objects.create(
+        organization=org,
+        service=svc_api,
+        environment=env_api_prod,
+        credential=cred_api,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        payload={"batch": "ops-overview"},
+        payload_bytes=256,
+        payload_hash=hashlib.sha256(b"ops-overview-batch").hexdigest(),
+        processing_status=RawTelemetryRecord.ProcessingStatus.PROCESSED,
+        received_at=now,
+    )
+    # 2 recent logs (1 error, 1 info -> 50% in 1h) + 1 older log 3d ago (info -> 33.33% in 7d)
+    for idx, (sev, occ) in enumerate(
+        (
+            (LogEvent.Severity.CRITICAL, now - timedelta(minutes=10)),
+            (LogEvent.Severity.INFO, now - timedelta(minutes=5)),
+            (LogEvent.Severity.INFO, now - timedelta(days=3)),
+        )
+    ):
+        LogEvent.objects.create(
+            organization=org,
+            service=svc_api,
+            environment=env_api_prod,
+            raw_record=raw_rec,
+            monitoring_module=CanonicalModule.SOFTWARE,
+            event_type="http.request",
+            severity=sev,
+            message=f"log-{idx}",
+            occurred_at=occ,
+            received_at=occ,
+            attributes={"duration_ms": 100 + idx * 50},
+            fingerprint=hashlib.sha256(f"ops-log-{idx}".encode()).hexdigest(),
+        )
+
+    series = MetricSeries.objects.create(
+        organization=org,
+        service=svc_api,
+        environment=env_api_prod,
+        name="http.server.request.duration",
+        unit="ms",
+        metric_type=MetricSeries.MetricType.GAUGE,
+        series_fingerprint=hashlib.sha256(b"latency-series").hexdigest(),
+        last_point_at=now - timedelta(minutes=5),
+        last_value=200.0,
+    )
+    for idx, (val, ts) in enumerate(
+        (
+            (100.0, now - timedelta(minutes=15)),
+            (200.0, now - timedelta(minutes=5)),
+        )
+    ):
+        MetricPoint.objects.create(
+            organization=org,
+            service=svc_api,
+            environment=env_api_prod,
+            series=series,
+            raw_record=raw_rec,
+            timestamp=ts,
+            value=val,
+            point_fingerprint=hashlib.sha256(f"latency-pt-{idx}".encode()).hexdigest(),
+        )
+
+    # Also ingest telemetry for svc_db so svc_db is classified as healthy
+    cred_db, _ = create_ingestion_credential(
+        organization=org,
+        actor=owner,
+        service_id=svc_db.id,
+        environment_id=env_db_prod.id,
+        name="orders-db-key",
+    )
+    raw_db = RawTelemetryRecord.objects.create(
+        organization=org,
+        service=svc_db,
+        environment=env_db_prod,
+        credential=cred_db,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        payload={"ok": True},
+        payload_bytes=64,
+        payload_hash=hashlib.sha256(b"ops-db-raw").hexdigest(),
+        processing_status=RawTelemetryRecord.ProcessingStatus.PROCESSED,
+        received_at=now,
+    )
+    LogEvent.objects.create(
+        organization=org,
+        service=svc_db,
+        environment=env_db_prod,
+        raw_record=raw_db,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        event_type="db.health",
+        severity=LogEvent.Severity.INFO,
+        message="db healthy",
+        occurred_at=now - timedelta(minutes=2),
+        received_at=now - timedelta(minutes=2),
+        fingerprint=hashlib.sha256(b"ops-db-log").hexdigest(),
+    )
+
+    rule = create_alert_rule(
+        organization=org,
+        actor=owner,
+        service_id=svc_api.id,
+        environment_id=env_api_prod.id,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        name="Checkout Critical Rule",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={"severity_in": ["critical"]},
+        severity=LogEvent.Severity.CRITICAL,
+    )
+    Alert.objects.create(
+        organization=org,
+        service=svc_api,
+        environment=env_api_prod,
+        rule=rule,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Checkout 5xx Critical",
+        severity=LogEvent.Severity.CRITICAL,
+        status=Alert.Status.OPEN,
+        first_detected_at=now - timedelta(minutes=12),
+        last_detected_at=now - timedelta(minutes=3),
+        fingerprint=hashlib.sha256(b"ops-alert-open").hexdigest(),
+    )
+    Alert.objects.create(
+        organization=org,
+        service=svc_api,
+        environment=env_api_prod,
+        rule=rule,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Checkout Slow Queries",
+        severity=LogEvent.Severity.WARNING,
+        status=Alert.Status.ACKNOWLEDGED,
+        first_detected_at=now - timedelta(minutes=20),
+        last_detected_at=now - timedelta(minutes=8),
+        acknowledged_at=now - timedelta(minutes=6),
+        acknowledged_by=owner,
+        fingerprint=hashlib.sha256(b"ops-alert-ack").hexdigest(),
+    )
+
+    create_incident(
+        organization=org,
+        actor=owner,
+        service_id=svc_api.id,
+        environment_id=env_api_prod.id,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Checkout Production Outage",
+        description="5xx burst detected on checkout",
+        severity=LogEvent.Severity.CRITICAL,
+    )
+
+    slo = ServiceLevelObjective.objects.create(
+        organization=org,
+        service=svc_api,
+        environment=env_api_prod,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        name="Checkout Availability",
+        sli_type=ServiceLevelObjective.SLIType.AVAILABILITY,
+        target_pct=99.9,
+        window_days=30,
+        created_by=owner,
+    )
+    SLOEvaluationSnapshot.objects.create(
+        organization=org,
+        slo=slo,
+        window_start=now - timedelta(days=30),
+        window_end=now,
+        evaluated_at=now - timedelta(minutes=1),
+        data_status=SLOEvaluationSnapshot.DataStatus.BREACHING,
+        sli_value=99.4,
+        target_pct=99.9,
+        allowed_error_budget_pct=0.1,
+        is_meeting_target=False,
+    )
+
+    ov_1h_resp = owner_client.get("/api/v1/organizations/ops-alpha/operations/overview/?range=1h")
+    assert ov_1h_resp.status_code == 200
+    ov_1h = ov_1h_resp.json()["overview"]
+    assert ov_1h["range"] == "1h"
+    assert ov_1h["overall_health"]["status"] == "critical"
+    assert ov_1h["overall_health"]["total_services"] == 2
+    assert ov_1h["overall_health"]["degraded_services"] == 1
+    assert ov_1h["overall_health"]["healthy_services"] == 1
+    assert ov_1h["overall_health"]["critical_services_total"] == 2
+    assert ov_1h["overall_health"]["critical_services_degraded"] == 1
+    assert ov_1h["alerts"]["total_active"] == 2
+    assert ov_1h["alerts"]["active_unacknowledged"] == 1
+    assert ov_1h["alerts"]["acknowledged"] == 1
+    assert ov_1h["alerts"]["critical_active"] == 1
+    assert ov_1h["incidents"]["total_active"] == 1
+    assert ov_1h["incidents"]["critical_open"] == 1
+    assert ov_1h["telemetry"]["log_events_count"] == 3  # 2 svc_api + 1 svc_db in 1h
+    assert ov_1h["telemetry"]["error_log_events_count"] == 1
+    assert ov_1h["telemetry"]["error_rate_pct"] == 33.33
+    assert ov_1h["telemetry"]["latency_source"] == "metrics"
+    assert ov_1h["telemetry"]["latency_avg_ms"] == 150.0
+    assert ov_1h["telemetry"]["latency_p95_ms"] == 195.0
+    assert ov_1h["slos"]["availability_pct"] == 99.4
+    assert ov_1h["slos"]["breaching"] == 1
+    assert ov_1h["dependencies"]["total_active"] == 1
+    assert ov_1h["dependencies"]["impacted_edges"] == 1
+    assert len(ov_1h["recent_events"]) >= 2
+
+    # 7d range includes the 3d-old log event as well
+    ov_7d_resp = owner_client.get("/api/v1/organizations/ops-alpha/operations/overview/?range=7d")
+    assert ov_7d_resp.status_code == 200
+    ov_7d = ov_7d_resp.json()["overview"]
+    assert ov_7d["telemetry"]["log_events_count"] == 4
+    assert ov_7d["telemetry"]["error_rate_pct"] == 25.0
+
+    # Active member with organization.view only (no service/incident/alert/telemetry permissions)
+    viewer_mem = OrganizationMembership.objects.create(
+        organization=org,
+        user=viewer,
+        status=OrganizationMembership.Status.ACTIVE,
+        is_owner=False,
+        joined_at=timezone.now(),
+    )
+    org_view_role = create_custom_role(
+        organization=org,
+        actor=owner,
+        name="Org Shell Viewer",
+        permission_codes=["organization.view"],
+    )
+    assign_role_to_membership(
+        organization=org,
+        actor=owner,
+        membership_id=viewer_mem.id,
+        role_id=org_view_role.id,
+    )
+    masked_resp = _auth_client(viewer).get("/api/v1/organizations/ops-alpha/operations/overview/")
+    assert masked_resp.status_code == 200
+    masked = masked_resp.json()["overview"]
+    assert masked["permissions"]["services_visible"] is False
+    assert masked["permissions"]["alerts_visible"] is False
+    assert masked["permissions"]["incidents_visible"] is False
+    assert masked["permissions"]["telemetry_logs_visible"] is False
+    assert masked["services"] == []
+    assert masked["alerts"]["total_active"] == 0
+    assert masked["incidents"]["total_active"] == 0
+    assert masked["telemetry"]["error_rate_pct"] is None
+    assert masked["telemetry"]["latency_avg_ms"] is None
+    assert masked["recent_events"] == []
+
+
+@pytest.mark.django_db
+def test_operations_overview_phase43_mtta_mttr_trends_affected_services_and_linked_alerts() -> None:
+    """Phase 4.3 overview exposes accurate MTTA/MTTR (null without samples), trends, affected services, and postmortems."""
+    sync_permission_catalog()
+    owner = _create_verified_user(email="ops43.owner@logbridge.dev")
+    owner_client = _auth_client(owner)
+
+    create_resp = owner_client.post(
+        "/api/v1/organizations/",
+        {"name": "Ops43 Org", "slug": "ops-43"},
+        format="json",
+    )
+    assert create_resp.status_code == 201
+    org = Organization.objects.get(slug="ops-43")
+    activate_organization_module(
+        organization=org,
+        actor=owner,
+        module_code=CanonicalModule.SOFTWARE,
+    )
+
+    svc_primary = create_service(organization=org, actor=owner, name="Payments API", slug="payments-api")
+    svc_secondary = create_service(organization=org, actor=owner, name="Ledger Worker", slug="ledger-worker")
+    assign_service_monitoring_module(
+        organization=org,
+        service_id=svc_primary.id,
+        actor=owner,
+        module_code=CanonicalModule.SOFTWARE,
+    )
+    assign_service_monitoring_module(
+        organization=org,
+        service_id=svc_secondary.id,
+        actor=owner,
+        module_code=CanonicalModule.SOFTWARE,
+    )
+
+    # Before any acked/resolved incidents, MTTA/MTTR must be honestly None (never fabricated 0)
+    empty_ov = owner_client.get("/api/v1/organizations/ops-43/operations/overview/?range=24h").json()["overview"]
+    assert empty_ov["incidents"]["mtta_minutes"] is None
+    assert empty_ov["incidents"]["mtta_sample_count"] == 0
+    assert empty_ov["incidents"]["mttr_minutes"] is None
+    assert empty_ov["incidents"]["mttr_sample_count"] == 0
+
+    rule = create_alert_rule(
+        organization=org,
+        actor=owner,
+        service_id=svc_primary.id,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        name="Payments 503 Rule",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={"severity_in": ["critical"]},
+        severity=LogEvent.Severity.CRITICAL,
+    )
+    alert = Alert.objects.create(
+        organization=org,
+        service=svc_primary,
+        rule=rule,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Payments 503 Burst",
+        severity=LogEvent.Severity.CRITICAL,
+        status=Alert.Status.OPEN,
+        fingerprint=hashlib.sha256(b"ops43-alert").hexdigest(),
+    )
+
+    # Create active incident linked to alert + secondary affected service
+    active_inc = create_incident(
+        organization=org,
+        actor=owner,
+        service_id=svc_primary.id,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Payments Outage",
+        severity=LogEvent.Severity.CRITICAL,
+        source_alert_id=alert.id,
+    )
+    add_incident_affected_service(
+        organization=org,
+        actor=owner,
+        incident_id=active_inc.id,
+        service_id=svc_secondary.id,
+        impact_role="downstream",
+    )
+
+    # Create second incident, ack at +10m and resolve at +30m cleanly via timestamps
+    now = timezone.now()
+    resolved_inc = create_incident(
+        organization=org,
+        actor=owner,
+        service_id=svc_primary.id,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Payments Timeout Resolved",
+        severity=LogEvent.Severity.ERROR,
+    )
+    resolved_inc = acknowledge_incident(organization=org, actor=owner, incident_id=resolved_inc.id)
+    resolved_inc = resolve_incident(
+        organization=org,
+        actor=owner,
+        incident_id=resolved_inc.id,
+        resolution_summary="Scaled workers.",
+    )
+    Incident.objects.filter(pk=resolved_inc.pk).update(
+        first_detected_at=now - timedelta(minutes=40),
+        acknowledged_at=now - timedelta(minutes=30),
+        resolved_at=now - timedelta(minutes=10),
+    )
+
+    upsert_post_incident_review(
+        organization=org,
+        actor=owner,
+        incident_id=resolved_inc.id,
+        data={"summary": "Workers saturated.", "root_cause": "Queue depth limit."},
+    )
+    publish_post_incident_review(organization=org, actor=owner, incident_id=resolved_inc.id)
+
+    ov_resp = owner_client.get("/api/v1/organizations/ops-43/operations/overview/?range=24h")
+    assert ov_resp.status_code == 200
+    inc_data = ov_resp.json()["overview"]["incidents"]
+    alerts_data = ov_resp.json()["overview"]["alerts"]
+
+    assert inc_data["mtta_sample_count"] == 1
+    assert inc_data["mtta_minutes"] == 10.0
+    assert inc_data["mttr_sample_count"] == 1
+    assert inc_data["mttr_minutes"] == 30.0
+    assert inc_data["resolved_or_closed_in_window"] == 1
+    assert inc_data["unacknowledged_incidents"] == 1
+    assert inc_data["severity_distribution"]["critical"] == 1
+    assert inc_data["postmortem_summary"]["published"] == 1
+    assert len(inc_data["trends"]) == 12
+    assert sum(b["created_count"] for b in inc_data["trends"]) >= 1
+    assert sum(b["resolved_count"] for b in inc_data["trends"]) == 1
+
+    aff_slugs = {item["service_slug"]: item for item in inc_data["affected_services_summary"]}
+    assert "payments-api" in aff_slugs
+    assert "ledger-worker" in aff_slugs
+    assert aff_slugs["ledger-worker"]["active_incidents_count"] == 1
+
+    # Alert recent_active exposes linked_incident_id
+    alert_item = next(a for a in alerts_data["recent_active"] if a["id"] == str(alert.id))
+    assert alert_item["linked_incident_id"] == str(active_inc.id)
+    assert alert_item["linked_incident_title"] == "Payments Outage"
+

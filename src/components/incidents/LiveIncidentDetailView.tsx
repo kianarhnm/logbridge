@@ -4,20 +4,26 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
   CheckCircle2,
   Clock,
   Edit3,
+  FileText,
   GitBranch,
   KeyRound,
+  Layers,
+  Link2,
   Lock,
   MessageSquarePlus,
+  Plus,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
+  ShieldCheck,
+  Trash2,
 } from 'lucide-react';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
 import { useAuthSession } from '../../context/AuthSessionContext';
@@ -25,17 +31,21 @@ import {
   AuthorizationMeDto,
   IncidentAlertDto,
   IncidentApiError,
+  IncidentAuditLogDto,
   IncidentCorrelationResponseDto,
   IncidentDto,
   IncidentEvidenceResponseDto,
+  IncidentPriority,
   IncidentSeverity,
   IncidentTimelineEventDto,
   IntegrationHealthState,
   OrgMemberSummaryDto,
   RecordCorrelationDecisionPayload,
   acknowledgeIncident,
+  addIncidentAffectedService,
   addIncidentNote,
   assignIncident,
+  changeIncidentPriority,
   changeIncidentSeverity,
   closeIncident,
   getAuthorizationMe,
@@ -43,26 +53,49 @@ import {
   getIncidentCorrelation,
   getIncidentEvidence,
   investigateIncident,
+  linkAlertToIncident,
   listIncidentAlerts,
+  listIncidentAuditLogs,
   listIncidentTimeline,
   listOrganizationMembers,
   recordIncidentCorrelationDecision,
   reevaluateIncidentCorrelation,
+  removeIncidentAffectedService,
   reopenIncident,
   resolveIncident,
   updateIncident,
 } from '../../services/incidentApiService';
+import { AlertDto, listAlerts } from '../../services/operationsApiService';
+import { ApiServiceSummary, listOrganizationServices } from '../../services/otelApiService';
 import { PageHeader } from '../ui/PageHeader';
 import { Modal } from '../ui/Modal';
 import { LiveIncidentCollaborationTab } from '../collaboration/LiveIncidentCollaborationTab';
 import { LiveIncidentCorrelationPanel } from './LiveIncidentCorrelationPanel';
+import { LiveIncidentPostmortemTab } from './LiveIncidentPostmortemTab';
 
 interface LiveIncidentDetailViewProps {
   orgSlug: string;
   incidentId: string;
 }
 
-type DetailTab = 'overview' | 'correlation' | 'alerts' | 'evidence' | 'timeline' | 'collaboration';
+type DetailTab =
+  | 'overview'
+  | 'correlation'
+  | 'alerts'
+  | 'evidence'
+  | 'timeline'
+  | 'collaboration'
+  | 'postmortem';
+
+const VALID_DETAIL_TABS: DetailTab[] = [
+  'overview',
+  'correlation',
+  'alerts',
+  'evidence',
+  'timeline',
+  'collaboration',
+  'postmortem',
+];
 
 const SEVERITY_CHOICES: IncidentSeverity[] = [
   'critical',
@@ -71,6 +104,21 @@ const SEVERITY_CHOICES: IncidentSeverity[] = [
   'info',
   'debug',
 ];
+
+const PRIORITY_CHOICES: IncidentPriority[] = ['P1', 'P2', 'P3', 'P4'];
+
+function priorityBadgeTone(priority?: string): string {
+  switch ((priority || '').toUpperCase()) {
+    case 'P1':
+      return 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35';
+    case 'P2':
+      return 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/35';
+    case 'P3':
+      return 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35';
+    default:
+      return 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-subtle)]';
+  }
+}
 
 function formatTimestamp(iso?: string | null): string {
   if (!iso) return '—';
@@ -164,6 +212,7 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
   const { t, pushToast } = useUiPreferences();
   const { apiBearerToken, setApiBearerToken } = useAuthSession();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const clientOptions = useMemo(
     () => ({ bearerToken: apiBearerToken.trim() || undefined }),
@@ -173,6 +222,10 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
   const [incident, setIncident] = useState<IncidentDto | null>(null);
   const [timeline, setTimeline] = useState<IncidentTimelineEventDto[]>([]);
   const [alerts, setAlerts] = useState<IncidentAlertDto[]>([]);
+  const [orgServiceAlerts, setOrgServiceAlerts] = useState<AlertDto[]>([]);
+  const [services, setServices] = useState<ApiServiceSummary[]>([]);
+  const [auditLogs, setAuditLogs] = useState<IncidentAuditLogDto[]>([]);
+  const [auditLogsDenied, setAuditLogsDenied] = useState<boolean>(false);
   const [evidence, setEvidence] = useState<IncidentEvidenceResponseDto | null>(null);
   const [members, setMembers] = useState<OrgMemberSummaryDto[]>([]);
   const [authMe, setAuthMe] = useState<AuthorizationMeDto | null>(null);
@@ -190,8 +243,34 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState<boolean>(false);
 
-  const [activeTab, setActiveTab] = useState<DetailTab>('overview');
+  const initialTabParam = searchParams.get('tab');
+  const [activeTab, setActiveTabState] = useState<DetailTab>(
+    initialTabParam && (VALID_DETAIL_TABS as string[]).includes(initialTabParam)
+      ? (initialTabParam as DetailTab)
+      : 'overview'
+  );
   const [showTokenBar, setShowTokenBar] = useState<boolean>(false);
+
+  useEffect(() => {
+    const param = searchParams.get('tab');
+    if (param && (VALID_DETAIL_TABS as string[]).includes(param)) {
+      setActiveTabState(param as DetailTab);
+    }
+  }, [searchParams]);
+
+  const setActiveTab = useCallback(
+    (nextTab: DetailTab) => {
+      setActiveTabState(nextTab);
+      const nextParams = new URLSearchParams(searchParams);
+      if (nextTab === 'overview') {
+        nextParams.delete('tab');
+      } else {
+        nextParams.set('tab', nextTab);
+      }
+      setSearchParams(nextParams, { replace: true });
+    },
+    [searchParams, setSearchParams]
+  );
 
   // Metadata edit form
   const [editingMetadata, setEditingMetadata] = useState<boolean>(false);
@@ -207,10 +286,18 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
   const [reopenReason, setReopenReason] = useState<string>('');
   const [reopenTargetStatus, setReopenTargetStatus] = useState<'open' | 'investigating'>('open');
 
-  // Transition optional note & severity selector
+  // Transition optional note, severity & priority selectors
   const [transitionNote, setTransitionNote] = useState<string>('');
   const [selectedSeverity, setSelectedSeverity] = useState<IncidentSeverity>('error');
   const [severityReason, setSeverityReason] = useState<string>('');
+  const [selectedPriority, setSelectedPriority] = useState<IncidentPriority>('P2');
+  const [priorityReason, setPriorityReason] = useState<string>('');
+
+  // Secondary affected services & manual alert linking
+  const [affectedServiceId, setAffectedServiceId] = useState<string>('');
+  const [affectedImpactRole, setAffectedImpactRole] = useState<'upstream' | 'downstream' | 'impacted'>('impacted');
+  const [affectedNotes, setAffectedNotes] = useState<string>('');
+  const [linkAlertId, setLinkAlertId] = useState<string>('');
 
   // Investigation note form
   const [noteInput, setNoteInput] = useState<string>('');
@@ -237,15 +324,20 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
       setEditTitle(inc.title);
       setEditDescription(inc.description || '');
       setSelectedSeverity(inc.severity);
+      setSelectedPriority(inc.priority || 'P2');
 
-      const [tlRes, alertsRes, evRes, memRes, meRes, corrRes] = await Promise.allSettled([
-        listIncidentTimeline(orgSlug, incidentId, clientOptions),
-        listIncidentAlerts(orgSlug, incidentId, clientOptions),
-        getIncidentEvidence(orgSlug, incidentId, clientOptions),
-        listOrganizationMembers(orgSlug, clientOptions),
-        getAuthorizationMe(orgSlug, clientOptions),
-        getIncidentCorrelation(orgSlug, incidentId, correlationWindowRef.current, clientOptions),
-      ]);
+      const [tlRes, alertsRes, evRes, memRes, meRes, corrRes, svcRes, svcAlertsRes, auditRes] =
+        await Promise.allSettled([
+          listIncidentTimeline(orgSlug, incidentId, clientOptions),
+          listIncidentAlerts(orgSlug, incidentId, clientOptions),
+          getIncidentEvidence(orgSlug, incidentId, clientOptions),
+          listOrganizationMembers(orgSlug, clientOptions),
+          getAuthorizationMe(orgSlug, clientOptions),
+          getIncidentCorrelation(orgSlug, incidentId, correlationWindowRef.current, clientOptions),
+          listOrganizationServices(orgSlug, clientOptions),
+          listAlerts(orgSlug, { service_id: inc.service }, clientOptions),
+          listIncidentAuditLogs(orgSlug, incidentId, clientOptions),
+        ]);
 
       setTimeline(tlRes.status === 'fulfilled' ? tlRes.value : []);
       setAlerts(alertsRes.status === 'fulfilled' ? alertsRes.value : []);
@@ -256,6 +348,17 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
           : []
       );
       setAuthMe(meRes.status === 'fulfilled' ? meRes.value : null);
+      setServices(svcRes.status === 'fulfilled' ? svcRes.value : []);
+      setOrgServiceAlerts(svcAlertsRes.status === 'fulfilled' ? svcAlertsRes.value : []);
+
+      if (auditRes.status === 'fulfilled') {
+        setAuditLogs(auditRes.value);
+        setAuditLogsDenied(false);
+      } else {
+        setAuditLogs([]);
+        const reason = auditRes.reason;
+        setAuditLogsDenied(reason instanceof IncidentApiError && reason.status === 403);
+      }
 
       if (corrRes.status === 'fulfilled') {
         setCorrelation(corrRes.value);
@@ -290,11 +393,12 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
   }, [loadAll]);
 
   const refreshTimelineAndEvidence = useCallback(async () => {
-    const [tlRes, evRes, alertsRes, corrRes] = await Promise.allSettled([
+    const [tlRes, evRes, alertsRes, corrRes, auditRes] = await Promise.allSettled([
       listIncidentTimeline(orgSlug, incidentId, clientOptions),
       getIncidentEvidence(orgSlug, incidentId, clientOptions),
       listIncidentAlerts(orgSlug, incidentId, clientOptions),
       getIncidentCorrelation(orgSlug, incidentId, correlationWindowMinutes, clientOptions),
+      listIncidentAuditLogs(orgSlug, incidentId, clientOptions),
     ]);
     if (tlRes.status === 'fulfilled') setTimeline(tlRes.value);
     if (evRes.status === 'fulfilled') setEvidence(evRes.value);
@@ -303,6 +407,10 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
       setCorrelation(corrRes.value);
       setCorrelationError(null);
       setCorrelationErrorStatus(null);
+    }
+    if (auditRes.status === 'fulfilled') {
+      setAuditLogs(auditRes.value);
+      setAuditLogsDenied(false);
     }
   }, [orgSlug, incidentId, clientOptions, correlationWindowMinutes]);
 
@@ -498,6 +606,66 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
     }, t('شدت رخداد تغییر یافت.', 'Incident severity updated.'));
   };
 
+  const handlePriorityChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!incident) return;
+    await runAction(async () => {
+      const updated = await changeIncidentPriority(
+        orgSlug,
+        incident.id,
+        selectedPriority,
+        priorityReason,
+        clientOptions
+      );
+      setIncident(updated);
+      setPriorityReason('');
+      await refreshTimelineAndEvidence();
+    }, t('اولویت رخداد تغییر یافت.', 'Incident priority updated.'));
+  };
+
+  const handleAddAffectedService = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!incident || !affectedServiceId) return;
+    await runAction(async () => {
+      await addIncidentAffectedService(
+        orgSlug,
+        incident.id,
+        {
+          service_id: affectedServiceId,
+          impact_role: affectedImpactRole,
+          notes: affectedNotes.trim(),
+        },
+        clientOptions
+      );
+      const refreshed = await getIncident(orgSlug, incident.id, clientOptions);
+      setIncident(refreshed);
+      setAffectedServiceId('');
+      setAffectedNotes('');
+      await refreshTimelineAndEvidence();
+    }, t('سرویس متاثر به رخداد اضافه شد.', 'Affected service linked to incident.'));
+  };
+
+  const handleRemoveAffectedService = async (serviceId: string) => {
+    if (!incident) return;
+    await runAction(async () => {
+      await removeIncidentAffectedService(orgSlug, incident.id, serviceId, clientOptions);
+      const refreshed = await getIncident(orgSlug, incident.id, clientOptions);
+      setIncident(refreshed);
+      await refreshTimelineAndEvidence();
+    }, t('سرویس متاثر حذف شد.', 'Affected service removed.'));
+  };
+
+  const handleLinkAlert = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!incident || !linkAlertId) return;
+    await runAction(async () => {
+      const res = await linkAlertToIncident(orgSlug, incident.id, linkAlertId, clientOptions);
+      setIncident(res.incident);
+      setLinkAlertId('');
+      await refreshTimelineAndEvidence();
+    }, t('هشدار به رخداد متصل شد.', 'Alert linked to incident.'));
+  };
+
   const handleAddNote = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!incident) return;
@@ -609,6 +777,7 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
   const canAddNote = !isClosed && hasPerm('incident.timeline.create');
   const canReevaluateCorrelation = !isClosed && hasPerm('incident.investigate');
   const canRecordCorrelationDecision = !isClosed && hasPerm('incident.update');
+  const canEditPostmortem = hasPerm('incident.update') || hasPerm('incident.resolve');
 
   const tabs: Array<{ id: DetailTab; label: string }> = [
     { id: 'overview', label: t('نمای کلی و عملیات', 'Overview & Lifecycle') },
@@ -622,8 +791,16 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
     },
     { id: 'alerts', label: `${t('هشدارهای همبسته', 'Correlated Alerts')} (${alerts.length})` },
     { id: 'evidence', label: t('شواهد و سلامت سرویس', 'Evidence & Service Health') },
-    { id: 'timeline', label: `${t('خط زمانی و یادداشت‌ها', 'Timeline & Notes')} (${timeline.length})` },
+    { id: 'timeline', label: `${t('خط زمانی، یادداشت و ممیزی', 'Timeline & Notes / Audit')} (${timeline.length})` },
     { id: 'collaboration', label: t('همکاری امن با متخصص', 'Expert Collaboration') },
+    {
+      id: 'postmortem',
+      label: `${t('مرور پس از رخداد', 'Post-Incident Review')}${
+        incident.post_incident_review?.status
+          ? ` · ${incident.post_incident_review.status.replace('_', ' ').toUpperCase()}`
+          : ''
+      }`,
+    },
   ];
 
   return (
@@ -684,6 +861,21 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
 
       {/* Unboxed summary telemetry strip */}
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 px-4 py-3 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] text-xs">
+        {incident.priority && (
+          <>
+            <div className="flex items-center gap-1.5">
+              <span className="text-[var(--text-muted)]">{t('اولویت:', 'Priority:')}</span>
+              <span
+                className={`px-2 py-0.5 rounded border font-mono text-[11px] font-bold ${priorityBadgeTone(
+                  incident.priority
+                )}`}
+              >
+                {incident.priority}
+              </span>
+            </div>
+            <span aria-hidden="true" className="text-[var(--text-muted)]">·</span>
+          </>
+        )}
         <div className="flex items-center gap-1.5">
           <span className="text-[var(--text-muted)]">{t('شدت:', 'Severity:')}</span>
           <span className={severityToneClass(incident.severity)}>{incident.severity.toUpperCase()}</span>
@@ -884,6 +1076,152 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
                 </div>
               </div>
             </div>
+
+            {(incident.status === 'resolved' || incident.status === 'closed') && (
+              <div className="p-4 rounded-xl border border-emerald-500/35 bg-emerald-500/10 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="flex items-center gap-2">
+                  <FileText className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <div>
+                    <p className="font-bold text-emerald-800 dark:text-emerald-200">
+                      {t('گزارش مرور پس از رخداد (Postmortem)', 'Post-Incident Review')}
+                    </p>
+                    <p className="text-[11px] text-[var(--text-secondary)]">
+                      {incident.post_incident_review?.status
+                        ? t(
+                            `وضعیت فعلی: ${incident.post_incident_review.status.toUpperCase()}`,
+                            `Current review status: ${incident.post_incident_review.status.toUpperCase()}`
+                          )
+                        : t(
+                            'برای ثبت علت ریشه‌ای، جدول زمانی واکنش و اقدامات اصلاحی کلیک کنید.',
+                            'Document verified root cause, timeline milestones, and follow-up action items.'
+                          )}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('postmortem')}
+                  className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer whitespace-nowrap"
+                >
+                  {t('بازکردن مرور پس از رخداد', 'Open Post-Incident Review')}
+                </button>
+              </div>
+            )}
+
+            {/* Affected Services Panel (Primary + Secondary Cascade Services) */}
+            <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-extrabold flex items-center gap-2">
+                  <Layers className="w-4 h-4 text-sky-500" />
+                  <span>{t('سرویس‌های متاثر در این رخداد', 'Affected Services')}</span>
+                </h3>
+                <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                  {incident.affected_services?.length ?? 1} {t('سرویس', 'service(s)')}
+                </span>
+              </div>
+
+              <div className="space-y-2">
+                <div className="p-3 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-center justify-between gap-2">
+                  <div>
+                    <span className="font-bold text-[var(--text-primary)]">{incident.service_name}</span>{' '}
+                    <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                      ({incident.service_slug})
+                    </span>
+                  </div>
+                  <span className="px-2 py-0.5 rounded border border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-mono text-[10px] font-bold">
+                    PRIMARY
+                  </span>
+                </div>
+
+                {(incident.affected_services || [])
+                  .filter((asvc) => asvc.impact_role !== 'primary' && asvc.service_id !== incident.service)
+                  .map((asvc) => (
+                    <div
+                      key={asvc.id}
+                      className="p-3 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-[var(--text-primary)]">{asvc.service_name}</span>
+                          <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                            ({asvc.service_slug})
+                          </span>
+                          <span className="px-2 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-mono text-[10px] font-bold uppercase">
+                            {asvc.impact_role}
+                          </span>
+                        </div>
+                        {asvc.notes && (
+                          <p className="text-[11px] text-[var(--text-secondary)]">{asvc.notes}</p>
+                        )}
+                      </div>
+                      {canUpdate && (
+                        <button
+                          type="button"
+                          disabled={actionBusy}
+                          onClick={() => void handleRemoveAffectedService(asvc.service_id)}
+                          className="text-rose-600 hover:text-rose-700 cursor-pointer shrink-0 disabled:opacity-50"
+                          aria-label={t(`حذف ${asvc.service_name}`, `Remove affected service ${asvc.service_name}`)}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+              </div>
+
+              {canUpdate && (
+                <form
+                  onSubmit={handleAddAffectedService}
+                  className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-2 border-t border-[var(--border-subtle)]"
+                >
+                  <select
+                    aria-label={t('انتخاب سرویس متاثر', 'Select affected service')}
+                    value={affectedServiceId}
+                    onChange={(e) => setAffectedServiceId(e.target.value)}
+                    className="sm:col-span-4 px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-semibold"
+                  >
+                    <option value="">{t('افزودن سرویس متاثر...', 'Add affected service...')}</option>
+                    {services
+                      .filter(
+                        (s) =>
+                          s.id !== incident.service &&
+                          !(incident.affected_services || []).some((a) => a.service_id === s.id)
+                      )
+                      .map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name} ({s.slug})
+                        </option>
+                      ))}
+                  </select>
+                  <select
+                    aria-label={t('نقش تاثیرگذاری', 'Impact role')}
+                    value={affectedImpactRole}
+                    onChange={(e) =>
+                      setAffectedImpactRole(e.target.value as 'upstream' | 'downstream' | 'impacted')
+                    }
+                    className="sm:col-span-3 px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-semibold"
+                  >
+                    <option value="impacted">impacted</option>
+                    <option value="upstream">upstream</option>
+                    <option value="downstream">downstream</option>
+                  </select>
+                  <input
+                    value={affectedNotes}
+                    onChange={(e) => setAffectedNotes(e.target.value)}
+                    placeholder={t('توضیح اثرگذاری (اختیاری)', 'Impact note (optional)')}
+                    className="sm:col-span-3 px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={actionBusy || !affectedServiceId}
+                    className="sm:col-span-2 inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>{t('افزودن', 'Link')}</span>
+                  </button>
+                </form>
+              )}
+            </div>
           </div>
 
           <div className="space-y-4">
@@ -1014,41 +1352,77 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
               )}
             </div>
 
-            {/* Severity Updater */}
+            {/* Severity & Priority Updaters */}
             {isActive && (
-              <form
-                onSubmit={handleSeverityChange}
-                className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-2.5 text-xs"
-              >
-                <h3 className="font-extrabold">{t('تغییر شدت رخداد', 'Update Severity')}</h3>
-                <select
-                  aria-label={t('شدت جدید', 'Incident severity selector')}
-                  value={selectedSeverity}
-                  disabled={!canUpdate || actionBusy}
-                  onChange={(e) => setSelectedSeverity(e.target.value as IncidentSeverity)}
-                  className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-semibold disabled:opacity-50"
+              <>
+                <form
+                  onSubmit={handlePriorityChange}
+                  className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-2.5 text-xs"
                 >
-                  {SEVERITY_CHOICES.map((sev) => (
-                    <option key={sev} value={sev}>
-                      {sev}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  value={severityReason}
-                  disabled={!canUpdate || actionBusy}
-                  onChange={(e) => setSeverityReason(e.target.value)}
-                  placeholder={t('دلیل تغییر شدت (اختیاری)', 'Reason (optional)')}
-                  className="w-full px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] disabled:opacity-50"
-                />
-                <button
-                  type="submit"
-                  disabled={!canUpdate || actionBusy}
-                  className="w-full py-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-emerald-500 font-bold cursor-pointer disabled:opacity-50"
+                  <h3 className="font-extrabold">{t('تغییر اولویت عملیاتی', 'Update Priority')}</h3>
+                  <select
+                    aria-label={t('اولویت جدید', 'Incident priority selector')}
+                    value={selectedPriority}
+                    disabled={!canUpdate || actionBusy}
+                    onChange={(e) => setSelectedPriority(e.target.value as IncidentPriority)}
+                    className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono font-bold disabled:opacity-50"
+                  >
+                    {PRIORITY_CHOICES.map((pri) => (
+                      <option key={pri} value={pri}>
+                        {pri}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    value={priorityReason}
+                    disabled={!canUpdate || actionBusy}
+                    onChange={(e) => setPriorityReason(e.target.value)}
+                    placeholder={t('دلیل تغییر اولویت (اختیاری)', 'Priority change reason (optional)')}
+                    className="w-full px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] disabled:opacity-50"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!canUpdate || actionBusy}
+                    className="w-full py-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-emerald-500 font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    {t('ذخیره اولویت', 'Apply Priority')}
+                  </button>
+                </form>
+
+                <form
+                  onSubmit={handleSeverityChange}
+                  className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-2.5 text-xs"
                 >
-                  {t('ذخیره شدت', 'Apply Severity')}
-                </button>
-              </form>
+                  <h3 className="font-extrabold">{t('تغییر شدت رخداد', 'Update Severity')}</h3>
+                  <select
+                    aria-label={t('شدت جدید', 'Incident severity selector')}
+                    value={selectedSeverity}
+                    disabled={!canUpdate || actionBusy}
+                    onChange={(e) => setSelectedSeverity(e.target.value as IncidentSeverity)}
+                    className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-semibold disabled:opacity-50"
+                  >
+                    {SEVERITY_CHOICES.map((sev) => (
+                      <option key={sev} value={sev}>
+                        {sev}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    value={severityReason}
+                    disabled={!canUpdate || actionBusy}
+                    onChange={(e) => setSeverityReason(e.target.value)}
+                    placeholder={t('دلیل تغییر شدت (اختیاری)', 'Reason (optional)')}
+                    className="w-full px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] disabled:opacity-50"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!canUpdate || actionBusy}
+                    className="w-full py-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-emerald-500 font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    {t('ذخیره شدت', 'Apply Severity')}
+                  </button>
+                </form>
+              </>
             )}
           </div>
         </div>
@@ -1076,49 +1450,92 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
 
       {/* TAB 3: Correlated Alerts */}
       {activeTab === 'alerts' && (
-        <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3 text-xs">
-          <h3 className="text-sm font-extrabold">
-            {t('هشدارهای همبسته‌شده به این رخداد', 'Correlated Alerts')} ({alerts.length})
-          </h3>
-          {alerts.length === 0 ? (
-            <p className="text-[var(--text-muted)]">
-              {t('هشداری به این رخداد متصل نشده است.', 'No alerts correlated to this incident.')}
-            </p>
-          ) : (
-            <div className="divide-y divide-[var(--border-subtle)]">
-              {alerts.map((alert) => (
-                <div key={alert.id} className="py-3.5 first:pt-0 last:pb-0 space-y-1.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-bold text-[var(--text-primary)]">{alert.title}</span>
-                    <div className="flex items-center gap-2 font-mono text-[11px]">
-                      <span className={severityToneClass(alert.severity)}>{alert.severity.toUpperCase()}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{alert.status.toUpperCase()}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="tabular-nums">{alert.occurrence_count} hits</span>
-                    </div>
-                  </div>
-                  <p className="text-[var(--text-secondary)]">
-                    {alert.rule_name} ({alert.rule_type})
-                    {alert.description ? ` — ${alert.description}` : ''}
-                  </p>
-                  {alert.last_metric_point_summary && (
-                    <p className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-                      Metric: {alert.last_metric_point_summary.metric_name} ={' '}
-                      {alert.last_metric_point_summary.value} {alert.last_metric_point_summary.unit} @{' '}
-                      {formatTimestamp(alert.last_metric_point_summary.timestamp)}
-                    </p>
-                  )}
-                  {alert.last_log_event_summary && (
-                    <p className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-                      Log Trigger: {alert.last_log_event_summary.source} · {alert.last_log_event_summary.severity} ·{' '}
-                      {formatTimestamp(alert.last_log_event_summary.occurred_at)}
-                    </p>
-                  )}
-                </div>
-              ))}
-            </div>
+        <div className="space-y-4 text-xs">
+          {canUpdate && (
+            <form
+              onSubmit={handleLinkAlert}
+              className="p-4 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center gap-2.5"
+            >
+              <Link2 className="w-4 h-4 text-emerald-500 shrink-0" />
+              <select
+                aria-label={t('انتخاب هشدار برای اتصال به رخداد', 'Select alert to link')}
+                value={linkAlertId}
+                onChange={(e) => setLinkAlertId(e.target.value)}
+                className="flex-1 px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-semibold"
+              >
+                <option value="">
+                  {t('اتصال دستی هشدار از این سرویس...', 'Link an existing alert from this service...')}
+                </option>
+                {orgServiceAlerts
+                  .filter((candidate) => !alerts.some((linked) => linked.id === candidate.id))
+                  .map((candidate) => (
+                    <option key={candidate.id} value={candidate.id}>
+                      [{candidate.severity.toUpperCase()}] {candidate.title} ({candidate.status})
+                    </option>
+                  ))}
+              </select>
+              <button
+                type="submit"
+                disabled={actionBusy || !linkAlertId}
+                className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                {t('اتصال هشدار', 'Link Alert')}
+              </button>
+            </form>
           )}
+
+          <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-extrabold">
+                {t('هشدارهای همبسته‌شده به این رخداد', 'Correlated Alerts')} ({alerts.length})
+              </h3>
+              <Link
+                to={`/org/${orgSlug}/alerts`}
+                className="font-bold text-emerald-600 dark:text-emerald-400 hover:underline"
+              >
+                {t('کنسول هشدارها →', 'Alerts Console →')}
+              </Link>
+            </div>
+            {alerts.length === 0 ? (
+              <p className="text-[var(--text-muted)]">
+                {t('هشداری به این رخداد متصل نشده است.', 'No alerts correlated to this incident.')}
+              </p>
+            ) : (
+              <div className="divide-y divide-[var(--border-subtle)]">
+                {alerts.map((alert) => (
+                  <div key={alert.id} className="py-3.5 first:pt-0 last:pb-0 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold text-[var(--text-primary)]">{alert.title}</span>
+                      <div className="flex items-center gap-2 font-mono text-[11px]">
+                        <span className={severityToneClass(alert.severity)}>{alert.severity.toUpperCase()}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{alert.status.toUpperCase()}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="tabular-nums">{alert.occurrence_count} hits</span>
+                      </div>
+                    </div>
+                    <p className="text-[var(--text-secondary)]">
+                      {alert.rule_name} ({alert.rule_type})
+                      {alert.description ? ` — ${alert.description}` : ''}
+                    </p>
+                    {alert.last_metric_point_summary && (
+                      <p className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                        Metric: {alert.last_metric_point_summary.metric_name} ={' '}
+                        {alert.last_metric_point_summary.value} {alert.last_metric_point_summary.unit} @{' '}
+                        {formatTimestamp(alert.last_metric_point_summary.timestamp)}
+                      </p>
+                    )}
+                    {alert.last_log_event_summary && (
+                      <p className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                        Log Trigger: {alert.last_log_event_summary.source} · {alert.last_log_event_summary.severity} ·{' '}
+                        {formatTimestamp(alert.last_log_event_summary.occurred_at)}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -1450,6 +1867,69 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
               </div>
             )}
           </div>
+
+          <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-extrabold flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-sky-500" />
+                <span>
+                  {t(
+                    'سابقه ممیزی عملیات و مجوزهای رخداد',
+                    'Incident Operational & Authorization Audit Logs'
+                  )}
+                </span>
+              </h3>
+              <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                {auditLogs.length} {t('رکورد', 'entry(s)')}
+              </span>
+            </div>
+            {auditLogsDenied || !hasPerm('audit.view') ? (
+              <div className="flex items-center gap-2 text-[var(--text-muted)]">
+                <Lock className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {t(
+                    'مشاهده لاگ‌های ممیزی نیازمند مجوز audit.view است.',
+                    'Viewing security audit logs requires audit.view permission.'
+                  )}
+                </span>
+              </div>
+            ) : auditLogs.length === 0 ? (
+              <p className="text-[var(--text-muted)]">
+                {t('رکورد ممیزی برای این رخداد ثبت نشده است.', 'No audit log entries recorded for this incident.')}
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {auditLogs.map((log) => (
+                  <div
+                    key={log.id}
+                    className="p-3 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                  >
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                        <span className="font-bold text-[var(--text-primary)]">{log.action}</span>
+                        <span
+                          className={
+                            log.outcome === 'allowed'
+                              ? 'text-emerald-600 dark:text-emerald-400 font-bold'
+                              : 'text-rose-600 dark:text-rose-400 font-bold'
+                          }
+                        >
+                          {log.outcome.toUpperCase()}
+                        </span>
+                      </div>
+                      <p className="font-mono text-[11px] text-[var(--text-muted)] truncate">
+                        {log.actor_email || 'system'}
+                        {log.correlation_id ? ` · corr:${log.correlation_id}` : ''}
+                      </p>
+                    </div>
+                    <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums shrink-0">
+                      {formatTimestamp(log.created_at)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -1460,6 +1940,18 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
           incident={incident}
           hasPerm={hasPerm}
           onIncidentOrTimelineUpdated={refreshTimelineAndEvidence}
+        />
+      )}
+
+      {/* TAB 6: Post-Incident Review (Postmortem) */}
+      {activeTab === 'postmortem' && (
+        <LiveIncidentPostmortemTab
+          orgSlug={orgSlug}
+          incident={incident}
+          services={services}
+          members={members}
+          canEdit={canEditPostmortem}
+          onUpdated={loadAll}
         />
       )}
 

@@ -165,6 +165,9 @@ class ExpertProfileWriteSerializer(serializers.Serializer):
 
 
 class CollaborationAccessGrantSerializer(serializers.ModelSerializer):
+    expert_id = serializers.UUIDField(read_only=True)
+    incident_id = serializers.UUIDField(read_only=True)
+
     class Meta:
         model = CollaborationAccessGrant
         fields = [
@@ -199,6 +202,9 @@ class EvidenceShareSummarySerializer(serializers.ModelSerializer):
 
 
 class EvidenceShareDetailSerializer(serializers.ModelSerializer):
+    collaboration_request_id = serializers.UUIDField(read_only=True)
+    incident_id = serializers.UUIDField(read_only=True)
+
     class Meta:
         model = EvidenceShare
         fields = [
@@ -218,6 +224,8 @@ class EvidenceShareDetailSerializer(serializers.ModelSerializer):
 class CollaborationRequestOrgSerializer(serializers.ModelSerializer):
     """Full collaboration request representation for authorized organization members."""
 
+    organization_id = serializers.UUIDField(read_only=True)
+    incident_id = serializers.UUIDField(read_only=True)
     required_skills = SkillSerializer(many=True, read_only=True)
     selected_expert = ExpertDiscoverySerializer(read_only=True)
     incident_title = serializers.CharField(source="incident.title", read_only=True)
@@ -305,6 +313,7 @@ class CollaborationRequestOrgSerializer(serializers.ModelSerializer):
 class ExpertCollaborationSerializer(serializers.ModelSerializer):
     """Incident-scoped collaboration view for the invited/granted external expert (no tenant internals)."""
 
+    incident_id = serializers.UUIDField(read_only=True)
     required_skills = SkillSerializer(many=True, read_only=True)
     organization_name = serializers.CharField(source="organization.name", read_only=True)
     incident_title = serializers.CharField(source="incident.title", read_only=True)
@@ -494,6 +503,7 @@ class EvidenceScopeActionSerializer(serializers.Serializer):
 
 
 class CollaborationMessageSerializer(serializers.ModelSerializer):
+    collaboration_request_id = serializers.UUIDField(read_only=True)
     sender_label = serializers.SerializerMethodField()
 
     class Meta:
@@ -556,6 +566,9 @@ class OrganizationResolutionReviewSerializer(serializers.Serializer):
 
 
 class KnowledgeArticleOrgSerializer(serializers.ModelSerializer):
+    organization_id = serializers.UUIDField(read_only=True)
+    source_incident_id = serializers.UUIDField(read_only=True, allow_null=True)
+    source_collaboration_id = serializers.UUIDField(read_only=True, allow_null=True)
     created_by_email = serializers.EmailField(source="created_by.email", read_only=True)
     approved_by_email = serializers.EmailField(source="approved_by.email", read_only=True, allow_null=True)
     published_by_email = serializers.EmailField(source="published_by.email", read_only=True, allow_null=True)
@@ -687,6 +700,7 @@ class MarketplaceOpportunitySerializer(serializers.ModelSerializer):
 
 
 class CollaborationProposalOrgSerializer(serializers.ModelSerializer):
+    collaboration_request_id = serializers.UUIDField(read_only=True)
     expert = ExpertDiscoverySerializer(read_only=True)
     reviewed_by_email = serializers.EmailField(source="reviewed_by.email", read_only=True, allow_null=True)
 
@@ -717,6 +731,7 @@ class ExpertProposalSubmitSerializer(serializers.Serializer):
 
 
 class ExpertProposalOwnSerializer(serializers.ModelSerializer):
+    collaboration_request_id = serializers.UUIDField(read_only=True)
     organization_name = serializers.CharField(source="organization.name", read_only=True)
     collaboration_title = serializers.CharField(source="collaboration_request.title", read_only=True)
     collaboration_status = serializers.CharField(source="collaboration_request.status", read_only=True)

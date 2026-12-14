@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { executeApiRequest, extractApiErrorMessage } from './authApiService';
+import { executeApiRequest, extractApiErrorMessage, resolveApiBaseUrl } from './authApiService';
 import { ApiClientOptions } from './operationsApiService';
 
 export interface OrganizationDetailDto {
@@ -119,6 +119,7 @@ export interface AuthorizationAuditLogDto {
   id: string;
   organization: string | null;
   actor: string | null;
+  actor_email?: string | null;
   action: string;
   target_type: string;
   target_id: string;
@@ -126,6 +127,35 @@ export interface AuthorizationAuditLogDto {
   correlation_id: string;
   metadata: Record<string, unknown>;
   created_at: string;
+}
+
+export type AuditLogOrdering =
+  | '-created_at'
+  | 'created_at'
+  | 'action'
+  | '-action'
+  | 'outcome'
+  | '-outcome';
+
+export interface AuthorizationAuditLogQuery {
+  outcome?: 'success' | 'denied';
+  action?: string;
+  actor?: string;
+  target_type?: string;
+  target_id?: string;
+  start_date?: string;
+  end_date?: string;
+  search?: string;
+  ordering?: AuditLogOrdering;
+  page?: number;
+  page_size?: number;
+}
+
+export interface PaginatedAuthorizationAuditLogsDto {
+  count: number;
+  next: string | null;
+  previous: string | null;
+  results: AuthorizationAuditLogDto[];
 }
 
 export interface OrganizationUsageSummaryDto {
@@ -517,20 +547,119 @@ export async function revokeRoleFromMembership(
   );
 }
 
+function buildAuditLogQueryString(query: AuthorizationAuditLogQuery = {}): string {
+  const params = new URLSearchParams();
+  if (query.outcome) params.set('outcome', query.outcome);
+  if (query.action?.trim()) params.set('action', query.action.trim());
+  if (query.actor?.trim()) params.set('actor', query.actor.trim());
+  if (query.target_type?.trim()) params.set('target_type', query.target_type.trim());
+  if (query.target_id?.trim()) params.set('target_id', query.target_id.trim());
+  if (query.start_date?.trim()) params.set('start_date', query.start_date.trim());
+  if (query.end_date?.trim()) params.set('end_date', query.end_date.trim());
+  if (query.search?.trim()) params.set('search', query.search.trim());
+  if (query.ordering) params.set('ordering', query.ordering);
+  if (typeof query.page === 'number' && query.page >= 1) params.set('page', String(query.page));
+  if (typeof query.page_size === 'number' && query.page_size >= 1) {
+    params.set('page_size', String(query.page_size));
+  }
+  return params.toString();
+}
+
+export async function queryAuthorizationAuditLogs(
+  orgSlug: string,
+  query: AuthorizationAuditLogQuery = {},
+  options: ApiClientOptions = {}
+): Promise<PaginatedAuthorizationAuditLogsDto> {
+  const qs = buildAuditLogQueryString(query);
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/audit-logs/${qs ? `?${qs}` : ''}`,
+    options
+  );
+  const results = extractResults<AuthorizationAuditLogDto>(data);
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    const obj = data as {
+      count?: unknown;
+      next?: unknown;
+      previous?: unknown;
+    };
+    return {
+      count: typeof obj.count === 'number' ? obj.count : results.length,
+      next: typeof obj.next === 'string' ? obj.next : null,
+      previous: typeof obj.previous === 'string' ? obj.previous : null,
+      results,
+    };
+  }
+  return {
+    count: results.length,
+    next: null,
+    previous: null,
+    results,
+  };
+}
+
 export async function listAuthorizationAuditLogs(
   orgSlug: string,
   options: ApiClientOptions = {},
   filters?: { outcome?: 'success' | 'denied'; action?: string }
 ): Promise<AuthorizationAuditLogDto[]> {
-  const params = new URLSearchParams();
-  if (filters?.outcome) params.set('outcome', filters.outcome);
-  if (filters?.action?.trim()) params.set('action', filters.action.trim());
-  const qs = params.toString();
-  const data = await requestJson<unknown>(
-    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/audit-logs/${qs ? `?${qs}` : ''}`,
-    options
+  const res = await queryAuthorizationAuditLogs(orgSlug, filters ?? {}, options);
+  return res.results;
+}
+
+export async function downloadAuthorizationAuditLogsExport(
+  orgSlug: string,
+  query: Omit<AuthorizationAuditLogQuery, 'page' | 'page_size'> = {},
+  exportFormat: 'csv' | 'json' = 'csv',
+  options: ApiClientOptions = {}
+): Promise<{ filename: string; content: string; mimeType: string }> {
+  const sp = new URLSearchParams();
+  sp.set('export_format', exportFormat);
+  if (query.outcome) sp.set('outcome', query.outcome);
+  if (query.action?.trim()) sp.set('action', query.action.trim());
+  if (query.actor?.trim()) sp.set('actor', query.actor.trim());
+  if (query.target_type?.trim()) sp.set('target_type', query.target_type.trim());
+  if (query.target_id?.trim()) sp.set('target_id', query.target_id.trim());
+  if (query.start_date?.trim()) sp.set('start_date', query.start_date.trim());
+  if (query.end_date?.trim()) sp.set('end_date', query.end_date.trim());
+  if (query.search?.trim()) sp.set('search', query.search.trim());
+  if (query.ordering) sp.set('ordering', query.ordering);
+
+  const baseUrl = resolveApiBaseUrl(options.apiBaseUrl);
+  const headers: Record<string, string> = {};
+  if (options.bearerToken && options.bearerToken.trim()) {
+    headers.Authorization = `Bearer ${options.bearerToken.trim()}`;
+  }
+
+  const response = await fetch(
+    `${baseUrl}/api/v1/organizations/${encodeURIComponent(orgSlug)}/audit-logs/export/?${sp.toString()}`,
+    {
+      method: 'GET',
+      credentials: 'include',
+      headers,
+    }
   );
-  return extractResults<AuthorizationAuditLogDto>(data);
+
+  const content = await response.text();
+  if (!response.ok) {
+    let parsed: unknown = content;
+    try {
+      parsed = JSON.parse(content);
+    } catch {
+      // keep raw text fallback
+    }
+    throw new GovernanceApiError(
+      response.status,
+      extractApiErrorMessage(response.status, parsed),
+      parsed
+    );
+  }
+
+  const ext = exportFormat === 'json' ? 'json' : 'csv';
+  return {
+    filename: `${orgSlug}-audit-logs.${ext}`,
+    content,
+    mimeType: exportFormat === 'json' ? 'application/json' : 'text/csv;charset=utf-8;',
+  };
 }
 
 export async function getOrganizationUsage(

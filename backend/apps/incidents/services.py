@@ -42,11 +42,13 @@ from apps.incidents.correlation_engine import (
 )
 from apps.incidents.models import (
     Incident,
+    IncidentAffectedService,
     IncidentAlert,
     IncidentCorrelationDecision,
     IncidentCorrelationLink,
     IncidentRootCauseAssessment,
     IncidentTimelineEvent,
+    PostIncidentReview,
     compute_incident_correlation_key,
 )
 from apps.integrations.models import ServiceIntegration
@@ -54,6 +56,7 @@ from apps.monitoring.models import normalize_canonical_module_code
 from apps.organizations.models import Organization, OrganizationMembership
 from apps.rbac.catalog import CanonicalModule
 from apps.rbac.engine import has_permission, require_permission
+from apps.rbac.models import AuthorizationAuditLog
 from apps.rbac.resource_access import ResourceAccessPolicy
 from apps.rbac.services import (
     _raise_drf_validation,
@@ -103,12 +106,50 @@ _SEVERITY_RANK: dict[str, int] = {
     LogEvent.Severity.CRITICAL: 5,
 }
 
+_PRIORITY_RANK: dict[str, int] = {
+    Incident.Priority.P4: 1,
+    Incident.Priority.P3: 2,
+    Incident.Priority.P2: 3,
+    Incident.Priority.P1: 4,
+}
+
+
+def default_priority_for_severity(severity: str) -> str:
+    """Derive deterministic default P1-P4 operational priority from LogEvent severity."""
+    mapping = {
+        LogEvent.Severity.CRITICAL: Incident.Priority.P1,
+        LogEvent.Severity.ERROR: Incident.Priority.P2,
+        LogEvent.Severity.WARNING: Incident.Priority.P3,
+        LogEvent.Severity.INFO: Incident.Priority.P4,
+        LogEvent.Severity.DEBUG: Incident.Priority.P4,
+    }
+    return mapping.get((severity or "").strip().lower(), Incident.Priority.P2)
+
+
+def _normalize_priority(raw_priority: str | None) -> str:
+    cleaned = (raw_priority or "").strip().upper()
+    if cleaned not in Incident.Priority.values:
+        raise ValidationError(
+            {"priority": [f"Unsupported priority '{raw_priority}'. Expected P1, P2, P3, or P4."]}
+        )
+    return cleaned
+
+
 _SEVERITY_ORDER_EXPR = Case(
     When(severity=LogEvent.Severity.CRITICAL, then=Value(5)),
     When(severity=LogEvent.Severity.ERROR, then=Value(4)),
     When(severity=LogEvent.Severity.WARNING, then=Value(3)),
     When(severity=LogEvent.Severity.INFO, then=Value(2)),
     When(severity=LogEvent.Severity.DEBUG, then=Value(1)),
+    default=Value(0),
+    output_field=IntegerField(),
+)
+
+_PRIORITY_ORDER_EXPR = Case(
+    When(priority=Incident.Priority.P1, then=Value(4)),
+    When(priority=Incident.Priority.P2, then=Value(3)),
+    When(priority=Incident.Priority.P3, then=Value(2)),
+    When(priority=Incident.Priority.P4, then=Value(1)),
     default=Value(0),
     output_field=IntegerField(),
 )
@@ -132,7 +173,9 @@ _ALLOWED_INCIDENT_ORDERINGS: dict[str, tuple[str, ...]] = {
     "last_alert_at": ("last_alert_at", "created_at"),
     "severity": ("_severity_rank", "-created_at"),
     "-severity": ("-_severity_rank", "-created_at"),
-    "open_first": ("_status_priority", "-_severity_rank", "-created_at"),
+    "priority": ("_priority_rank", "-created_at"),
+    "-priority": ("-_priority_rank", "-created_at"),
+    "open_first": ("_status_priority", "-_priority_rank", "-_severity_rank", "-created_at"),
 }
 
 
@@ -407,6 +450,9 @@ def correlate_alert_to_incident(
         }
         if _SEVERITY_RANK.get(alert.severity, 0) > _SEVERITY_RANK.get(active_incident.severity, 0):
             update_kwargs["severity"] = alert.severity
+            derived_pri = default_priority_for_severity(alert.severity)
+            if _PRIORITY_RANK.get(derived_pri, 0) > _PRIORITY_RANK.get(active_incident.priority, 0):
+                update_kwargs["priority"] = derived_pri
 
         Incident.objects.filter(pk=active_incident.pk).update(**update_kwargs)
         active_incident.refresh_from_db()
@@ -462,6 +508,7 @@ def correlate_alert_to_incident(
         title=alert.title,
         description=alert.description,
         severity=alert.severity,
+        priority=default_priority_for_severity(alert.severity),
         status=Incident.Status.OPEN,
         source_alert=alert,
         source_rule=rule,
@@ -654,6 +701,7 @@ def list_incidents(
     monitoring_module: str | None = None,
     status_filter: str | None = None,
     severity: str | None = None,
+    priority: str | None = None,
     assignee_membership_id: uuid.UUID | None = None,
     search: str | None = None,
     since: datetime | None = None,
@@ -702,16 +750,20 @@ def list_incidents(
 
     qs = (
         Incident.objects.select_related(
+            "organization",
             "service",
             "environment",
             "assigned_to",
             "assigned_membership",
             "source_alert",
             "source_rule",
+            "post_incident_review",
         )
+        .prefetch_related("affected_services__service")
         .filter(organization=organization)
         .annotate(
             _severity_rank=_SEVERITY_ORDER_EXPR,
+            _priority_rank=_PRIORITY_ORDER_EXPR,
             _status_priority=_STATUS_PRIORITY_EXPR,
             _linked_alert_count=Count("alert_links", distinct=True),
         )
@@ -738,6 +790,9 @@ def list_incidents(
         if normalized_severity not in LogEvent.Severity.values:
             raise ValidationError({"severity": [f"Unsupported severity '{severity}'."]})
         qs = qs.filter(severity=normalized_severity)
+    if priority:
+        normalized_priority = _normalize_priority(priority)
+        qs = qs.filter(priority=normalized_priority)
     if assignee_membership_id is not None:
         qs = qs.filter(assigned_membership_id=assignee_membership_id)
     if since is not None:
@@ -796,12 +851,18 @@ def create_incident(
     environment_id: uuid.UUID | None = None,
     monitoring_module: str = CanonicalModule.SOFTWARE,
     severity: str = LogEvent.Severity.ERROR,
+    priority: str | None = None,
     source_alert_id: uuid.UUID | None = None,
     assigned_membership_id: uuid.UUID | None = None,
     correlation_id: str = "",
     resource_access_policy: ResourceAccessPolicy | None = None,
 ) -> Incident:
     """Create a manual Incident with strict RBAC, lifecycle, and assignee checks."""
+    resolved_priority = (
+        _normalize_priority(priority)
+        if priority is not None and str(priority).strip()
+        else default_priority_for_severity(severity)
+    )
     service, environment, actor_membership = assert_can_create_incident(
         organization=organization,
         actor=actor,
@@ -910,6 +971,7 @@ def create_incident(
             title=title,
             description=description,
             severity=severity,
+            priority=resolved_priority,
             status=Incident.Status.OPEN,
             source_alert=linked_alert,
             source_rule=linked_alert.rule if linked_alert else None,
@@ -1019,7 +1081,9 @@ def get_incident(
             "investigating_started_by",
             "resolved_by",
             "closed_by",
+            "post_incident_review",
         )
+        .prefetch_related("affected_services__service")
         .annotate(_linked_alert_count=Count("alert_links", distinct=True))
         .filter(organization=organization, pk=incident_id)
         .first()
@@ -1089,6 +1153,11 @@ def list_incident_alerts(
             "alert__rule",
             "alert__last_log_event",
             "alert__last_metric_point__series",
+        )
+        .prefetch_related(
+            "alert__incident_links__incident",
+            "alert__incident_links__incident__service",
+            "alert__incident_links__incident__environment",
         )
         .filter(organization=organization, incident=incident)
         .order_by("-is_primary", "-correlated_at")
@@ -1441,12 +1510,18 @@ def update_incident_metadata(
                 )
 
             changed_fields: list[str] = []
+            previous_priority = incident.priority
             if "title" in data and data["title"] != incident.title:
                 incident.title = data["title"]
                 changed_fields.append("title")
             if "description" in data and data["description"] != incident.description:
                 incident.description = data["description"]
                 changed_fields.append("description")
+            if "priority" in data and data["priority"] is not None:
+                normalized_pri = _normalize_priority(data["priority"])
+                if normalized_pri != incident.priority:
+                    incident.priority = normalized_pri
+                    changed_fields.append("priority")
 
             if changed_fields:
                 try:
@@ -1454,15 +1529,32 @@ def update_incident_metadata(
                 except DjangoValidationError as exc:
                     _raise_drf_validation(exc)
                 incident.save(update_fields=[*changed_fields, "updated_at"])
-                _record_timeline_event(
-                    organization=locked_org,
-                    incident=incident,
-                    actor=actor,
-                    actor_membership=actor_membership,
-                    event_type=IncidentTimelineEvent.EventType.NOTE_ADDED,
-                    summary=f"Incident details updated by {actor.email}.",
-                    metadata={"updated_fields": changed_fields},
-                )
+                if "priority" in changed_fields:
+                    _record_timeline_event(
+                        organization=locked_org,
+                        incident=incident,
+                        actor=actor,
+                        actor_membership=actor_membership,
+                        event_type=IncidentTimelineEvent.EventType.PRIORITY_CHANGED,
+                        summary=(
+                            f"Priority changed from '{previous_priority}' to '{incident.priority}' "
+                            f"by {actor.email}."
+                        ),
+                        metadata={
+                            "previous_priority": previous_priority,
+                            "new_priority": incident.priority,
+                        },
+                    )
+                if any(f in {"title", "description"} for f in changed_fields):
+                    _record_timeline_event(
+                        organization=locked_org,
+                        incident=incident,
+                        actor=actor,
+                        actor_membership=actor_membership,
+                        event_type=IncidentTimelineEvent.EventType.NOTE_ADDED,
+                        summary=f"Incident details updated by {actor.email}.",
+                        metadata={"updated_fields": changed_fields},
+                    )
                 record_authorization_audit(
                     organization=locked_org,
                     actor=actor,
@@ -2232,6 +2324,1058 @@ def add_incident_note(
             organization=organization,
             actor=actor,
             action="incident.note_denied",
+            target_type="incident",
+            target_id=incident_id,
+            correlation_id=correlation_id,
+            exc=exc,
+        )
+        raise
+
+
+def update_incident_priority(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    priority: str,
+    reason: str = "",
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> Incident:
+    """Change operational priority (P1-P4) of an active Incident and log timeline + audit."""
+    normalized = _normalize_priority(priority)
+    cleaned_reason = (reason or "").strip()[:300]
+
+    try:
+        with transaction.atomic():
+            locked_org, locked_svc, locked_env, incident, actor_membership = _lock_incident_for_mutation(
+                organization=organization,
+                actor=actor,
+                incident_id=incident_id,
+                permission_code="incident.update",
+                denied_action="incident.priority_change_denied",
+                correlation_id=correlation_id,
+                resource_access_policy=resource_access_policy,
+            )
+            if not incident.is_active:
+                raise ValidationError(
+                    {"status": ["Only active incidents can change priority."]},
+                    code="incident_not_active",
+                )
+            previous_priority = incident.priority
+            if previous_priority == normalized:
+                return incident
+
+            incident.priority = normalized
+            try:
+                incident.full_clean()
+            except DjangoValidationError as exc:
+                _raise_drf_validation(exc)
+            incident.save(update_fields=["priority", "updated_at"])
+
+            _record_timeline_event(
+                organization=locked_org,
+                incident=incident,
+                actor=actor,
+                actor_membership=actor_membership,
+                event_type=IncidentTimelineEvent.EventType.PRIORITY_CHANGED,
+                summary=f"Priority changed from '{previous_priority}' to '{normalized}' by {actor.email}.",
+                metadata={
+                    "previous_priority": previous_priority,
+                    "new_priority": normalized,
+                    "reason": cleaned_reason,
+                },
+            )
+            record_authorization_audit(
+                organization=locked_org,
+                actor=actor,
+                action="incident.priority_changed",
+                target_type="incident",
+                target_id=incident.id,
+                correlation_id=correlation_id,
+                metadata={
+                    "previous_priority": previous_priority,
+                    "new_priority": normalized,
+                    "service_id": str(locked_svc.id),
+                    "environment_id": str(locked_env.id) if locked_env else None,
+                    "actor_membership_id": str(actor_membership.id),
+                },
+            )
+            return incident
+    except PermissionDenied as exc:
+        _record_denied_if_active_member(
+            organization=organization,
+            actor=actor,
+            action="incident.priority_change_denied",
+            target_type="incident",
+            target_id=incident_id,
+            correlation_id=correlation_id,
+            exc=exc,
+        )
+        raise
+
+
+def add_incident_affected_service(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    service_id: uuid.UUID,
+    impact_role: str = IncidentAffectedService.ImpactRole.IMPACTED,
+    notes: str = "",
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> IncidentAffectedService:
+    """Attach or update a secondary affected Service on an unclosed Incident."""
+    cleaned_role = (impact_role or IncidentAffectedService.ImpactRole.IMPACTED).strip().lower()
+    if cleaned_role not in {
+        IncidentAffectedService.ImpactRole.UPSTREAM,
+        IncidentAffectedService.ImpactRole.DOWNSTREAM,
+        IncidentAffectedService.ImpactRole.IMPACTED,
+    }:
+        raise ValidationError(
+            {"impact_role": ["Affected service impact_role must be 'upstream', 'downstream', or 'impacted'."]}
+        )
+
+    try:
+        with transaction.atomic():
+            locked_org, locked_svc, locked_env, incident, actor_membership = _lock_incident_for_mutation(
+                organization=organization,
+                actor=actor,
+                incident_id=incident_id,
+                permission_code="incident.update",
+                denied_action="incident.affected_service_denied",
+                correlation_id=correlation_id,
+                resource_access_policy=resource_access_policy,
+            )
+            if incident.status == Incident.Status.CLOSED:
+                raise ValidationError(
+                    {"status": ["Cannot modify affected services on a closed incident."]},
+                    code="incident_closed",
+                )
+            if service_id == incident.service_id:
+                raise ValidationError(
+                    {"service_id": ["The incident's primary service is already associated."]},
+                    code="primary_service_already_linked",
+                )
+            target_svc = Service.objects.filter(organization=locked_org, pk=service_id).first()
+            if target_svc is None:
+                raise Http404("Affected service not found.")
+            if not (
+                has_permission(
+                    actor,
+                    "service.view",
+                    locked_org,
+                    resource=target_svc,
+                    resource_access_policy=resource_access_policy,
+                )
+                or has_permission(
+                    actor,
+                    "incident.view",
+                    locked_org,
+                    resource=target_svc,
+                    resource_access_policy=resource_access_policy,
+                )
+            ):
+                raise PermissionDenied(
+                    detail="Missing permission to view target service scope.",
+                    code="permission_denied",
+                )
+
+            existing = (
+                IncidentAffectedService.objects.select_related("service")
+                .filter(incident=incident, service=target_svc)
+                .first()
+            )
+            cleaned_notes = (notes or "").strip()[:300]
+            if existing is not None:
+                existing.impact_role = cleaned_role
+                existing.notes = cleaned_notes
+                existing.added_by = actor
+                existing.added_by_membership = actor_membership
+                try:
+                    existing.full_clean()
+                except DjangoValidationError as exc:
+                    _raise_drf_validation(exc)
+                existing.save()
+                record_obj = existing
+                action_verb = "updated"
+            else:
+                record_obj = IncidentAffectedService(
+                    organization=locked_org,
+                    incident=incident,
+                    service=target_svc,
+                    impact_role=cleaned_role,
+                    notes=cleaned_notes,
+                    added_by=actor,
+                    added_by_membership=actor_membership,
+                )
+                try:
+                    record_obj.full_clean()
+                except DjangoValidationError as exc:
+                    _raise_drf_validation(exc)
+                record_obj.save()
+                action_verb = "added"
+
+            _record_timeline_event(
+                organization=locked_org,
+                incident=incident,
+                actor=actor,
+                actor_membership=actor_membership,
+                event_type=IncidentTimelineEvent.EventType.AFFECTED_SERVICE_UPDATED,
+                summary=f"Affected service '{target_svc.name}' ({cleaned_role}) {action_verb} by {actor.email}.",
+                metadata={
+                    "action": action_verb,
+                    "affected_service_id": str(target_svc.id),
+                    "affected_service_slug": target_svc.slug,
+                    "impact_role": cleaned_role,
+                },
+            )
+            record_authorization_audit(
+                organization=locked_org,
+                actor=actor,
+                action="incident.affected_service_updated",
+                target_type="incident",
+                target_id=incident.id,
+                correlation_id=correlation_id,
+                metadata={
+                    "action": action_verb,
+                    "affected_service_id": str(target_svc.id),
+                    "impact_role": cleaned_role,
+                    "service_id": str(locked_svc.id),
+                    "environment_id": str(locked_env.id) if locked_env else None,
+                    "actor_membership_id": str(actor_membership.id),
+                },
+            )
+            return record_obj
+    except PermissionDenied as exc:
+        _record_denied_if_active_member(
+            organization=organization,
+            actor=actor,
+            action="incident.affected_service_denied",
+            target_type="incident",
+            target_id=incident_id,
+            correlation_id=correlation_id,
+            exc=exc,
+        )
+        raise
+
+
+def remove_incident_affected_service(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    service_id: uuid.UUID,
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> None:
+    """Remove a secondary affected Service link from an unclosed Incident."""
+    try:
+        with transaction.atomic():
+            locked_org, locked_svc, locked_env, incident, actor_membership = _lock_incident_for_mutation(
+                organization=organization,
+                actor=actor,
+                incident_id=incident_id,
+                permission_code="incident.update",
+                denied_action="incident.affected_service_denied",
+                correlation_id=correlation_id,
+                resource_access_policy=resource_access_policy,
+            )
+            if incident.status == Incident.Status.CLOSED:
+                raise ValidationError(
+                    {"status": ["Cannot modify affected services on a closed incident."]},
+                    code="incident_closed",
+                )
+            if service_id == incident.service_id:
+                raise ValidationError(
+                    {"service_id": ["Cannot remove the incident's primary service."]},
+                    code="cannot_remove_primary_service",
+                )
+            link = (
+                IncidentAffectedService.objects.select_related("service")
+                .filter(organization=locked_org, incident=incident, service_id=service_id)
+                .first()
+            )
+            if link is None:
+                raise Http404("Affected service link not found.")
+            svc_name = link.service.name
+            svc_slug = link.service.slug
+            link.delete()
+
+            _record_timeline_event(
+                organization=locked_org,
+                incident=incident,
+                actor=actor,
+                actor_membership=actor_membership,
+                event_type=IncidentTimelineEvent.EventType.AFFECTED_SERVICE_UPDATED,
+                summary=f"Affected service '{svc_name}' removed by {actor.email}.",
+                metadata={
+                    "action": "removed",
+                    "affected_service_id": str(service_id),
+                    "affected_service_slug": svc_slug,
+                },
+            )
+            record_authorization_audit(
+                organization=locked_org,
+                actor=actor,
+                action="incident.affected_service_removed",
+                target_type="incident",
+                target_id=incident.id,
+                correlation_id=correlation_id,
+                metadata={
+                    "affected_service_id": str(service_id),
+                    "service_id": str(locked_svc.id),
+                    "environment_id": str(locked_env.id) if locked_env else None,
+                    "actor_membership_id": str(actor_membership.id),
+                },
+            )
+    except PermissionDenied as exc:
+        _record_denied_if_active_member(
+            organization=organization,
+            actor=actor,
+            action="incident.affected_service_denied",
+            target_type="incident",
+            target_id=incident_id,
+            correlation_id=correlation_id,
+            exc=exc,
+        )
+        raise
+
+
+def link_alert_to_incident(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    alert_id: uuid.UUID,
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> tuple[Incident, bool]:
+    """Manually link an existing same-tenant Alert into an unclosed Incident."""
+    try:
+        with transaction.atomic():
+            locked_org, locked_svc, locked_env, incident, actor_membership = _lock_incident_for_mutation(
+                organization=organization,
+                actor=actor,
+                incident_id=incident_id,
+                permission_code="incident.update",
+                denied_action="incident.alert_link_denied",
+                correlation_id=correlation_id,
+                resource_access_policy=resource_access_policy,
+            )
+            if incident.status == Incident.Status.CLOSED:
+                raise ValidationError(
+                    {"status": ["Cannot link alerts to a closed incident."]},
+                    code="incident_closed",
+                )
+
+            alert = (
+                Alert.objects.select_for_update(of=("self",), no_key=True)
+                .select_related("service", "environment", "rule")
+                .filter(organization=locked_org, pk=alert_id)
+                .first()
+            )
+            if alert is None:
+                raise Http404("Alert not found.")
+
+            require_permission(
+                actor,
+                "alerts.view",
+                locked_org,
+                resource=alert.service,
+                environment=alert.environment,
+                resource_access_policy=resource_access_policy,
+            )
+
+            if alert.service_id != incident.service_id:
+                raise ValidationError(
+                    {"alert_id": ["Alert and Incident must belong to the same service."]},
+                    code="alert_service_mismatch",
+                )
+            if (
+                incident.environment_id is not None
+                and alert.environment_id is not None
+                and incident.environment_id != alert.environment_id
+            ):
+                raise ValidationError(
+                    {"alert_id": ["Alert environment must match the incident environment."]},
+                    code="alert_environment_mismatch",
+                )
+
+            now = timezone.now()
+            existing_link = (
+                IncidentAlert.objects.select_for_update(of=("self",), no_key=True)
+                .filter(incident=incident, alert=alert)
+                .first()
+            )
+            if existing_link is not None:
+                if existing_link.last_correlated_occurrence_count < alert.occurrence_count:
+                    IncidentAlert.objects.filter(pk=existing_link.pk).update(
+                        last_correlated_occurrence_count=alert.occurrence_count,
+                        correlated_at=now,
+                        updated_at=now,
+                    )
+                return incident, False
+
+            link = IncidentAlert(
+                organization=locked_org,
+                incident=incident,
+                alert=alert,
+                correlated_at=alert.last_detected_at or now,
+                is_primary=False,
+                last_correlated_occurrence_count=alert.occurrence_count,
+            )
+            try:
+                link.full_clean()
+            except DjangoValidationError as exc:
+                _raise_drf_validation(exc)
+            link.save()
+
+            detected_at = alert.last_detected_at or now
+            new_last_alert = (
+                max(incident.last_alert_at, detected_at)
+                if incident.last_alert_at is not None
+                else detected_at
+            )
+            update_kwargs: dict[str, Any] = {
+                "occurrence_count": F("occurrence_count") + max(1, int(alert.occurrence_count)),
+                "last_alert_at": new_last_alert,
+                "updated_at": now,
+            }
+            if _SEVERITY_RANK.get(alert.severity, 0) > _SEVERITY_RANK.get(incident.severity, 0):
+                update_kwargs["severity"] = alert.severity
+                derived_pri = default_priority_for_severity(alert.severity)
+                if _PRIORITY_RANK.get(derived_pri, 0) > _PRIORITY_RANK.get(incident.priority, 0):
+                    update_kwargs["priority"] = derived_pri
+
+            Incident.objects.filter(pk=incident.pk).update(**update_kwargs)
+            incident.refresh_from_db()
+
+            _record_timeline_event(
+                organization=locked_org,
+                incident=incident,
+                actor=actor,
+                actor_membership=actor_membership,
+                event_type=IncidentTimelineEvent.EventType.ALERT_CORRELATED,
+                summary=f"Alert '{alert.title}' manually linked by {actor.email}.",
+                metadata={
+                    "source": "manual_link",
+                    "alert_id": str(alert.id),
+                    "rule_id": str(alert.rule_id),
+                    "severity": alert.severity,
+                    "alert_occurrence_count": alert.occurrence_count,
+                },
+                occurred_at=now,
+            )
+            record_authorization_audit(
+                organization=locked_org,
+                actor=actor,
+                action="incident.alert_linked",
+                target_type="incident",
+                target_id=incident.id,
+                correlation_id=correlation_id,
+                metadata={
+                    "alert_id": str(alert.id),
+                    "rule_id": str(alert.rule_id),
+                    "service_id": str(locked_svc.id),
+                    "environment_id": str(locked_env.id) if locked_env else None,
+                    "actor_membership_id": str(actor_membership.id),
+                },
+            )
+            evaluate_incident_correlation_and_rca(
+                incident=incident,
+                trigger_reason="manual_alert_linked",
+                actor=actor,
+                record_timeline_on_change=False,
+            )
+            refresh_connected_incidents_for_signal(
+                organization=locked_org,
+                source_incident=incident,
+            )
+            return incident, True
+    except PermissionDenied as exc:
+        _record_denied_if_active_member(
+            organization=organization,
+            actor=actor,
+            action="incident.alert_link_denied",
+            target_type="incident",
+            target_id=incident_id,
+            correlation_id=correlation_id,
+            exc=exc,
+        )
+        raise
+
+
+def list_incident_audit_logs(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> list[AuthorizationAuditLog]:
+    """Return RBAC-gated incident-scoped authorization and operational audit history."""
+    get_incident(
+        organization=organization,
+        actor=actor,
+        incident_id=incident_id,
+        resource_access_policy=resource_access_policy,
+    )
+    require_permission(
+        actor,
+        "audit.view",
+        organization,
+        resource_access_policy=resource_access_policy,
+    )
+    return list(
+        AuthorizationAuditLog.objects.select_related("actor")
+        .filter(
+            organization=organization,
+            target_type="incident",
+            target_id=incident_id,
+        )
+        .order_by("-created_at")[:100]
+    )
+
+
+def _assert_postmortem_write_permission(
+    *,
+    organization: Organization,
+    actor: User,
+    service: Service,
+    environment: Environment | None,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> OrganizationMembership:
+    if has_permission(
+        actor,
+        "incident.update",
+        organization,
+        resource=service,
+        environment=environment,
+        require_operational=True,
+        resource_access_policy=resource_access_policy,
+    ):
+        return require_permission(
+            actor,
+            "incident.update",
+            organization,
+            resource=service,
+            environment=environment,
+            require_operational=True,
+            resource_access_policy=resource_access_policy,
+        )
+    return require_permission(
+        actor,
+        "incident.resolve",
+        organization,
+        resource=service,
+        environment=environment,
+        require_operational=True,
+        resource_access_policy=resource_access_policy,
+    )
+
+
+def _build_persisted_incident_facts(incident: Incident) -> dict[str, Any]:
+    """Collect strictly persisted facts (never fabricated) to assist drafting a review."""
+    milestones: list[dict[str, str]] = [
+        {
+            "timestamp": incident.first_detected_at.isoformat(),
+            "event_type": "detected",
+            "summary": f"Incident detected on {incident.service.name} ({incident.severity.upper()} / {incident.priority}).",
+        }
+    ]
+    if incident.acknowledged_at:
+        milestones.append(
+            {
+                "timestamp": incident.acknowledged_at.isoformat(),
+                "event_type": "acknowledged",
+                "summary": (
+                    f"Acknowledged by {incident.acknowledged_by.email}."
+                    if incident.acknowledged_by_id
+                    else "Incident acknowledged."
+                ),
+            }
+        )
+    if incident.investigating_started_at:
+        milestones.append(
+            {
+                "timestamp": incident.investigating_started_at.isoformat(),
+                "event_type": "investigating",
+                "summary": (
+                    f"Investigation started by {incident.investigating_started_by.email}."
+                    if incident.investigating_started_by_id
+                    else "Investigation started."
+                ),
+            }
+        )
+    if incident.resolved_at:
+        milestones.append(
+            {
+                "timestamp": incident.resolved_at.isoformat(),
+                "event_type": "resolved",
+                "summary": incident.resolution_summary or "Incident marked resolved.",
+            }
+        )
+    if incident.closed_at:
+        milestones.append(
+            {
+                "timestamp": incident.closed_at.isoformat(),
+                "event_type": "closed",
+                "summary": (
+                    f"Closed by {incident.closed_by.email}."
+                    if incident.closed_by_id
+                    else "Incident closed."
+                ),
+            }
+        )
+    for ev in (
+        IncidentTimelineEvent.objects.filter(
+            organization=incident.organization,
+            incident=incident,
+        )
+        .order_by("occurred_at", "created_at")[:30]
+    ):
+        milestones.append(
+            {
+                "timestamp": ev.occurred_at.isoformat(),
+                "event_type": ev.event_type,
+                "summary": ev.summary,
+            }
+        )
+    milestones.sort(key=lambda item: item["timestamp"])
+    return {
+        "incident_id": str(incident.id),
+        "incident_status": incident.status,
+        "resolution_summary": incident.resolution_summary,
+        "detected_at": incident.first_detected_at.isoformat(),
+        "acknowledged_at": incident.acknowledged_at.isoformat() if incident.acknowledged_at else None,
+        "resolved_at": incident.resolved_at.isoformat() if incident.resolved_at else None,
+        "closed_at": incident.closed_at.isoformat() if incident.closed_at else None,
+        "suggested_timeline": milestones,
+    }
+
+
+def _validate_follow_up_tasks(
+    *,
+    organization: Organization,
+    tasks: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    membership_ids: set[uuid.UUID] = set()
+    for idx, task in enumerate(tasks):
+        if not isinstance(task, dict):
+            raise ValidationError({"follow_up_tasks": [f"Task at index {idx} must be an object."]})
+        raw_owner = task.get("owner_membership_id")
+        if raw_owner:
+            try:
+                membership_ids.add(uuid.UUID(str(raw_owner)))
+            except (TypeError, ValueError) as exc:
+                raise ValidationError(
+                    {"follow_up_tasks": [f"Task at index {idx} has an invalid owner_membership_id."]}
+                ) from exc
+
+    active_memberships: dict[uuid.UUID, OrganizationMembership] = {}
+    if membership_ids:
+        for m in (
+            OrganizationMembership.objects.select_related("user")
+            .filter(
+                organization=organization,
+                pk__in=membership_ids,
+                status=OrganizationMembership.Status.ACTIVE,
+            )
+        ):
+            active_memberships[m.id] = m
+        missing = membership_ids - set(active_memberships.keys())
+        if missing:
+            raise ValidationError(
+                {
+                    "follow_up_tasks": [
+                        "Follow-up task owner_membership_id must refer to an active member of this organization."
+                    ]
+                },
+                code="invalid_follow_up_owner",
+            )
+
+    for idx, task in enumerate(tasks):
+        title = str(task.get("title") or "").strip()
+        if not title:
+            raise ValidationError({"follow_up_tasks": [f"Follow-up task at index {idx} requires a non-empty title."]})
+        task_status = str(task.get("status") or "open").strip().lower()
+        if task_status not in {"open", "in_progress", "done"}:
+            raise ValidationError(
+                {"follow_up_tasks": [f"Follow-up task status '{task_status}' must be open, in_progress, or done."]}
+            )
+        task_priority = str(task.get("priority") or "P2").strip().upper()
+        if task_priority not in Incident.Priority.values:
+            raise ValidationError(
+                {"follow_up_tasks": [f"Follow-up task priority '{task_priority}' must be P1, P2, P3, or P4."]}
+            )
+        raw_owner = task.get("owner_membership_id")
+        owner_uuid = uuid.UUID(str(raw_owner)) if raw_owner else None
+        owner_member = active_memberships.get(owner_uuid) if owner_uuid else None
+        raw_id = str(task.get("id") or "").strip() or str(uuid.uuid4())
+        due_date_raw = task.get("due_date")
+        due_date = str(due_date_raw).strip()[:32] if due_date_raw else None
+        description = str(task.get("description") or "").strip()[:500]
+        normalized.append(
+            {
+                "id": raw_id,
+                "title": title[:240],
+                "description": description,
+                "owner_membership_id": str(owner_member.id) if owner_member else None,
+                "owner_email": owner_member.user.email if owner_member else None,
+                "status": task_status,
+                "priority": task_priority,
+                "due_date": due_date,
+            }
+        )
+    return normalized
+
+
+def get_post_incident_review(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    """Retrieve structured Post-Incident Review plus persisted incident facts."""
+    incident = get_incident(
+        organization=organization,
+        actor=actor,
+        incident_id=incident_id,
+        resource_access_policy=resource_access_policy,
+    )
+    review = (
+        PostIncidentReview.objects.select_related("created_by", "updated_by", "published_by")
+        .prefetch_related("affected_services")
+        .filter(organization=organization, incident=incident)
+        .first()
+    )
+    return {
+        "review": review,
+        "incident_facts": _build_persisted_incident_facts(incident),
+    }
+
+
+def upsert_post_incident_review(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    data: dict[str, Any],
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> PostIncidentReview:
+    """Create or update a structured Post-Incident Review with strict org/RBAC checks."""
+    try:
+        with transaction.atomic():
+            locked_org = Organization.objects.select_for_update(no_key=True).get(pk=organization.pk)
+            target = (
+                Incident.objects.select_related("service", "environment")
+                .filter(organization=locked_org, pk=incident_id)
+                .first()
+            )
+            if target is None:
+                raise Http404("Incident not found.")
+
+            locked_svc = Service.objects.select_for_update(no_key=True).get(pk=target.service_id)
+            locked_env = (
+                Environment.objects.select_for_update(no_key=True).get(pk=target.environment_id)
+                if target.environment_id is not None
+                else None
+            )
+            incident = (
+                Incident.objects.select_for_update(of=("self",), no_key=True)
+                .select_related("service", "environment")
+                .get(pk=target.pk)
+            )
+            actor_membership = _assert_postmortem_write_permission(
+                organization=locked_org,
+                actor=actor,
+                service=locked_svc,
+                environment=locked_env,
+                resource_access_policy=resource_access_policy,
+            )
+
+            review = (
+                PostIncidentReview.objects.select_for_update(of=("self",), no_key=True)
+                .prefetch_related("affected_services")
+                .filter(organization=locked_org, incident=incident)
+                .first()
+            )
+            is_new = review is None
+            if review is None:
+                default_service_ids = [incident.service_id] + list(
+                    IncidentAffectedService.objects.filter(
+                        organization=locked_org,
+                        incident=incident,
+                    ).values_list("service_id", flat=True)
+                )
+                review = PostIncidentReview(
+                    organization=locked_org,
+                    incident=incident,
+                    status=PostIncidentReview.Status.DRAFT,
+                    created_by=actor,
+                    updated_by=actor,
+                )
+            else:
+                default_service_ids = None
+                review.updated_by = actor
+
+            if "status" in data and data["status"] is not None:
+                requested_status = str(data["status"]).strip().lower()
+                if requested_status == PostIncidentReview.Status.PUBLISHED:
+                    raise ValidationError(
+                        {"status": ["Use the explicit publish action to publish a post-incident review."]},
+                        code="use_publish_endpoint",
+                    )
+                if requested_status not in {
+                    PostIncidentReview.Status.DRAFT,
+                    PostIncidentReview.Status.IN_REVIEW,
+                }:
+                    raise ValidationError({"status": [f"Unsupported review status '{requested_status}'."]})
+                review.status = requested_status
+                if review.published_at is not None and requested_status != PostIncidentReview.Status.PUBLISHED:
+                    review.published_at = None
+                    review.published_by = None
+
+            for text_field in (
+                "summary",
+                "root_cause",
+                "customer_and_service_impact",
+                "resolution_actions",
+                "lessons_learned",
+            ):
+                if text_field in data and data[text_field] is not None:
+                    setattr(review, text_field, data[text_field])
+
+            if "contributing_factors" in data and data["contributing_factors"] is not None:
+                review.contributing_factors = data["contributing_factors"]
+
+            if "detection_and_response_timeline" in data and data["detection_and_response_timeline"] is not None:
+                timeline_entries: list[dict[str, Any]] = []
+                for idx, entry in enumerate(data["detection_and_response_timeline"]):
+                    if not isinstance(entry, dict):
+                        raise ValidationError(
+                            {"detection_and_response_timeline": [f"Timeline entry {idx} must be an object."]}
+                        )
+                    ts = str(entry.get("timestamp") or "").strip()[:64]
+                    ev_type = str(entry.get("event_type") or "note").strip()[:64]
+                    ev_summary = str(entry.get("summary") or "").strip()[:500]
+                    if not ev_summary:
+                        raise ValidationError(
+                            {"detection_and_response_timeline": [f"Timeline entry {idx} requires a summary."]}
+                        )
+                    timeline_entries.append(
+                        {"timestamp": ts, "event_type": ev_type, "summary": ev_summary}
+                    )
+                review.detection_and_response_timeline = timeline_entries
+
+            if "follow_up_tasks" in data and data["follow_up_tasks"] is not None:
+                review.follow_up_tasks = _validate_follow_up_tasks(
+                    organization=locked_org,
+                    tasks=data["follow_up_tasks"],
+                )
+
+            resolved_affected_services: list[Service] | None = None
+            if "affected_service_ids" in data and data["affected_service_ids"] is not None:
+                requested_svc_ids = list(dict.fromkeys(data["affected_service_ids"]))
+                services_found = list(
+                    Service.objects.filter(organization=locked_org, pk__in=requested_svc_ids)
+                )
+                found_map = {s.id: s for s in services_found}
+                if len(found_map) != len(requested_svc_ids):
+                    raise ValidationError(
+                        {"affected_service_ids": ["All affected_service_ids must belong to this organization."]},
+                        code="invalid_affected_services",
+                    )
+                for svc in services_found:
+                    if svc.id != incident.service_id and not (
+                        has_permission(
+                            actor,
+                            "service.view",
+                            locked_org,
+                            resource=svc,
+                            resource_access_policy=resource_access_policy,
+                        )
+                        or has_permission(
+                            actor,
+                            "incident.view",
+                            locked_org,
+                            resource=svc,
+                            resource_access_policy=resource_access_policy,
+                        )
+                    ):
+                        raise PermissionDenied(
+                            detail="Missing access to one or more specified affected services.",
+                            code="permission_denied",
+                        )
+                resolved_affected_services = services_found
+            elif default_service_ids is not None:
+                resolved_affected_services = list(
+                    Service.objects.filter(organization=locked_org, pk__in=default_service_ids)
+                )
+
+            try:
+                review.full_clean()
+            except DjangoValidationError as exc:
+                _raise_drf_validation(exc)
+            review.save()
+
+            if resolved_affected_services is not None:
+                review.affected_services.set(resolved_affected_services)
+
+            if incident.status != Incident.Status.CLOSED:
+                _record_timeline_event(
+                    organization=locked_org,
+                    incident=incident,
+                    actor=actor,
+                    actor_membership=actor_membership,
+                    event_type=IncidentTimelineEvent.EventType.POSTMORTEM_UPDATED,
+                    summary=(
+                        f"Post-incident review {'created' if is_new else 'updated'} "
+                        f"({review.status}) by {actor.email}."
+                    ),
+                    metadata={
+                        "review_id": str(review.id),
+                        "review_status": review.status,
+                    },
+                )
+            record_authorization_audit(
+                organization=locked_org,
+                actor=actor,
+                action="incident.postmortem_created" if is_new else "incident.postmortem_updated",
+                target_type="incident",
+                target_id=incident.id,
+                correlation_id=correlation_id,
+                metadata={
+                    "review_id": str(review.id),
+                    "review_status": review.status,
+                    "service_id": str(locked_svc.id),
+                    "environment_id": str(locked_env.id) if locked_env else None,
+                    "actor_membership_id": str(actor_membership.id),
+                },
+            )
+            return (
+                PostIncidentReview.objects.select_related("created_by", "updated_by", "published_by")
+                .prefetch_related("affected_services")
+                .get(pk=review.pk)
+            )
+    except PermissionDenied as exc:
+        _record_denied_if_active_member(
+            organization=organization,
+            actor=actor,
+            action="incident.postmortem_update_denied",
+            target_type="incident",
+            target_id=incident_id,
+            correlation_id=correlation_id,
+            exc=exc,
+        )
+        raise
+
+
+def publish_post_incident_review(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> PostIncidentReview:
+    """Publish a structured Post-Incident Review after validating required findings."""
+    try:
+        with transaction.atomic():
+            locked_org = Organization.objects.select_for_update(no_key=True).get(pk=organization.pk)
+            target = (
+                Incident.objects.select_related("service", "environment")
+                .filter(organization=locked_org, pk=incident_id)
+                .first()
+            )
+            if target is None:
+                raise Http404("Incident not found.")
+
+            locked_svc = Service.objects.select_for_update(no_key=True).get(pk=target.service_id)
+            locked_env = (
+                Environment.objects.select_for_update(no_key=True).get(pk=target.environment_id)
+                if target.environment_id is not None
+                else None
+            )
+            incident = (
+                Incident.objects.select_for_update(of=("self",), no_key=True)
+                .select_related("service", "environment")
+                .get(pk=target.pk)
+            )
+            actor_membership = _assert_postmortem_write_permission(
+                organization=locked_org,
+                actor=actor,
+                service=locked_svc,
+                environment=locked_env,
+                resource_access_policy=resource_access_policy,
+            )
+
+            review = (
+                PostIncidentReview.objects.select_for_update(of=("self",), no_key=True)
+                .filter(organization=locked_org, incident=incident)
+                .first()
+            )
+            if review is None:
+                raise Http404("Post-incident review draft has not been created yet.")
+            if not (review.summary or "").strip():
+                raise ValidationError(
+                    {"summary": ["A non-empty summary is required before publishing the post-incident review."]}
+                )
+            if not (review.root_cause or "").strip():
+                raise ValidationError(
+                    {"root_cause": ["Root cause findings are required before publishing the post-incident review."]}
+                )
+
+            now = timezone.now()
+            review.status = PostIncidentReview.Status.PUBLISHED
+            review.published_at = now
+            review.published_by = actor
+            review.updated_by = actor
+            try:
+                review.full_clean()
+            except DjangoValidationError as exc:
+                _raise_drf_validation(exc)
+            review.save()
+
+            if incident.status != Incident.Status.CLOSED:
+                _record_timeline_event(
+                    organization=locked_org,
+                    incident=incident,
+                    actor=actor,
+                    actor_membership=actor_membership,
+                    event_type=IncidentTimelineEvent.EventType.POSTMORTEM_UPDATED,
+                    summary=f"Post-incident review published by {actor.email}.",
+                    metadata={"review_id": str(review.id), "review_status": review.status},
+                    occurred_at=now,
+                )
+            record_authorization_audit(
+                organization=locked_org,
+                actor=actor,
+                action="incident.postmortem_published",
+                target_type="incident",
+                target_id=incident.id,
+                correlation_id=correlation_id,
+                metadata={
+                    "review_id": str(review.id),
+                    "service_id": str(locked_svc.id),
+                    "environment_id": str(locked_env.id) if locked_env else None,
+                    "actor_membership_id": str(actor_membership.id),
+                },
+            )
+            return (
+                PostIncidentReview.objects.select_related("created_by", "updated_by", "published_by")
+                .prefetch_related("affected_services")
+                .get(pk=review.pk)
+            )
+    except PermissionDenied as exc:
+        _record_denied_if_active_member(
+            organization=organization,
+            actor=actor,
+            action="incident.postmortem_publish_denied",
             target_type="incident",
             target_id=incident_id,
             correlation_id=correlation_id,

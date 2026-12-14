@@ -17,11 +17,15 @@ from apps.accounts.permissions import IsEligibleAccount, IsVerifiedAccount
 from apps.alerts.serializers import AlertSerializer
 from apps.core.pagination import StandardResultsSetPagination
 from apps.incidents.serializers import (
+    IncidentAffectedServiceAddSerializer,
+    IncidentAffectedServiceSerializer,
+    IncidentAlertLinkSerializer,
     IncidentAssignSerializer,
     IncidentCorrelationDecisionSerializer,
     IncidentCorrelationReevaluateSerializer,
     IncidentCreateSerializer,
     IncidentNoteActionSerializer,
+    IncidentPrioritySerializer,
     IncidentReopenSerializer,
     IncidentResolveSerializer,
     IncidentSerializer,
@@ -29,9 +33,12 @@ from apps.incidents.serializers import (
     IncidentTimelineEventSerializer,
     IncidentTimelineNoteCreateSerializer,
     IncidentUpdateSerializer,
+    PostIncidentReviewSerializer,
+    PostIncidentReviewUpsertSerializer,
 )
 from apps.incidents.services import (
     acknowledge_incident,
+    add_incident_affected_service,
     add_incident_note,
     assert_can_create_incident,
     assign_incident,
@@ -41,18 +48,26 @@ from apps.incidents.services import (
     get_incident_correlation_and_rca,
     get_incident_evidence_and_health_context,
     get_organization_correlation_overview,
+    get_post_incident_review,
+    link_alert_to_incident,
     list_incident_alerts,
+    list_incident_audit_logs,
     list_incident_timeline,
     list_incidents,
+    publish_post_incident_review,
     record_incident_correlation_decision,
     reevaluate_incident_correlation,
+    remove_incident_affected_service,
     reopen_incident,
     resolve_incident,
     start_investigation,
     update_incident_metadata,
+    update_incident_priority,
     update_incident_severity,
+    upsert_post_incident_review,
 )
 from apps.organizations.tenancy import resolve_organization_for_user
+from apps.rbac.serializers import AuthorizationAuditLogSerializer
 from apps.telemetry.serializers import (
     LogEventSerializer,
     MetricPointSerializer,
@@ -104,6 +119,7 @@ class IncidentListCreateView(APIView):
             OpenApiParameter(name="monitoring_module", type=str, required=False),
             OpenApiParameter(name="status", type=str, required=False),
             OpenApiParameter(name="severity", type=str, required=False),
+            OpenApiParameter(name="priority", type=str, required=False),
             OpenApiParameter(name="assignee_membership_id", type=str, required=False),
             OpenApiParameter(name="search", type=str, required=False),
             OpenApiParameter(name="since", type=str, required=False),
@@ -128,6 +144,7 @@ class IncidentListCreateView(APIView):
             monitoring_module=request.query_params.get("monitoring_module"),
             status_filter=request.query_params.get("status"),
             severity=request.query_params.get("severity"),
+            priority=request.query_params.get("priority"),
             assignee_membership_id=_parse_optional_uuid_query_param(
                 request.query_params.get("assignee_membership_id"),
                 "assignee_membership_id",
@@ -145,7 +162,11 @@ class IncidentListCreateView(APIView):
         )
         paginator = StandardResultsSetPagination()
         page = paginator.paginate_queryset(incidents, request, view=self)
-        serializer = IncidentSerializer(page if page is not None else incidents, many=True)
+        serializer = IncidentSerializer(
+            page if page is not None else incidents,
+            many=True,
+            context={"actor": request.user},
+        )
         if page is not None:
             return paginator.get_paginated_response(serializer.data)
         return Response({"results": serializer.data}, status=status.HTTP_200_OK)
@@ -199,13 +220,13 @@ class IncidentListCreateView(APIView):
             **serializer.validated_data,
         )
         return Response(
-            {"incident": IncidentSerializer(incident).data},
+            {"incident": IncidentSerializer(incident, context={"actor": request.user}).data},
             status=status.HTTP_201_CREATED,
         )
 
 
 class IncidentDetailView(APIView):
-    """Retrieve or safely update metadata (title/description) of a single Incident."""
+    """Retrieve or safely update metadata (title/description/priority) of a single Incident."""
 
     permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
 
@@ -221,7 +242,10 @@ class IncidentDetailView(APIView):
             actor=request.user,
             incident_id=incident_id,
         )
-        return Response({"incident": IncidentSerializer(incident).data}, status=status.HTTP_200_OK)
+        return Response(
+            {"incident": IncidentSerializer(incident, context={"actor": request.user}).data},
+            status=status.HTTP_200_OK,
+        )
 
     @extend_schema(
         tags=["Incidents"],
@@ -241,7 +265,10 @@ class IncidentDetailView(APIView):
             data=serializer.validated_data,
             correlation_id=_get_correlation_id(request),
         )
-        return Response({"incident": IncidentSerializer(incident).data}, status=status.HTTP_200_OK)
+        return Response(
+            {"incident": IncidentSerializer(incident, context={"actor": request.user}).data},
+            status=status.HTTP_200_OK,
+        )
 
 
 class IncidentTimelineView(APIView):
@@ -285,7 +312,7 @@ class IncidentAlertsView(APIView):
             incident_id=incident_id,
         )
         return Response(
-            {"results": AlertSerializer(alerts, many=True).data},
+            {"results": AlertSerializer(alerts, many=True, context={"actor": request.user}).data},
             status=status.HTTP_200_OK,
         )
 
@@ -340,7 +367,10 @@ class IncidentAcknowledgeView(APIView):
             note=serializer.validated_data.get("note", ""),
             correlation_id=_get_correlation_id(request),
         )
-        return Response({"incident": IncidentSerializer(incident).data}, status=status.HTTP_200_OK)
+        return Response(
+            {"incident": IncidentSerializer(incident, context={"actor": request.user}).data},
+            status=status.HTTP_200_OK,
+        )
 
 
 class IncidentInvestigateView(APIView):
@@ -360,7 +390,10 @@ class IncidentInvestigateView(APIView):
             note=serializer.validated_data.get("note", ""),
             correlation_id=_get_correlation_id(request),
         )
-        return Response({"incident": IncidentSerializer(incident).data}, status=status.HTTP_200_OK)
+        return Response(
+            {"incident": IncidentSerializer(incident, context={"actor": request.user}).data},
+            status=status.HTTP_200_OK,
+        )
 
 
 class IncidentAssignView(APIView):
@@ -380,7 +413,10 @@ class IncidentAssignView(APIView):
             assigned_membership_id=serializer.validated_data["assigned_membership_id"],
             correlation_id=_get_correlation_id(request),
         )
-        return Response({"incident": IncidentSerializer(incident).data}, status=status.HTTP_200_OK)
+        return Response(
+            {"incident": IncidentSerializer(incident, context={"actor": request.user}).data},
+            status=status.HTTP_200_OK,
+        )
 
 
 class IncidentSeverityView(APIView):
@@ -401,7 +437,224 @@ class IncidentSeverityView(APIView):
             reason=serializer.validated_data.get("reason", ""),
             correlation_id=_get_correlation_id(request),
         )
-        return Response({"incident": IncidentSerializer(incident).data}, status=status.HTTP_200_OK)
+        return Response(
+            {"incident": IncidentSerializer(incident, context={"actor": request.user}).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class IncidentPriorityView(APIView):
+    """Update operational priority (P1-P4) of an active Incident."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(tags=["Incidents"], summary="Change incident priority", request=IncidentPrioritySerializer)
+    def post(self, request: Request, slug: str, incident_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = IncidentPrioritySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        incident = update_incident_priority(
+            organization=org,
+            actor=request.user,
+            incident_id=incident_id,
+            priority=serializer.validated_data["priority"],
+            reason=serializer.validated_data.get("reason", ""),
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {"incident": IncidentSerializer(incident, context={"actor": request.user}).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class IncidentAffectedServicesView(APIView):
+    """Add a secondary affected service to an unclosed Incident."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Incidents"],
+        summary="Add affected service to incident",
+        request=IncidentAffectedServiceAddSerializer,
+        responses={201: IncidentAffectedServiceSerializer()},
+    )
+    def post(self, request: Request, slug: str, incident_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = IncidentAffectedServiceAddSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        link = add_incident_affected_service(
+            organization=org,
+            actor=request.user,
+            incident_id=incident_id,
+            correlation_id=_get_correlation_id(request),
+            **serializer.validated_data,
+        )
+        return Response(
+            {"affected_service": IncidentAffectedServiceSerializer(link).data},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class IncidentAffectedServiceRemoveView(APIView):
+    """Remove a secondary affected service link from an unclosed Incident."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(tags=["Incidents"], summary="Remove affected service from incident")
+    def delete(
+        self,
+        request: Request,
+        slug: str,
+        incident_id: uuid.UUID,
+        service_id: uuid.UUID,
+    ) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        remove_incident_affected_service(
+            organization=org,
+            actor=request.user,
+            incident_id=incident_id,
+            service_id=service_id,
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class IncidentAlertLinkView(APIView):
+    """Manually link an existing same-tenant Alert into an unclosed Incident."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Incidents"],
+        summary="Link alert to incident",
+        request=IncidentAlertLinkSerializer,
+        responses={201: IncidentSerializer()},
+    )
+    def post(self, request: Request, slug: str, incident_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = IncidentAlertLinkSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        incident, created = link_alert_to_incident(
+            organization=org,
+            actor=request.user,
+            incident_id=incident_id,
+            alert_id=serializer.validated_data["alert_id"],
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {
+                "incident": IncidentSerializer(incident, context={"actor": request.user}).data,
+                "linked": True,
+                "created": created,
+            },
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
+
+
+class IncidentAuditLogsView(APIView):
+    """Retrieve RBAC-gated incident-scoped authorization and operational audit logs."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Incidents"],
+        summary="List incident-scoped audit logs",
+        responses={200: AuthorizationAuditLogSerializer(many=True)},
+    )
+    def get(self, request: Request, slug: str, incident_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        logs = list_incident_audit_logs(
+            organization=org,
+            actor=request.user,
+            incident_id=incident_id,
+        )
+        return Response(
+            {"results": AuthorizationAuditLogSerializer(logs, many=True).data},
+            status=status.HTTP_200_OK,
+        )
+
+
+class IncidentPostmortemView(APIView):
+    """Retrieve or create/update the structured Post-Incident Review for an Incident."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(tags=["Incidents"], summary="Retrieve post-incident review")
+    def get(self, request: Request, slug: str, incident_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        payload = get_post_incident_review(
+            organization=org,
+            actor=request.user,
+            incident_id=incident_id,
+        )
+        review = payload["review"]
+        return Response(
+            {
+                "review": PostIncidentReviewSerializer(review).data if review is not None else None,
+                "incident_facts": payload["incident_facts"],
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        tags=["Incidents"],
+        summary="Create or update post-incident review",
+        request=PostIncidentReviewUpsertSerializer,
+        responses={200: PostIncidentReviewSerializer()},
+    )
+    def put(self, request: Request, slug: str, incident_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = PostIncidentReviewUpsertSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        review = upsert_post_incident_review(
+            organization=org,
+            actor=request.user,
+            incident_id=incident_id,
+            data=serializer.validated_data,
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response({"review": PostIncidentReviewSerializer(review).data}, status=status.HTTP_200_OK)
+
+    @extend_schema(
+        tags=["Incidents"],
+        summary="Partially update post-incident review",
+        request=PostIncidentReviewUpsertSerializer,
+        responses={200: PostIncidentReviewSerializer()},
+    )
+    def patch(self, request: Request, slug: str, incident_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = PostIncidentReviewUpsertSerializer(data=request.data or {}, partial=True)
+        serializer.is_valid(raise_exception=True)
+        review = upsert_post_incident_review(
+            organization=org,
+            actor=request.user,
+            incident_id=incident_id,
+            data=serializer.validated_data,
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response({"review": PostIncidentReviewSerializer(review).data}, status=status.HTTP_200_OK)
+
+
+class IncidentPostmortemPublishView(APIView):
+    """Publish a validated Post-Incident Review after verifying summary and root cause."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Incidents"],
+        summary="Publish post-incident review",
+        request=None,
+        responses={200: PostIncidentReviewSerializer()},
+    )
+    def post(self, request: Request, slug: str, incident_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        review = publish_post_incident_review(
+            organization=org,
+            actor=request.user,
+            incident_id=incident_id,
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response({"review": PostIncidentReviewSerializer(review).data}, status=status.HTTP_200_OK)
 
 
 class IncidentNotesCreateView(APIView):
@@ -444,7 +697,10 @@ class IncidentResolveView(APIView):
             resolution_summary=serializer.validated_data["resolution_summary"],
             correlation_id=_get_correlation_id(request),
         )
-        return Response({"incident": IncidentSerializer(incident).data}, status=status.HTTP_200_OK)
+        return Response(
+            {"incident": IncidentSerializer(incident, context={"actor": request.user}).data},
+            status=status.HTTP_200_OK,
+        )
 
 
 class IncidentCloseView(APIView):
@@ -464,7 +720,10 @@ class IncidentCloseView(APIView):
             note=serializer.validated_data.get("note", ""),
             correlation_id=_get_correlation_id(request),
         )
-        return Response({"incident": IncidentSerializer(incident).data}, status=status.HTTP_200_OK)
+        return Response(
+            {"incident": IncidentSerializer(incident, context={"actor": request.user}).data},
+            status=status.HTTP_200_OK,
+        )
 
 
 class IncidentReopenView(APIView):
@@ -485,7 +744,10 @@ class IncidentReopenView(APIView):
             target_status=serializer.validated_data["target_status"],
             correlation_id=_get_correlation_id(request),
         )
-        return Response({"incident": IncidentSerializer(incident).data}, status=status.HTTP_200_OK)
+        return Response(
+            {"incident": IncidentSerializer(incident, context={"actor": request.user}).data},
+            status=status.HTTP_200_OK,
+        )
 
 
 def _parse_optional_window_minutes(raw_value: str | None) -> int | None:

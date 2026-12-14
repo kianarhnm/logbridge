@@ -4,6 +4,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { RefreshCw, Shield, Users } from 'lucide-react';
 import { useAuthSession } from '../../context/AuthSessionContext';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
@@ -1174,10 +1175,18 @@ export const LiveOrgUsageGovernancePanel: React.FC<LivePanelProps> = ({
               {t('ممیزی دسترسی و رویدادهای ردشده', 'Authorization Audit & Denied Events')}
             </h3>
             {gov.audit_access_granted && (
-              <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
-                {gov.denied_events_24h ?? 0} {t('رد در ۲۴ساعت', 'denied (24h)')} ·{' '}
-                {gov.audit_events_24h ?? 0} {t('کل رویدادها', 'events (24h)')}
-              </span>
+              <div className="flex items-center gap-3">
+                <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                  {gov.denied_events_24h ?? 0} {t('رد در ۲۴ساعت', 'denied (24h)')} ·{' '}
+                  {gov.audit_events_24h ?? 0} {t('کل رویدادها', 'events (24h)')}
+                </span>
+                <Link
+                  to={`/org/${orgSlug}/audit-logs`}
+                  className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400 hover:underline whitespace-nowrap"
+                >
+                  {t('مشاهده همه لاگ‌ها', 'Full Audit Trail')}
+                </Link>
+              </div>
             )}
           </div>
 

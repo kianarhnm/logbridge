@@ -14,17 +14,23 @@ All organization-scoped authorization passes through `apps.rbac.engine.has_permi
 ---
 
 ## 2. Organization Incident & Expert Collaboration Workflow
-1. **Incident & Correlation Analysis**:
-   - Operators triage incidents using `GET /api/v1/organizations/<slug>/incidents/<id>/correlation-rca/`, inspect affected services via dependency impact analysis, and confirm or reject correlated links / root cause candidates.
-2. **Assistance Request & Explainable Matching**:
+1. **Incident Lifecycle, Priority, Alert Bridging & Correlation Analysis**:
+   - **Priority & Affected Services**: Incidents track `priority` (`P1`–`P4`, updated via `POST .../incidents/<id>/priority/` with `incident.update`) and secondary cascade services (`POST .../incidents/<id>/affected-services/`, `DELETE .../affected-services/<service_id>/`, enforcing `service.view` / `incident.update` across added services).
+   - **Bidirectional Alert ↔ Incident Workflow**: Alerts (`GET .../alerts/`) expose `correlated_incidents` only for incidents where the caller holds `incident.view`. Operators holding `incident.create` can create an incident directly from an alert (`source_alert_id`), or manually link/correlate an existing alert (`POST .../incidents/<id>/alerts/link/` with `incident.update` and `alerts.view` on the alert scope).
+   - **Correlation & RCA**: Operators triage incidents using `GET /api/v1/organizations/<slug>/incidents/<id>/correlation-rca/`, inspect affected services via dependency impact analysis, and confirm or reject correlated links / root cause candidates.
+   - **Incident-Scoped Security Audit Logs**: `GET .../incidents/<id>/audit-logs/` is strictly gated on **both** `incident.view` for the incident scope and `audit.view` at the organization level (returning `403` when `audit.view` is absent).
+2. **Post-Incident Reviews (Postmortems)**:
+   - Each incident supports a structured `PostIncidentReview` (`GET / PUT .../incidents/<id>/postmortem/`, `POST .../incidents/<id>/postmortem/publish/`) with server-derived `incident_facts` (`suggested_timeline`, timestamps, resolution summary).
+   - Draft / In-Review updates require `incident.update` or `incident.resolve` (on an operational organization) and validate follow-up task assignees as active memberships in the same organization. Publishing requires executive summary + root cause and remains available after incident resolution or closure so teams can finalize retrospectives.
+3. **Assistance Request & Explainable Matching**:
    - Creating a `CollaborationRequest` (`POST .../collaborations/`) requires both `incident.view` on the incident's `(service, environment)` and `expert_request.create`.
    - Matching (`GET/POST .../incidents/<id>/expert-matches/` or `.../collaborations/<id>/expert-matches/`) evaluates eligible, active, verified external experts against incident category/module, service domain, upstream/downstream dependency technologies, verified skills, minimum experience, and availability.
    - **Zero Auto-Grant**: Matching only ranks and explains candidates (`matched_skills`, `unverified_matched_skills`, `missing_required_skills`, `score_breakdown`). Inviting or granting access remains an explicit human action.
-3. **Explicit Selection, Proposal Review & Evidence Approval**:
+4. **Explicit Selection, Proposal Review & Evidence Approval**:
    - **Direct Invite**: Organization approves a sanitized `EvidenceShare` snapshot (`POST .../collaborations/<id>/evidence/approve/`), invites a chosen expert (`POST .../invite/`), and only upon expert acceptance (`POST /api/v1/expert/invitations/<id>/accept/`) is a time-bounded `CollaborationAccessGrant` issued.
    - **Marketplace Proposals**: Organizations can publish sanitized opportunities, review expert `CollaborationProposal` submissions, and accept a single winner (`POST .../proposals/<pid>/accept/`), atomically declining competing proposals.
    - If an invited expert declines or their invitation expires, the organization can immediately re-run matching and select a replacement expert on the request.
-4. **Resolution, Closure & Automatic Access Termination**:
+5. **Resolution, Closure & Automatic Access Termination**:
    - Experts submit proposed resolution findings via `POST /api/v1/expert/collaborations/<id>/submit-resolution/`.
    - Organizations explicitly accept (`approve`) or request revisions (`request_changes`) via `POST .../collaborations/<id>/resolution/review/`.
    - Closing an incident (`POST .../incidents/<id>/close/`) atomically marks open `ACCEPTED`/`ACTIVE` collaborations `completed`, cancels pending `DRAFT`/`REQUESTED` collaborations, revokes all `ACTIVE` `CollaborationAccessGrant` records (`revocation_reason="Incident closed."`), appends a system message, and audits `collaboration.access_revoked`.

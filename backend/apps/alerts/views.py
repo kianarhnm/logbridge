@@ -326,7 +326,11 @@ class AlertListView(APIView):
         )
         paginator = StandardResultsSetPagination()
         page = paginator.paginate_queryset(alerts, request, view=self)
-        serializer = AlertSerializer(page if page is not None else alerts, many=True)
+        serializer = AlertSerializer(
+            page if page is not None else alerts,
+            many=True,
+            context={"actor": request.user},
+        )
         if page is not None:
             return paginator.get_paginated_response(serializer.data)
         return Response({"results": serializer.data}, status=status.HTTP_200_OK)
@@ -349,7 +353,10 @@ class AlertDetailView(APIView):
             actor=request.user,
             alert_id=alert_id,
         )
-        return Response({"alert": AlertSerializer(alert).data}, status=status.HTTP_200_OK)
+        return Response(
+            {"alert": AlertSerializer(alert, context={"actor": request.user}).data},
+            status=status.HTTP_200_OK,
+        )
 
 
 class AlertAcknowledgeView(APIView):
@@ -371,7 +378,10 @@ class AlertAcknowledgeView(APIView):
             alert_id=alert_id,
             correlation_id=_get_correlation_id(request),
         )
-        return Response({"alert": AlertSerializer(alert).data}, status=status.HTTP_200_OK)
+        return Response(
+            {"alert": AlertSerializer(alert, context={"actor": request.user}).data},
+            status=status.HTTP_200_OK,
+        )
 
 
 class AlertResolveView(APIView):
@@ -393,7 +403,10 @@ class AlertResolveView(APIView):
             alert_id=alert_id,
             correlation_id=_get_correlation_id(request),
         )
-        return Response({"alert": AlertSerializer(alert).data}, status=status.HTTP_200_OK)
+        return Response(
+            {"alert": AlertSerializer(alert, context={"actor": request.user}).data},
+            status=status.HTTP_200_OK,
+        )
 
 
 class AlertReopenView(APIView):
@@ -415,4 +428,7 @@ class AlertReopenView(APIView):
             alert_id=alert_id,
             correlation_id=_get_correlation_id(request),
         )
-        return Response({"alert": AlertSerializer(alert).data}, status=status.HTTP_200_OK)
+        return Response(
+            {"alert": AlertSerializer(alert, context={"actor": request.user}).data},
+            status=status.HTTP_200_OK,
+        )

@@ -731,11 +731,123 @@ def test_audit_log_immutability_secret_scrubbing_denied_events_and_tenant_isolat
 
     # Cross-tenant audit isolation (Org B owner gets 404 on Org A audit-logs).
     assert client_b.get("/api/v1/organizations/audit-alpha/audit-logs/").status_code == 404
-    assert client_a.get("/api/v1/organizations/audit-alpha/audit-logs/").status_code == 200
+    base_list = client_a.get("/api/v1/organizations/audit-alpha/audit-logs/?page_size=2")
+    assert base_list.status_code == 200
+    base_payload = base_list.json()
+    assert base_payload["count"] >= 3
+    assert len(base_payload["results"]) == 2
+    assert "actor_email" in base_payload["results"][0]
+
     denied_only = client_a.get("/api/v1/organizations/audit-alpha/audit-logs/?outcome=denied")
     assert denied_only.status_code == 200
+    assert len(denied_only.json()["results"]) >= 2
     assert all(row["outcome"] == "denied" for row in denied_only.json()["results"])
+
+    # Filter by actor email, target_type, target_id, search, date range, and ordering
+    by_actor = client_a.get(
+        f"/api/v1/organizations/audit-alpha/audit-logs/?actor={admin_a.email}"
+    )
+    assert by_actor.status_code == 200
+    assert all(row["actor_email"] == admin_a.email for row in by_actor.json()["results"])
+
+    by_target = client_a.get(
+        f"/api/v1/organizations/audit-alpha/audit-logs/?target_type=organization&target_id={org_a.id}"
+    )
+    assert by_target.status_code == 200
+    assert any(row["action"] == "test.scrub" for row in by_target.json()["results"])
+
+    by_search = client_a.get(
+        "/api/v1/organizations/audit-alpha/audit-logs/?search=corr-deny-close&ordering=created_at"
+    )
+    assert by_search.status_code == 200
+    assert any(row["correlation_id"] == "corr-deny-close" for row in by_search.json()["results"])
+
+    today_str = timezone.now().date().isoformat()
+    by_dates = client_a.get(
+        f"/api/v1/organizations/audit-alpha/audit-logs/?start_date={today_str}&end_date={today_str}"
+    )
+    assert by_dates.status_code == 200
+    assert by_dates.json()["count"] >= 1
+
+    # Validation checks: invalid outcome, invalid ordering, invalid date, start > end
     assert client_a.get("/api/v1/organizations/audit-alpha/audit-logs/?outcome=bogus").status_code == 400
+    assert client_a.get("/api/v1/organizations/audit-alpha/audit-logs/?ordering=password").status_code == 400
+    assert client_a.get("/api/v1/organizations/audit-alpha/audit-logs/?start_date=not-a-date").status_code == 400
+    assert (
+        client_a.get(
+            "/api/v1/organizations/audit-alpha/audit-logs/?start_date=2026-12-10&end_date=2026-12-01"
+        ).status_code
+        == 400
+    )
+
+    # Active member without audit.view receives 403 Forbidden
+    plain_user = _create_verified_user(email="audit.plain@example.com")
+    _add_active_member(org_a, plain_user)
+    plain_client = _auth_client(plain_user)
+    assert plain_client.get("/api/v1/organizations/audit-alpha/audit-logs/").status_code == 403
+
+
+@pytest.mark.django_db
+def test_audit_log_export_csv_json_and_rbac() -> None:
+    """Audit log export enforces RBAC/404 isolation, filter parity, formula safety, and records audit.exported."""
+    owner_a = _create_verified_user(email="auditexp.a@example.com")
+    member_a = _create_verified_user(email="auditexp.mem@example.com")
+    outsider = _create_verified_user(email="auditexp.b@example.com")
+
+    client_a = _auth_client(owner_a)
+    client_outsider = _auth_client(outsider)
+    org_a = _create_org_via_api(client_a, name="Export Alpha", slug="export-alpha")
+    _create_org_via_api(client_outsider, name="Export Beta", slug="export-beta")
+    _add_active_member(org_a, member_a)
+    member_client = _auth_client(member_a)
+
+    # Cross-tenant outsider gets 404; member without audit.view gets 403.
+    assert client_outsider.get("/api/v1/organizations/export-alpha/audit-logs/export/").status_code == 404
+    assert member_client.get("/api/v1/organizations/export-alpha/audit-logs/export/").status_code == 403
+    assert (
+        client_a.get("/api/v1/organizations/export-alpha/audit-logs/export/?export_format=xml").status_code
+        == 400
+    )
+
+    # Seed events including spreadsheet formula characters to verify CSV injection neutralization.
+    record_authorization_audit(
+        organization=org_a,
+        actor=owner_a,
+        action="=CMD('calc')",
+        target_type="incident",
+        target_id="inc-exp-42",
+        outcome=AuthorizationAuditLog.Outcome.DENIED,
+        correlation_id="+1+1",
+        metadata={"note": "@SUM(A1:A2)"},
+    )
+
+    csv_res = client_a.get(
+        "/api/v1/organizations/export-alpha/audit-logs/export/?outcome=denied&target_id=inc-exp-42"
+    )
+    assert csv_res.status_code == 200
+    assert "text/csv" in csv_res["Content-Type"]
+    assert 'attachment; filename="export-alpha-audit-logs.csv"' in csv_res["Content-Disposition"]
+    csv_body = csv_res.content.decode("utf-8")
+    assert "'=CMD('calc')" in csv_body
+    assert "'+1+1" in csv_body
+    assert "inc-exp-42" in csv_body
+
+    json_res = client_a.get(
+        "/api/v1/organizations/export-alpha/audit-logs/export/?export_format=json&outcome=denied&target_id=inc-exp-42"
+    )
+    assert json_res.status_code == 200
+    json_payload = json_res.json()
+    assert json_payload["organization_slug"] == "export-alpha"
+    assert json_payload["count"] == 1
+    assert json_payload["filters"]["outcome"] == "denied"
+    assert json_payload["filters"]["target_id"] == "inc-exp-42"
+    assert json_payload["results"][0]["action"] == "=CMD('calc')"
+
+    exported_events = AuthorizationAuditLog.objects.filter(
+        organization=org_a,
+        action="audit.exported",
+    )
+    assert exported_events.count() == 2
 
 
 @pytest.mark.django_db

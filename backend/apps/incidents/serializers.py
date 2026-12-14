@@ -4,9 +4,37 @@ from __future__ import annotations
 
 from rest_framework import serializers
 
-from apps.incidents.models import Incident, IncidentTimelineEvent
+from apps.incidents.models import (
+    Incident,
+    IncidentAffectedService,
+    IncidentTimelineEvent,
+    PostIncidentReview,
+)
 from apps.rbac.catalog import CanonicalModule
+from apps.rbac.engine import has_permission
 from apps.telemetry.models import LogEvent
+
+
+class IncidentAffectedServiceSerializer(serializers.ModelSerializer):
+    """Read serializer for secondary affected services linked to an Incident."""
+
+    service_id = serializers.UUIDField(source="service.id", read_only=True)
+    service_name = serializers.CharField(source="service.name", read_only=True)
+    service_slug = serializers.CharField(source="service.slug", read_only=True)
+
+    class Meta:
+        model = IncidentAffectedService
+        fields = [
+            "id",
+            "service_id",
+            "service_name",
+            "service_slug",
+            "impact_role",
+            "notes",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = fields
 
 
 class IncidentSerializer(serializers.ModelSerializer):
@@ -35,6 +63,8 @@ class IncidentSerializer(serializers.ModelSerializer):
         allow_null=True,
     )
     linked_alert_count = serializers.SerializerMethodField()
+    affected_services = serializers.SerializerMethodField()
+    post_incident_review = serializers.SerializerMethodField()
 
     class Meta:
         model = Incident
@@ -51,6 +81,7 @@ class IncidentSerializer(serializers.ModelSerializer):
             "title",
             "description",
             "severity",
+            "priority",
             "status",
             "source_alert",
             "source_rule",
@@ -58,6 +89,8 @@ class IncidentSerializer(serializers.ModelSerializer):
             "correlation_key",
             "occurrence_count",
             "linked_alert_count",
+            "affected_services",
+            "post_incident_review",
             "first_detected_at",
             "last_alert_at",
             "created_by",
@@ -89,6 +122,51 @@ class IncidentSerializer(serializers.ModelSerializer):
             return int(annotated)
         return obj.alert_links.count()
 
+    def get_affected_services(self, obj: Incident) -> list[dict[str, object]]:
+        actor = self.context.get("actor")
+        policy = self.context.get("resource_access_policy")
+        cache = getattr(self, "_affected_svc_perm_cache", None)
+        if cache is None:
+            cache = {}
+            self._affected_svc_perm_cache = cache
+
+        visible_links: list[IncidentAffectedService] = []
+        for link in obj.affected_services.all():
+            if actor is not None:
+                key = (obj.organization_id, link.service_id)
+                allowed = cache.get(key)
+                if allowed is None:
+                    allowed = has_permission(
+                        actor,
+                        "service.view",
+                        obj.organization,
+                        resource=link.service,
+                        resource_access_policy=policy,
+                    ) or has_permission(
+                        actor,
+                        "incident.view",
+                        obj.organization,
+                        resource=link.service,
+                        resource_access_policy=policy,
+                    )
+                    cache[key] = allowed
+                if not allowed:
+                    continue
+            visible_links.append(link)
+        return IncidentAffectedServiceSerializer(visible_links, many=True).data
+
+    def get_post_incident_review(self, obj: Incident) -> dict[str, object] | None:
+        try:
+            review = obj.post_incident_review
+        except PostIncidentReview.DoesNotExist:
+            return None
+        return {
+            "id": str(review.id),
+            "status": review.status,
+            "updated_at": review.updated_at.isoformat(),
+            "published_at": review.published_at.isoformat() if review.published_at else None,
+        }
+
 
 class IncidentCreateSerializer(serializers.Serializer):
     """Validated input payload for manually opening an Incident."""
@@ -107,15 +185,22 @@ class IncidentCreateSerializer(serializers.Serializer):
         default=LogEvent.Severity.ERROR,
         required=False,
     )
+    priority = serializers.ChoiceField(
+        choices=Incident.Priority.choices,
+        required=False,
+        allow_null=True,
+        default=None,
+    )
     source_alert_id = serializers.UUIDField(required=False, allow_null=True, default=None)
     assigned_membership_id = serializers.UUIDField(required=False, allow_null=True, default=None)
 
 
 class IncidentUpdateSerializer(serializers.Serializer):
-    """Validated partial metadata update payload (status/severity use dedicated action endpoints)."""
+    """Validated partial metadata update payload."""
 
     title = serializers.CharField(max_length=200, required=False)
     description = serializers.CharField(required=False, allow_blank=True)
+    priority = serializers.ChoiceField(choices=Incident.Priority.choices, required=False)
 
 
 class IncidentNoteActionSerializer(serializers.Serializer):
@@ -152,6 +237,124 @@ class IncidentSeveritySerializer(serializers.Serializer):
 
     severity = serializers.ChoiceField(choices=LogEvent.Severity.choices)
     reason = serializers.CharField(max_length=300, required=False, allow_blank=True, default="")
+
+
+class IncidentPrioritySerializer(serializers.Serializer):
+    """Validated operational priority update payload (P1-P4)."""
+
+    priority = serializers.ChoiceField(choices=Incident.Priority.choices)
+    reason = serializers.CharField(max_length=300, required=False, allow_blank=True, default="")
+
+
+class IncidentAffectedServiceAddSerializer(serializers.Serializer):
+    """Validated payload for linking a secondary affected service to an Incident."""
+
+    service_id = serializers.UUIDField()
+    impact_role = serializers.ChoiceField(
+        choices=[
+            IncidentAffectedService.ImpactRole.UPSTREAM,
+            IncidentAffectedService.ImpactRole.DOWNSTREAM,
+            IncidentAffectedService.ImpactRole.IMPACTED,
+        ],
+        required=False,
+        default=IncidentAffectedService.ImpactRole.IMPACTED,
+    )
+    notes = serializers.CharField(max_length=300, required=False, allow_blank=True, default="")
+
+
+class IncidentAlertLinkSerializer(serializers.Serializer):
+    """Validated payload for manually linking an existing Alert into an Incident."""
+
+    alert_id = serializers.UUIDField()
+
+
+class PostIncidentReviewSerializer(serializers.ModelSerializer):
+    """Read serializer for structured Post-Incident Reviews."""
+
+    created_by_email = serializers.EmailField(
+        source="created_by.email",
+        read_only=True,
+        allow_null=True,
+    )
+    updated_by_email = serializers.EmailField(
+        source="updated_by.email",
+        read_only=True,
+        allow_null=True,
+    )
+    published_by_email = serializers.EmailField(
+        source="published_by.email",
+        read_only=True,
+        allow_null=True,
+    )
+    affected_services = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PostIncidentReview
+        fields = [
+            "id",
+            "organization",
+            "incident",
+            "status",
+            "summary",
+            "root_cause",
+            "contributing_factors",
+            "customer_and_service_impact",
+            "detection_and_response_timeline",
+            "resolution_actions",
+            "lessons_learned",
+            "follow_up_tasks",
+            "affected_services",
+            "created_by",
+            "created_by_email",
+            "updated_by",
+            "updated_by_email",
+            "published_by",
+            "published_by_email",
+            "published_at",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = fields
+
+    def get_affected_services(self, obj: PostIncidentReview) -> list[dict[str, str]]:
+        return [
+            {
+                "id": str(svc.id),
+                "name": svc.name,
+                "slug": svc.slug,
+            }
+            for svc in obj.affected_services.all()
+        ]
+
+
+class PostIncidentReviewUpsertSerializer(serializers.Serializer):
+    """Validated payload for creating or updating a Post-Incident Review draft."""
+
+    status = serializers.ChoiceField(
+        choices=[PostIncidentReview.Status.DRAFT, PostIncidentReview.Status.IN_REVIEW],
+        required=False,
+    )
+    summary = serializers.CharField(required=False, allow_blank=True)
+    root_cause = serializers.CharField(required=False, allow_blank=True)
+    contributing_factors = serializers.ListField(
+        child=serializers.CharField(max_length=500, allow_blank=True),
+        required=False,
+    )
+    customer_and_service_impact = serializers.CharField(required=False, allow_blank=True)
+    detection_and_response_timeline = serializers.ListField(
+        child=serializers.DictField(),
+        required=False,
+    )
+    resolution_actions = serializers.CharField(required=False, allow_blank=True)
+    lessons_learned = serializers.CharField(required=False, allow_blank=True)
+    follow_up_tasks = serializers.ListField(
+        child=serializers.DictField(),
+        required=False,
+    )
+    affected_service_ids = serializers.ListField(
+        child=serializers.UUIDField(),
+        required=False,
+    )
 
 
 class IncidentTimelineNoteCreateSerializer(serializers.Serializer):
@@ -221,4 +424,5 @@ class IncidentCorrelationDecisionSerializer(serializers.Serializer):
     correlation_link_id = serializers.UUIDField(required=False, allow_null=True, default=None)
     related_incident_id = serializers.UUIDField(required=False, allow_null=True, default=None)
     reason = serializers.CharField(max_length=500, required=False, allow_blank=True, default="")
+
 

@@ -85,6 +85,16 @@ export interface AlertDto {
     value: number;
     timestamp: string;
   } | null;
+  correlated_incidents?: Array<{
+    id: string;
+    link_id: string;
+    title: string;
+    status: string;
+    severity: string;
+    priority: string;
+    service_id: string;
+    is_primary: boolean;
+  }>;
   created_at: string;
   updated_at: string;
 }

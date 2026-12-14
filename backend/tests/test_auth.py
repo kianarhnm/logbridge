@@ -767,6 +767,7 @@ def test_cross_origin_cors_and_prod_cookie_configurations(
     monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://app.example.test")
     monkeypatch.setenv("CSRF_TRUSTED_ORIGINS", "https://app.example.test,https://api.example.test")
     monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@db.example.test:5432/logbridge")
+    monkeypatch.setenv("REDIS_URL", "redis://cache.example.test:6379/0")
 
     # Scenario A: separate cross-site origins default to SameSite=None + Secure=True.
     monkeypatch.delenv("AUTH_REFRESH_COOKIE_SAMESITE", raising=False)

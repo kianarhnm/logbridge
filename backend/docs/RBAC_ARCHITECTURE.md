@@ -77,7 +77,8 @@ Every mutating RBAC and resource-grant service enforces `require_permission(...,
 ## 6. Authorization Audit Log Integrity
 
 - `AuthorizationAuditLog` is strictly **append-only**: model `.save()` on existing records, model `.delete()`, `QuerySet.update()`, `QuerySet.delete()`, and Django Admin add/change/delete operations are blocked.
-- API access (`GET /api/v1/organizations/{slug}/audit-logs/`) is read-only, gated by `audit.view`, and strictly tenant-scoped.
+- API access (`GET /api/v1/organizations/{slug}/audit-logs/` and `GET /api/v1/organizations/{slug}/audit-logs/export/`) is read-only, gated by `audit.view`, and strictly tenant-scoped. Query filters support `outcome`, `action`, `actor`, `target_type`, `target_id`, `start_date`, `end_date`, `search` (including `correlation_id`), and `ordering`.
+- The export endpoint supports `export_format=csv|json` (capped at `MAX_AUDIT_EXPORT_ROWS = 1000`), neutralizes spreadsheet formula prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`) via `_csv_safe()` in CSV output, and appends an `audit.exported` entry for compliance traceability.
 - Audit metadata passes through `_sanitize_audit_metadata()` so keys containing `password`, `token`, `secret`, `credential`, `authorization`, `cookie`, or `private_key` are never persisted.
 - `SUCCESS` events commit inside the mutating `transaction.atomic()` block (so rolled-back transactions never emit false success events); `DENIED` events for active-member privileged rejections are written outside rolled-back blocks with actor, organization, action, target, outcome, and correlation ID.
 - Phase 5.2 audit actions: `service_access.granted`, `service_access.revoked`, `environment_access.granted`, `environment_access.revoked`, `resource_role.assigned`, `resource_role.removed` (plus corresponding `*_denied` actions).

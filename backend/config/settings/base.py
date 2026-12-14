@@ -142,6 +142,28 @@ def build_postgres_database_config(
     return config
 
 
+def build_redis_cache_config(redis_url: str | None = None) -> dict[str, Any]:
+    """Build Django RedisCache configuration from a validated REDIS_URL."""
+    raw_url = (
+        os.environ.get("REDIS_URL", "") if redis_url is None else redis_url
+    ).strip()
+    if not raw_url:
+        raise ImproperlyConfigured(
+            "Required environment variable 'REDIS_URL' is not configured."
+        )
+    parsed = urlparse(raw_url)
+    if parsed.scheme not in {"redis", "rediss"} or not parsed.hostname:
+        raise ImproperlyConfigured(
+            "REDIS_URL must use a 'redis://' or 'rediss://' scheme with a valid hostname."
+        )
+    return {
+        "default": {
+            "BACKEND": "django.core.cache.backends.redis.RedisCache",
+            "LOCATION": raw_url,
+        }
+    }
+
+
 # Custom User Model MUST be set before first migrations
 AUTH_USER_MODEL = "accounts.User"
 AUTHENTICATION_BACKENDS = [
@@ -324,8 +346,10 @@ EMAIL_BACKEND = os.environ.get(
 )
 DEFAULT_FROM_EMAIL = os.environ.get("DEFAULT_FROM_EMAIL", "no-reply@logbridge.local")
 
-# Redis / Celery & S3-compatible storage placeholders (active in Phase 2+ / Phase 3+)
-REDIS_URL = os.environ.get("REDIS_URL", "")
+# Redis / Celery & S3-compatible storage configuration
+REDIS_URL = os.environ.get("REDIS_URL", "").strip()
+if REDIS_URL:
+    CACHES = build_redis_cache_config(REDIS_URL)
 CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", "")
 CELERY_RESULT_BACKEND = os.environ.get("CELERY_RESULT_BACKEND", "")
 S3_BUCKET_NAME = os.environ.get("S3_BUCKET_NAME", "")

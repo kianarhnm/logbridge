@@ -32,17 +32,46 @@ export type IncidentSeverity =
   | 'error'
   | 'critical';
 
+export type IncidentPriority = 'P1' | 'P2' | 'P3' | 'P4';
+
 export type IncidentTimelineEventType =
   | 'created'
+  | 'incident_created'
   | 'alert_linked'
+  | 'alert_correlated'
   | 'status_changed'
   | 'severity_changed'
+  | 'priority_changed'
   | 'assignment_changed'
+  | 'affected_service_updated'
+  | 'postmortem_updated'
   | 'note_added'
   | 'resolved'
+  | 'resolution_recorded'
   | 'closed'
+  | 'incident_closed'
   | 'correlation_updated'
   | 'root_cause_decision';
+
+export interface IncidentAffectedServiceDto {
+  id: string;
+  service_id: string;
+  service_name: string;
+  service_slug: string;
+  impact_role: 'primary' | 'upstream' | 'downstream' | 'impacted';
+  notes: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type PostIncidentReviewStatus = 'draft' | 'in_review' | 'published';
+
+export interface IncidentPostmortemSummaryDto {
+  id: string;
+  status: PostIncidentReviewStatus;
+  updated_at: string;
+  published_at: string | null;
+}
 
 export interface IncidentDto {
   id: string;
@@ -57,6 +86,7 @@ export interface IncidentDto {
   title: string;
   description: string;
   severity: IncidentSeverity;
+  priority?: IncidentPriority;
   status: IncidentStatus;
   source_alert: string | null;
   source_rule: string | null;
@@ -64,6 +94,8 @@ export interface IncidentDto {
   correlation_key: string;
   occurrence_count: number;
   linked_alert_count: number;
+  affected_services?: IncidentAffectedServiceDto[];
+  post_incident_review?: IncidentPostmortemSummaryDto | null;
   first_detected_at: string;
   last_alert_at: string;
   created_by: string | null;
@@ -100,6 +132,89 @@ export interface IncidentTimelineEventDto {
   metadata: Record<string, unknown>;
   occurred_at: string;
   created_at: string;
+}
+
+export interface IncidentAuditLogDto {
+  id: string;
+  organization: string;
+  actor: string | null;
+  actor_email: string | null;
+  action: string;
+  target_type: string;
+  target_id: string | null;
+  outcome: 'allowed' | 'denied';
+  correlation_id: string;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface PostIncidentFollowUpTaskDto {
+  id: string;
+  title: string;
+  description?: string;
+  owner_membership_id?: string | null;
+  owner_email?: string | null;
+  status: 'open' | 'in_progress' | 'done';
+  priority: IncidentPriority;
+  due_date?: string | null;
+}
+
+export interface PostIncidentTimelineFactDto {
+  timestamp: string;
+  event_type?: string;
+  summary: string;
+}
+
+export interface PostIncidentReviewDto {
+  id: string;
+  organization: string;
+  incident: string;
+  status: PostIncidentReviewStatus;
+  summary: string;
+  root_cause: string;
+  contributing_factors: string[];
+  customer_and_service_impact: string;
+  detection_and_response_timeline: PostIncidentTimelineFactDto[];
+  resolution_actions: string;
+  lessons_learned: string;
+  follow_up_tasks: PostIncidentFollowUpTaskDto[];
+  affected_services: Array<{ id: string; name: string; slug: string }>;
+  created_by: string | null;
+  created_by_email: string | null;
+  updated_by: string | null;
+  updated_by_email: string | null;
+  published_by: string | null;
+  published_by_email: string | null;
+  published_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PostIncidentReviewResponseDto {
+  review: PostIncidentReviewDto | null;
+  incident_facts: {
+    incident_id: string;
+    incident_status: string;
+    resolution_summary: string;
+    detected_at: string;
+    acknowledged_at: string | null;
+    resolved_at: string | null;
+    closed_at: string | null;
+    suggested_timeline: PostIncidentTimelineFactDto[];
+  };
+}
+
+export interface PostIncidentReviewUpsertPayload {
+  status?: 'draft' | 'in_review';
+  summary?: string;
+  root_cause?: string;
+  contributing_factors?: string[];
+  customer_and_service_impact?: string;
+  detection_and_response_timeline?: PostIncidentTimelineFactDto[];
+  resolution_actions?: string;
+  lessons_learned?: string;
+  follow_up_tasks?: PostIncidentFollowUpTaskDto[];
+  affected_service_ids?: string[];
 }
 
 export interface IncidentAlertDto {
@@ -253,6 +368,7 @@ export interface IncidentListFilters {
   monitoring_module?: string;
   status?: IncidentStatus | '';
   severity?: IncidentSeverity | '';
+  priority?: IncidentPriority | '';
   assignee_membership_id?: string;
   search?: string;
   since?: string;
@@ -269,12 +385,15 @@ export interface IncidentCreatePayload {
   title: string;
   description?: string;
   severity?: IncidentSeverity;
+  priority?: IncidentPriority;
+  source_alert_id?: string | null;
   assigned_membership_id?: string | null;
 }
 
 export interface IncidentUpdatePayload {
   title?: string;
   description?: string;
+  priority?: IncidentPriority;
 }
 
 export interface IncidentClientOptions {
@@ -357,6 +476,7 @@ export async function listIncidents(
     monitoring_module: filters.monitoring_module,
     status: filters.status,
     severity: filters.severity,
+    priority: filters.priority,
     assignee_membership_id: filters.assignee_membership_id,
     search: filters.search,
     since: filters.since,
@@ -551,6 +671,133 @@ export async function changeIncidentSeverity(
     }
   );
   return data.incident;
+}
+
+export async function changeIncidentPriority(
+  orgSlug: string,
+  incidentId: string,
+  priority: IncidentPriority,
+  reason = '',
+  options: IncidentClientOptions = {}
+): Promise<IncidentDto> {
+  const data = await requestJson<{ incident: IncidentDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/priority/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        priority,
+        ...(reason.trim() ? { reason: reason.trim() } : {}),
+      }),
+    }
+  );
+  return data.incident;
+}
+
+export async function addIncidentAffectedService(
+  orgSlug: string,
+  incidentId: string,
+  payload: {
+    service_id: string;
+    impact_role?: 'upstream' | 'downstream' | 'impacted';
+    notes?: string;
+  },
+  options: IncidentClientOptions = {}
+): Promise<IncidentAffectedServiceDto> {
+  const data = await requestJson<{ affected_service: IncidentAffectedServiceDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/affected-services/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.affected_service;
+}
+
+export async function removeIncidentAffectedService(
+  orgSlug: string,
+  incidentId: string,
+  serviceId: string,
+  options: IncidentClientOptions = {}
+): Promise<void> {
+  await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/affected-services/${encodeURIComponent(serviceId)}/`,
+    options,
+    { method: 'DELETE' }
+  );
+}
+
+export async function linkAlertToIncident(
+  orgSlug: string,
+  incidentId: string,
+  alertId: string,
+  options: IncidentClientOptions = {}
+): Promise<{ incident: IncidentDto; linked: boolean; created: boolean }> {
+  return requestJson<{ incident: IncidentDto; linked: boolean; created: boolean }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/alerts/link/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify({ alert_id: alertId }),
+    }
+  );
+}
+
+export async function listIncidentAuditLogs(
+  orgSlug: string,
+  incidentId: string,
+  options: IncidentClientOptions = {}
+): Promise<IncidentAuditLogDto[]> {
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/audit-logs/`,
+    options
+  );
+  return extractResults<IncidentAuditLogDto>(data);
+}
+
+export async function getPostIncidentReview(
+  orgSlug: string,
+  incidentId: string,
+  options: IncidentClientOptions = {}
+): Promise<PostIncidentReviewResponseDto> {
+  return requestJson<PostIncidentReviewResponseDto>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/postmortem/`,
+    options
+  );
+}
+
+export async function savePostIncidentReview(
+  orgSlug: string,
+  incidentId: string,
+  payload: PostIncidentReviewUpsertPayload,
+  options: IncidentClientOptions = {}
+): Promise<PostIncidentReviewDto> {
+  const data = await requestJson<{ review: PostIncidentReviewDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/postmortem/`,
+    options,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.review;
+}
+
+export async function publishPostIncidentReview(
+  orgSlug: string,
+  incidentId: string,
+  options: IncidentClientOptions = {}
+): Promise<PostIncidentReviewDto> {
+  const data = await requestJson<{ review: PostIncidentReviewDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/postmortem/publish/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }
+  );
+  return data.review;
 }
 
 export async function listIncidentTimeline(

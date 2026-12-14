@@ -3,6 +3,7 @@
 from django.urls import path
 
 from apps.rbac.views import (
+    AuthorizationAuditLogExportView,
     AuthorizationAuditLogListView,
     AuthorizationMeView,
     EnvironmentAccessGrantDetailView,
@@ -69,6 +70,11 @@ urlpatterns = [
         "audit-logs/",
         AuthorizationAuditLogListView.as_view(),
         name="rbac-audit-log-list",
+    ),
+    path(
+        "audit-logs/export/",
+        AuthorizationAuditLogExportView.as_view(),
+        name="rbac-audit-log-export",
     ),
     path(
         "services/<uuid:service_id>/access-grants/",

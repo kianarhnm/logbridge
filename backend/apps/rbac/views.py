@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import csv
+import io
+import json
 import uuid
+from datetime import UTC, datetime, time
 
-from django.db.models import Prefetch
-from django.http import Http404
+from django.db.models import Prefetch, Q, QuerySet
+from django.http import Http404, HttpResponse
+from django.utils import timezone
+from django.utils.dateparse import parse_date, parse_datetime
 from drf_spectacular.utils import (
     OpenApiParameter,
     OpenApiResponse,
@@ -21,7 +27,7 @@ from rest_framework.views import APIView
 
 from apps.accounts.permissions import IsEligibleAccount, IsVerifiedAccount
 from apps.core.pagination import StandardResultsSetPagination
-from apps.organizations.models import OrganizationMembership
+from apps.organizations.models import Organization, OrganizationMembership
 from apps.organizations.serializers import OrganizationMembershipSummarySerializer
 from apps.organizations.tenancy import resolve_organization_for_user
 from apps.rbac.catalog import ScopeType
@@ -76,6 +82,7 @@ from apps.rbac.services import (
     assign_role_to_membership,
     create_custom_role,
     delete_custom_role,
+    record_authorization_audit,
     revoke_role_from_membership,
     transfer_organization_ownership,
     update_custom_role,
@@ -554,6 +561,196 @@ class AuthorizationMeView(APIView):
         )
 
 
+_AUDIT_ALLOWED_ORDERINGS: dict[str, str] = {
+    "-created_at": "-created_at",
+    "created_at": "created_at",
+    "action": "action",
+    "-action": "-action",
+    "outcome": "outcome",
+    "-outcome": "-outcome",
+}
+
+MAX_AUDIT_EXPORT_ROWS = 1000
+
+
+def _csv_safe(value: object) -> str:
+    """Prevent spreadsheet formula injection while preserving plain text and scalars."""
+    if value is None:
+        return ""
+    text = str(value)
+    stripped = text.lstrip(" \t\r\n")
+    if stripped.startswith(("=", "+", "-", "@")):
+        return f"'{text}"
+    return text
+
+
+def _parse_audit_datetime_param(
+    raw_value: str | None,
+    *,
+    field_name: str,
+    end_of_day: bool = False,
+) -> datetime | None:
+    cleaned = (raw_value or "").strip()
+    if not cleaned:
+        return None
+    parsed_dt = parse_datetime(cleaned)
+    if parsed_dt is not None:
+        if timezone.is_naive(parsed_dt):
+            return timezone.make_aware(parsed_dt, UTC)
+        return parsed_dt.astimezone(UTC)
+    parsed_d = parse_date(cleaned)
+    if parsed_d is not None:
+        return datetime.combine(parsed_d, time.max if end_of_day else time.min, tzinfo=UTC)
+    raise ValidationError(
+        {field_name: [f"Invalid ISO-8601 date or datetime for '{field_name}'."]}
+    )
+
+
+def _build_filtered_audit_log_queryset(
+    request: Request,
+    org: Organization,
+) -> tuple[QuerySet[AuthorizationAuditLog], dict[str, str]]:
+    qs = AuthorizationAuditLog.objects.select_related("actor").filter(organization=org)
+    applied_filters: dict[str, str] = {}
+
+    outcome_filter = (request.query_params.get("outcome") or "").strip().lower()
+    if outcome_filter:
+        if outcome_filter not in AuthorizationAuditLog.Outcome.values:
+            raise ValidationError(
+                {"outcome": ["Unsupported audit outcome. Must be 'success' or 'denied'."]}
+            )
+        qs = qs.filter(outcome=outcome_filter)
+        applied_filters["outcome"] = outcome_filter
+
+    action_filter = (request.query_params.get("action") or "").strip()
+    if action_filter:
+        qs = qs.filter(action__icontains=action_filter[:64])
+        applied_filters["action"] = action_filter[:64]
+
+    actor_filter = (request.query_params.get("actor") or "").strip()
+    if actor_filter:
+        try:
+            actor_uuid = uuid.UUID(actor_filter)
+            qs = qs.filter(actor_id=actor_uuid)
+            applied_filters["actor"] = str(actor_uuid)
+        except ValueError:
+            qs = qs.filter(actor__email__icontains=actor_filter[:128])
+            applied_filters["actor"] = actor_filter[:128]
+
+    target_type_filter = (request.query_params.get("target_type") or "").strip()
+    if target_type_filter:
+        qs = qs.filter(target_type__iexact=target_type_filter[:64])
+        applied_filters["target_type"] = target_type_filter[:64]
+
+    target_id_filter = (request.query_params.get("target_id") or "").strip()
+    if target_id_filter:
+        qs = qs.filter(target_id__icontains=target_id_filter[:64])
+        applied_filters["target_id"] = target_id_filter[:64]
+
+    start_dt = _parse_audit_datetime_param(
+        request.query_params.get("start_date"),
+        field_name="start_date",
+        end_of_day=False,
+    )
+    end_dt = _parse_audit_datetime_param(
+        request.query_params.get("end_date"),
+        field_name="end_date",
+        end_of_day=True,
+    )
+    if start_dt is not None and end_dt is not None and start_dt > end_dt:
+        raise ValidationError(
+            {"end_date": ["end_date must be greater than or equal to start_date."]}
+        )
+    if start_dt is not None:
+        qs = qs.filter(created_at__gte=start_dt)
+        applied_filters["start_date"] = start_dt.isoformat()
+    if end_dt is not None:
+        qs = qs.filter(created_at__lte=end_dt)
+        applied_filters["end_date"] = end_dt.isoformat()
+
+    search_filter = (request.query_params.get("search") or "").strip()[:128]
+    if search_filter:
+        qs = qs.filter(
+            Q(action__icontains=search_filter)
+            | Q(target_type__icontains=search_filter)
+            | Q(target_id__icontains=search_filter)
+            | Q(correlation_id__icontains=search_filter)
+            | Q(actor__email__icontains=search_filter)
+        )
+        applied_filters["search"] = search_filter
+
+    raw_ordering = (request.query_params.get("ordering") or "-created_at").strip()
+    order_field = _AUDIT_ALLOWED_ORDERINGS.get(raw_ordering)
+    if order_field is None:
+        raise ValidationError(
+            {
+                "ordering": [
+                    "Unsupported ordering. Allowed values: -created_at, created_at, action, -action, outcome, -outcome."
+                ]
+            }
+        )
+    applied_filters["ordering"] = raw_ordering
+    return qs.order_by(order_field, "-id"), applied_filters
+
+
+_AUDIT_LOG_QUERY_PARAMETERS = [
+    OpenApiParameter(
+        name="outcome",
+        type=str,
+        required=False,
+        description="Optional audit outcome filter ('success' or 'denied').",
+    ),
+    OpenApiParameter(
+        name="action",
+        type=str,
+        required=False,
+        description="Optional case-insensitive action prefix/substring filter.",
+    ),
+    OpenApiParameter(
+        name="actor",
+        type=str,
+        required=False,
+        description="Optional actor UUID or case-insensitive actor email substring filter.",
+    ),
+    OpenApiParameter(
+        name="target_type",
+        type=str,
+        required=False,
+        description="Optional case-insensitive target_type filter.",
+    ),
+    OpenApiParameter(
+        name="target_id",
+        type=str,
+        required=False,
+        description="Optional case-insensitive target_id substring filter.",
+    ),
+    OpenApiParameter(
+        name="start_date",
+        type=str,
+        required=False,
+        description="Optional inclusive ISO-8601 date or datetime lower bound.",
+    ),
+    OpenApiParameter(
+        name="end_date",
+        type=str,
+        required=False,
+        description="Optional inclusive ISO-8601 date or datetime upper bound.",
+    ),
+    OpenApiParameter(
+        name="search",
+        type=str,
+        required=False,
+        description="Search across action, target_type, target_id, correlation_id, and actor email.",
+    ),
+    OpenApiParameter(
+        name="ordering",
+        type=str,
+        required=False,
+        description="Allowlisted sort field: -created_at, created_at, action, -action, outcome, -outcome.",
+    ),
+]
+
+
 class AuthorizationAuditLogListView(APIView):
     """List authorization audit events strictly for the resolved organization."""
 
@@ -563,17 +760,18 @@ class AuthorizationAuditLogListView(APIView):
         tags=["RBAC"],
         summary="List organization authorization audit logs",
         parameters=[
+            *_AUDIT_LOG_QUERY_PARAMETERS,
             OpenApiParameter(
-                name="outcome",
-                type=str,
+                name="page",
+                type=int,
                 required=False,
-                description="Optional audit outcome filter ('success' or 'denied').",
+                description="1-based page number.",
             ),
             OpenApiParameter(
-                name="action",
-                type=str,
+                name="page_size",
+                type=int,
                 required=False,
-                description="Optional case-insensitive action prefix/substring filter.",
+                description="Page size (default 25, max 100).",
             ),
         ],
         responses={200: AuthorizationAuditLogSerializer(many=True)},
@@ -584,23 +782,120 @@ class AuthorizationAuditLogListView(APIView):
             slug=slug,
             permission_code="audit.view",
         )
-        qs = AuthorizationAuditLog.objects.filter(organization=org)
-        outcome_filter = (request.query_params.get("outcome") or "").strip().lower()
-        if outcome_filter:
-            if outcome_filter not in AuthorizationAuditLog.Outcome.values:
-                raise ValidationError(
-                    {"outcome": ["Unsupported audit outcome. Must be 'success' or 'denied'."]}
-                )
-            qs = qs.filter(outcome=outcome_filter)
-        action_filter = (request.query_params.get("action") or "").strip()
-        if action_filter:
-            qs = qs.filter(action__icontains=action_filter[:64])
+        qs, _ = _build_filtered_audit_log_queryset(request, org)
 
-        logs = qs.order_by("-created_at")[:100]
-        return Response(
-            {"results": AuthorizationAuditLogSerializer(logs, many=True).data},
-            status=status.HTTP_200_OK,
+        paginator = StandardResultsSetPagination()
+        page = paginator.paginate_queryset(qs, request, view=self)
+        serializer = AuthorizationAuditLogSerializer(
+            page if page is not None else qs,
+            many=True,
         )
+        if page is not None:
+            return paginator.get_paginated_response(serializer.data)
+        return Response({"results": serializer.data}, status=status.HTTP_200_OK)
+
+
+class AuthorizationAuditLogExportView(APIView):
+    """Export filtered organization authorization audit logs as formula-safe CSV or JSON."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["RBAC"],
+        summary="Export organization authorization audit logs",
+        parameters=[
+            OpenApiParameter(
+                name="export_format",
+                type=str,
+                required=False,
+                description="Export format: 'csv' (default) or 'json'.",
+            ),
+            *_AUDIT_LOG_QUERY_PARAMETERS,
+        ],
+        responses={200: OpenApiResponse(description="CSV or JSON audit log export.")},
+    )
+    def get(self, request: Request, slug: str) -> HttpResponse | Response:
+        org, membership = resolve_organization_permission(
+            user=request.user,
+            slug=slug,
+            permission_code="audit.view",
+        )
+        export_format = (request.query_params.get("export_format") or "csv").strip().lower()
+        if export_format not in {"csv", "json"}:
+            raise ValidationError(
+                {"export_format": ["Unsupported export_format. Choose 'csv' or 'json'."]}
+            )
+
+        qs, applied_filters = _build_filtered_audit_log_queryset(request, org)
+        rows = list(qs[:MAX_AUDIT_EXPORT_ROWS])
+        serialized = AuthorizationAuditLogSerializer(rows, many=True).data
+
+        record_authorization_audit(
+            organization=org,
+            actor=request.user,
+            action="audit.exported",
+            target_type="organization",
+            target_id=org.id,
+            correlation_id=_get_correlation_id(request),
+            metadata={
+                "export_format": export_format,
+                "exported_count": len(serialized),
+                "max_rows": MAX_AUDIT_EXPORT_ROWS,
+                "filters": applied_filters,
+                "actor_membership_id": str(membership.id),
+            },
+        )
+
+        if export_format == "json":
+            return Response(
+                {
+                    "organization_slug": org.slug,
+                    "exported_at": timezone.now().isoformat(),
+                    "max_rows": MAX_AUDIT_EXPORT_ROWS,
+                    "count": len(serialized),
+                    "filters": applied_filters,
+                    "results": serialized,
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        output = io.StringIO()
+        writer = csv.writer(output)
+        writer.writerow(
+            [
+                "id",
+                "created_at",
+                "outcome",
+                "action",
+                "actor_id",
+                "actor_email",
+                "target_type",
+                "target_id",
+                "correlation_id",
+                "metadata_json",
+            ]
+        )
+        for item in serialized:
+            writer.writerow(
+                [
+                    _csv_safe(item.get("id")),
+                    _csv_safe(item.get("created_at")),
+                    _csv_safe(item.get("outcome")),
+                    _csv_safe(item.get("action")),
+                    _csv_safe(item.get("actor") or ""),
+                    _csv_safe(item.get("actor_email") or ""),
+                    _csv_safe(item.get("target_type")),
+                    _csv_safe(item.get("target_id")),
+                    _csv_safe(item.get("correlation_id") or ""),
+                    _csv_safe(
+                        json.dumps(item.get("metadata") or {}, sort_keys=True, separators=(",", ":"))
+                    ),
+                ]
+            )
+
+        response = HttpResponse(output.getvalue(), content_type="text/csv; charset=utf-8")
+        response["Content-Disposition"] = f'attachment; filename="{org.slug}-audit-logs.csv"'
+        return response
 
 
 def _load_service_grant(grant_id: uuid.UUID) -> ServiceAccessGrant:

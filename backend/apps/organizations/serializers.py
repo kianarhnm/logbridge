@@ -295,3 +295,210 @@ class OrganizationUsageSummarySerializer(serializers.Serializer):
     collaboration_and_knowledge = OrganizationUsageCollaborationSerializer()
     governance_and_audit = OrganizationUsageGovernanceAuditSerializer()
 
+
+class OperationsOverallHealthSerializer(serializers.Serializer):
+    status = serializers.CharField()
+    total_services = serializers.IntegerField()
+    archived_services = serializers.IntegerField()
+    healthy_services = serializers.IntegerField()
+    warning_services = serializers.IntegerField()
+    degraded_services = serializers.IntegerField()
+    maintenance_services = serializers.IntegerField()
+    unknown_services = serializers.IntegerField()
+    critical_services_total = serializers.IntegerField()
+    critical_services_degraded = serializers.IntegerField()
+
+
+class OperationsAlertSummaryItemSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    title = serializers.CharField()
+    severity = serializers.CharField()
+    status = serializers.CharField()
+    service_id = serializers.UUIDField()
+    service_name = serializers.CharField()
+    service_slug = serializers.CharField()
+    environment_id = serializers.UUIDField(allow_null=True)
+    environment_slug = serializers.CharField(allow_null=True)
+    occurrence_count = serializers.IntegerField()
+    linked_incident_id = serializers.UUIDField(allow_null=True)
+    linked_incident_title = serializers.CharField(allow_null=True)
+    first_detected_at = serializers.DateTimeField()
+    last_detected_at = serializers.DateTimeField()
+
+
+class OperationsAlertsSummarySerializer(serializers.Serializer):
+    total_active = serializers.IntegerField()
+    active_unacknowledged = serializers.IntegerField()
+    acknowledged = serializers.IntegerField()
+    critical_active = serializers.IntegerField()
+    resolved_in_window = serializers.IntegerField()
+    recent_active = OperationsAlertSummaryItemSerializer(many=True)
+
+
+class OperationsIncidentSummaryItemSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    title = serializers.CharField()
+    severity = serializers.CharField()
+    priority = serializers.CharField()
+    status = serializers.CharField()
+    postmortem_status = serializers.CharField(allow_null=True)
+    service_id = serializers.UUIDField()
+    service_name = serializers.CharField()
+    service_slug = serializers.CharField()
+    environment_id = serializers.UUIDField(allow_null=True)
+    environment_slug = serializers.CharField(allow_null=True)
+    occurrence_count = serializers.IntegerField()
+    first_detected_at = serializers.DateTimeField()
+    last_alert_at = serializers.DateTimeField(allow_null=True)
+    updated_at = serializers.DateTimeField()
+
+
+class OperationsIncidentTrendBucketSerializer(serializers.Serializer):
+    bucket_start = serializers.DateTimeField()
+    bucket_end = serializers.DateTimeField()
+    label = serializers.CharField()
+    created_count = serializers.IntegerField()
+    resolved_count = serializers.IntegerField()
+
+
+class OperationsIncidentAffectedServiceSummarySerializer(serializers.Serializer):
+    service_id = serializers.UUIDField()
+    service_name = serializers.CharField()
+    service_slug = serializers.CharField()
+    active_incidents_count = serializers.IntegerField()
+    impacted_incidents_count = serializers.IntegerField()
+    critical_incidents_count = serializers.IntegerField()
+
+
+class OperationsPostmortemSummarySerializer(serializers.Serializer):
+    total_reviews = serializers.IntegerField()
+    draft = serializers.IntegerField()
+    in_review = serializers.IntegerField()
+    published = serializers.IntegerField()
+
+
+class OperationsIncidentsSummarySerializer(serializers.Serializer):
+    total_active = serializers.IntegerField()
+    open = serializers.IntegerField()
+    acknowledged = serializers.IntegerField()
+    investigating = serializers.IntegerField()
+    unacknowledged_incidents = serializers.IntegerField()
+    critical_open = serializers.IntegerField()
+    resolved_or_closed_in_window = serializers.IntegerField()
+    mtta_minutes = serializers.FloatField(allow_null=True)
+    mtta_sample_count = serializers.IntegerField()
+    mttr_minutes = serializers.FloatField(allow_null=True)
+    mttr_sample_count = serializers.IntegerField()
+    severity_distribution = serializers.DictField(child=serializers.IntegerField())
+    window_severity_distribution = serializers.DictField(child=serializers.IntegerField())
+    trends = OperationsIncidentTrendBucketSerializer(many=True)
+    affected_services_summary = OperationsIncidentAffectedServiceSummarySerializer(many=True)
+    postmortem_summary = OperationsPostmortemSummarySerializer()
+    recent_active = OperationsIncidentSummaryItemSerializer(many=True)
+
+
+class OperationsTelemetrySummarySerializer(serializers.Serializer):
+    log_events_count = serializers.IntegerField()
+    error_log_events_count = serializers.IntegerField()
+    error_rate_pct = serializers.FloatField(allow_null=True)
+    metric_points_count = serializers.IntegerField()
+    latency_avg_ms = serializers.FloatField(allow_null=True)
+    latency_p95_ms = serializers.FloatField(allow_null=True)
+    latency_sample_count = serializers.IntegerField()
+    latency_source = serializers.CharField()
+
+
+class OperationsSloSummarySerializer(serializers.Serializer):
+    availability_pct = serializers.FloatField(allow_null=True)
+    availability_source = serializers.CharField()
+    total_active = serializers.IntegerField()
+    healthy = serializers.IntegerField()
+    warning = serializers.IntegerField()
+    breaching = serializers.IntegerField()
+    no_data = serializers.IntegerField()
+
+
+class OperationsDependencyEdgeSummarySerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    source_service_id = serializers.UUIDField()
+    source_service_name = serializers.CharField()
+    source_service_slug = serializers.CharField()
+    source_health_status = serializers.CharField()
+    target_service_id = serializers.UUIDField()
+    target_service_name = serializers.CharField()
+    target_service_slug = serializers.CharField()
+    target_health_status = serializers.CharField()
+    dependency_type = serializers.CharField()
+    protocol = serializers.CharField()
+    is_impacted = serializers.BooleanField()
+
+
+class OperationsDependenciesSummarySerializer(serializers.Serializer):
+    total_active = serializers.IntegerField()
+    healthy_edges = serializers.IntegerField()
+    impacted_edges = serializers.IntegerField()
+    edges = OperationsDependencyEdgeSummarySerializer(many=True)
+
+
+class OperationsServiceHealthItemSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    name = serializers.CharField()
+    slug = serializers.CharField()
+    service_type = serializers.CharField()
+    criticality = serializers.CharField()
+    lifecycle_status = serializers.CharField()
+    owner_team_name = serializers.CharField(allow_null=True)
+    health_status = serializers.CharField()
+    has_monitoring_data = serializers.BooleanField()
+    health_reasons = serializers.ListField(child=serializers.CharField())
+    active_incidents_count = serializers.IntegerField()
+    active_alerts_count = serializers.IntegerField()
+    slo_count = serializers.IntegerField()
+    breaching_slo_count = serializers.IntegerField()
+    error_rate_pct = serializers.FloatField(allow_null=True)
+    log_events_window = serializers.IntegerField()
+
+
+class OperationsRecentEventSerializer(serializers.Serializer):
+    id = serializers.CharField()
+    source = serializers.CharField()
+    event_type = serializers.CharField()
+    severity = serializers.CharField()
+    summary = serializers.CharField()
+    service_id = serializers.UUIDField()
+    service_name = serializers.CharField()
+    service_slug = serializers.CharField()
+    environment_slug = serializers.CharField(allow_null=True)
+    related_incident_id = serializers.UUIDField(allow_null=True)
+    related_alert_id = serializers.UUIDField(allow_null=True)
+    occurred_at = serializers.DateTimeField()
+
+
+class OperationsPermissionsSerializer(serializers.Serializer):
+    software_module_active = serializers.BooleanField()
+    services_visible = serializers.BooleanField()
+    alerts_visible = serializers.BooleanField()
+    incidents_visible = serializers.BooleanField()
+    telemetry_logs_visible = serializers.BooleanField()
+    telemetry_metrics_visible = serializers.BooleanField()
+    slos_visible = serializers.BooleanField()
+    dependencies_visible = serializers.BooleanField()
+
+
+class OrganizationOperationsOverviewSerializer(serializers.Serializer):
+    generated_at = serializers.DateTimeField()
+    range = serializers.CharField()
+    window_start = serializers.DateTimeField()
+    window_end = serializers.DateTimeField()
+    organization = OrganizationUsageHeaderSerializer()
+    overall_health = OperationsOverallHealthSerializer()
+    alerts = OperationsAlertsSummarySerializer()
+    incidents = OperationsIncidentsSummarySerializer()
+    telemetry = OperationsTelemetrySummarySerializer()
+    slos = OperationsSloSummarySerializer()
+    dependencies = OperationsDependenciesSummarySerializer()
+    services = OperationsServiceHealthItemSerializer(many=True)
+    recent_events = OperationsRecentEventSerializer(many=True)
+    permissions = OperationsPermissionsSerializer()
+
+

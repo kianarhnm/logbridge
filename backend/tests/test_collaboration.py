@@ -1200,28 +1200,77 @@ def test_evidence_sharing_validation_sanitization_and_access_controls() -> None:
         )
         assert resp.status_code == 404
 
-    # 4. Expired and revoked access grants immediately block expert evidence access (403)
-    grant = CollaborationAccessGrant.objects.get(collaboration_request_id=collab_id)
-    expired_ref = timezone.now()
-    CollaborationAccessGrant.objects.filter(pk=grant.pk).update(
-        starts_at=expired_ref - timedelta(hours=2),
-        expires_at=expired_ref - timedelta(minutes=5),
+    # 4. Active grant revocation (200) and expired grant protection both immediately block expert access (403)
+    revoke_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/revoke-access/",
+        {"reason": "Evidence check revocation"},
+        format="json",
     )
+    assert revoke_resp.status_code == 200
     assert (
         expert_client.get(f"/api/v1/expert/collaborations/{collab_id}/evidence/").status_code
         == 403
     )
+    # Repeating revoke on an already-revoked grant fails closed with 409 Conflict
     assert (
         owner_client.post(
             f"/api/v1/organizations/{org.slug}/collaborations/{collab_id}/revoke-access/",
-            {"reason": "Evidence check revocation"},
+            {"reason": "Repeat revocation"},
+            format="json",
+        ).status_code
+        == 409
+    )
+
+    # Separate collaboration on a second incident verifies expired grant behavior independently
+    exp_inc = create_incident(
+        organization=org,
+        actor=ctx["owner"],
+        service_id=ctx["service"].id,
+        environment_id=ctx["staging"].id,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Secondary staging incident for expiry check",
+        description="Verify expired grant blocks expert evidence access and cannot be revoked twice.",
+        severity=LogEvent.Severity.ERROR,
+    )
+    exp_collab_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/collaborations/",
+        {
+            "incident_id": str(exp_inc.id),
+            "title": "Expiry access check",
+            "problem_description": "Verify expired access grant blocks expert evidence.",
+            "required_skill_slugs": ["postgresql"],
+            "selected_expert_id": expert_id,
+            "send_invite": True,
+        },
+        format="json",
+    )
+    assert exp_collab_resp.status_code == 201
+    exp_collab_id = exp_collab_resp.data["collaboration"]["id"]
+    assert (
+        expert_client.post(
+            f"/api/v1/expert/collaborations/{exp_collab_id}/accept/",
+            {},
             format="json",
         ).status_code
         == 200
     )
+    exp_grant = CollaborationAccessGrant.objects.get(collaboration_request_id=exp_collab_id)
+    expired_ref = timezone.now()
+    CollaborationAccessGrant.objects.filter(pk=exp_grant.pk).update(
+        starts_at=expired_ref - timedelta(hours=2),
+        expires_at=expired_ref - timedelta(minutes=5),
+    )
     assert (
-        expert_client.get(f"/api/v1/expert/collaborations/{collab_id}/evidence/").status_code
+        expert_client.get(f"/api/v1/expert/collaborations/{exp_collab_id}/evidence/").status_code
         == 403
+    )
+    assert (
+        owner_client.post(
+            f"/api/v1/organizations/{org.slug}/collaborations/{exp_collab_id}/revoke-access/",
+            {"reason": "Revoke after expiry"},
+            format="json",
+        ).status_code
+        == 409
     )
 
 
@@ -1231,6 +1280,7 @@ def test_collaboration_access_grant_lifecycle_constraints_and_boundaries() -> No
     ctx = _setup_northstar_stack(prefix="grlife")
     org = ctx["org"]
     owner = ctx["owner"]
+    owner_membership = OrganizationMembership.objects.get(organization=org, user=owner)
     owner_client = ctx["owner_client"]
     staging_inc = ctx["staging_incident"]
 
@@ -1330,7 +1380,7 @@ def test_collaboration_access_grant_lifecycle_constraints_and_boundaries() -> No
         organization=org,
         actor=owner,
         service_id=ctx["service"].id,
-        environment_id=ctx["staging_env"].id,
+        environment_id=ctx["staging"].id,
         monitoring_module=CanonicalModule.SOFTWARE,
         title="Concurrent grant sweep incident",
         description="Verify concurrent expiry sweep and revocation behavior.",
@@ -1342,7 +1392,7 @@ def test_collaboration_access_grant_lifecycle_constraints_and_boundaries() -> No
         title="Concurrent grant expiry check",
         problem_description="Test concurrent grant sweep.",
         requested_by=owner,
-        requested_by_membership=ctx["owner_membership"],
+        requested_by_membership=owner_membership,
         selected_expert=grant.expert,
         is_open_marketplace=False,
         status=CollaborationRequest.Status.ACTIVE,
@@ -1354,7 +1404,7 @@ def test_collaboration_access_grant_lifecycle_constraints_and_boundaries() -> No
         expert=grant.expert,
         incident=conc_inc,
         approved_by=owner,
-        approved_by_membership=ctx["owner_membership"],
+        approved_by_membership=owner_membership,
         starts_at=past_ref - timedelta(hours=3),
         expires_at=past_ref - timedelta(minutes=1),
         status=CollaborationAccessGrant.Status.ACTIVE,
@@ -1383,7 +1433,7 @@ def test_collaboration_access_grant_lifecycle_constraints_and_boundaries() -> No
         organization=org,
         actor=owner,
         service_id=ctx["service"].id,
-        environment_id=ctx["staging_env"].id,
+        environment_id=ctx["staging"].id,
         monitoring_module=CanonicalModule.SOFTWARE,
         title="Revoked grant protection incident",
         description="Verify revoked grants stay revoked after expiry cutoff.",
@@ -1395,7 +1445,7 @@ def test_collaboration_access_grant_lifecycle_constraints_and_boundaries() -> No
         title="Revoked grant protection check",
         problem_description="Test revoked grant immutability across sweeps.",
         requested_by=owner,
-        requested_by_membership=ctx["owner_membership"],
+        requested_by_membership=owner_membership,
         selected_expert=grant.expert,
         is_open_marketplace=False,
         status=CollaborationRequest.Status.ACTIVE,
@@ -1406,12 +1456,12 @@ def test_collaboration_access_grant_lifecycle_constraints_and_boundaries() -> No
         expert=grant.expert,
         incident=rev_inc,
         approved_by=owner,
-        approved_by_membership=ctx["owner_membership"],
+        approved_by_membership=owner_membership,
         starts_at=past_ref - timedelta(hours=4),
         expires_at=past_ref - timedelta(minutes=5),
         revoked_at=past_ref - timedelta(hours=1),
         revoked_by=owner,
-        revoked_by_membership=ctx["owner_membership"],
+        revoked_by_membership=owner_membership,
         revocation_reason="Revoked before expiry",
         status=CollaborationAccessGrant.Status.REVOKED,
     )
@@ -1425,7 +1475,7 @@ def test_collaboration_access_grant_lifecycle_constraints_and_boundaries() -> No
         organization=org,
         actor=owner,
         service_id=ctx["service"].id,
-        environment_id=ctx["staging_env"].id,
+        environment_id=ctx["staging"].id,
         monitoring_module=CanonicalModule.SOFTWARE,
         title="Proposal duration validation incident",
         description="Verify grant duration boundary checks.",
@@ -1437,7 +1487,7 @@ def test_collaboration_access_grant_lifecycle_constraints_and_boundaries() -> No
         title="Proposal duration validation",
         problem_description="Validate grant_duration_hours bounds.",
         requested_by=owner,
-        requested_by_membership=ctx["owner_membership"],
+        requested_by_membership=owner_membership,
         is_open_marketplace=True,
         status=CollaborationRequest.Status.REQUESTED,
     )
@@ -1445,7 +1495,8 @@ def test_collaboration_access_grant_lifecycle_constraints_and_boundaries() -> No
         organization=org,
         collaboration_request=prop_collab,
         expert=grant.expert,
-        proposal_summary="Investigate DB pool saturation.",
+        cover_note="Investigate DB pool saturation.",
+        proposed_approach="Inspect connection pool saturation metrics and statement timeouts.",
         status=CollaborationProposal.Status.SUBMITTED,
     )
     for bad_hours in (True, 0, -4, 9999):

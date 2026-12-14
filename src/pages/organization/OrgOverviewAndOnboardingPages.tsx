@@ -9,7 +9,6 @@ import { useUiPreferences } from '../../context/UiPreferencesContext';
 import { useAuthSession } from '../../context/AuthSessionContext';
 import { usePlatformStore } from '../../context/PlatformStoreContext';
 import { useResolvedOrg } from '../../hooks/useResolvedWorkspace';
-import { listIncidents, type IncidentDto } from '../../services/incidentApiService';
 import {
   createOpenTelemetryIntegration,
   listOrganizationServices,
@@ -27,21 +26,11 @@ import {
   createEnvironment,
   createService,
   listAlertRules,
-  listAlerts,
   listOrgMonitoringModules,
   OperationsApiError,
-  type AlertDto,
   type AlertRuleDto,
   type CanonicalModuleStatusDto,
 } from '../../services/operationsApiService';
-import {
-  listOrganizationCollaborations,
-  type CollaborationRequestOrgDto,
-} from '../../services/collaborationApiService';
-import {
-  getOrganizationAnalyticsOverview,
-  type AnalyticsOverviewDto,
-} from '../../services/analyticsApiService';
 import {
   createDepartment,
   createTeam,
@@ -54,6 +43,7 @@ import {
   type TeamDto,
 } from '../../services/governanceApiService';
 import { DataModeToggle, LiveBackendErrorGate } from '../../components/common/LiveBackendControls';
+import { LiveUnifiedOperationsDashboard } from '../../components/operations/LiveUnifiedOperationsDashboard';
 import { CANONICAL_MODULES, getModuleMeta } from '../../demo/modulesMeta';
 import { PageHeader } from '../../components/ui/PageHeader';
 import { StatusBadge, toneFromSeverity } from '../../components/ui/StatusBadge';
@@ -77,6 +67,7 @@ export const OrgOverviewPage: React.FC = () => {
   const { lang, t } = useUiPreferences();
   const { canEnterModule, apiBearerToken } = useAuthSession();
   const {
+    organizations,
     services,
     incidents,
     alerts,
@@ -88,126 +79,26 @@ export const OrgOverviewPage: React.FC = () => {
   const navigate = useNavigate();
 
   const { org, isDemoOrg } = useResolvedOrg(orgSlug);
-  const base = `/org/${org.slug}`;
+  const effectiveOrgSlug = orgSlug || org.slug;
+  const base = `/org/${effectiveOrgSlug}`;
+  const matchesKnownDemoOrg = Boolean(orgSlug && organizations.some((o) => o.slug === orgSlug));
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    !matchesKnownDemoOrg || !isDemoOrg || apiBearerToken.trim() ? 'api' : 'demo'
+  );
 
-  const [liveIncidents, setLiveIncidents] = useState<IncidentDto[]>([]);
-  const [liveServices, setLiveServices] = useState<ApiServiceSummary[]>([]);
-  const [liveIntegrations, setLiveIntegrations] = useState<ServiceIntegrationDto[]>([]);
-  const [liveAlerts, setLiveAlerts] = useState<AlertDto[]>([]);
-  const [liveCollabs, setLiveCollabs] = useState<CollaborationRequestOrgDto[]>([]);
-  const [liveAnalytics, setLiveAnalytics] = useState<AnalyticsOverviewDto | null>(null);
-  const [liveLoading, setLiveLoading] = useState<boolean>(!isDemoOrg);
-  const [liveErrorStatus, setLiveErrorStatus] = useState<number | null>(null);
-  const [liveError, setLiveError] = useState<string | null>(null);
-  const [liveReloadSeq, setLiveReloadSeq] = useState<number>(0);
-
-  useEffect(() => {
-    if (isDemoOrg) return;
-    let cancelled = false;
-    setLiveLoading(true);
-    setLiveErrorStatus(null);
-    setLiveError(null);
-    const opts = { bearerToken: apiBearerToken.trim() || undefined };
-    const ignoreForbidden = <T,>(fallback: T) => (err: unknown): T => {
-      const status =
-        typeof err === 'object' &&
-        err !== null &&
-        'status' in err &&
-        typeof (err as { status: unknown }).status === 'number'
-          ? (err as { status: number }).status
-          : null;
-      if (status === 401) throw err;
-      if (status === 403) return fallback;
-      throw err;
-    };
-    const ignoreOptionalWidgetError = <T,>(fallback: T) => (err: unknown): T => {
-      const status =
-        typeof err === 'object' &&
-        err !== null &&
-        'status' in err &&
-        typeof (err as { status: unknown }).status === 'number'
-          ? (err as { status: number }).status
-          : null;
-      if (status === 401) throw err;
-      return fallback;
-    };
-
-    Promise.all([
-      listIncidents(org.slug, { page_size: 10 }, opts).catch(
-        ignoreForbidden({ count: 0, next: null, previous: null, results: [] })
-      ),
-      listOrganizationServices(org.slug, opts).catch(ignoreForbidden<ApiServiceSummary[]>([])),
-      listServiceIntegrations(org.slug, {}, opts).catch(
-        ignoreForbidden<ServiceIntegrationDto[]>([])
-      ),
-      listAlerts(org.slug, {}, opts).catch(ignoreOptionalWidgetError<AlertDto[]>([])),
-      listOrganizationCollaborations(org.slug, {}, opts).catch(
-        ignoreOptionalWidgetError<CollaborationRequestOrgDto[]>([])
-      ),
-      getOrganizationAnalyticsOverview(org.slug, { range: '30d' }, opts).catch(
-        ignoreOptionalWidgetError<AnalyticsOverviewDto | null>(null)
-      ),
-    ])
-      .then(([incRes, svcRes, intRes, alertRes, collabRes, analyticsRes]) => {
-        if (cancelled) return;
-        setLiveIncidents(incRes.results);
-        setLiveServices(svcRes);
-        setLiveIntegrations(intRes);
-        setLiveAlerts(alertRes);
-        setLiveCollabs(collabRes);
-        setLiveAnalytics(analyticsRes);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          const status =
-            typeof err === 'object' &&
-            err !== null &&
-            'status' in err &&
-            typeof (err as { status: unknown }).status === 'number'
-              ? (err as { status: number }).status
-              : null;
-          setLiveErrorStatus(status);
-          setLiveError(err instanceof Error ? err.message : String(err));
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLiveLoading(false);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [isDemoOrg, org.slug, apiBearerToken, liveReloadSeq]);
-
-  if (!isDemoOrg) {
-    const activeLiveIncidents = liveIncidents.filter(
-      (i) => i.status !== 'resolved' && i.status !== 'closed'
-    );
-    const criticalLiveIncidents = activeLiveIncidents.filter((i) => i.severity === 'critical');
-    const openLiveAlerts = liveAlerts.filter((a) => a.status === 'open' || a.status === 'reopened');
-    const activeLiveCollabs = liveCollabs.filter(
-      (c) => !['completed', 'cancelled', 'rejected', 'expired'].includes(c.status)
-    );
-    const mttrLabel =
-      liveAnalytics?.summary?.mttr_seconds != null
-        ? liveAnalytics.summary.mttr_seconds >= 3600
-          ? `${(liveAnalytics.summary.mttr_seconds / 3600).toFixed(1)}h`
-          : `${Math.round(liveAnalytics.summary.mttr_seconds / 60)}m`
-        : '—';
-
+  if (dataSourceMode === 'api') {
     return (
       <div className="space-y-6">
         <PageHeader
-          eyebrow={`${org.industry[lang]} · LIVE BACKEND`}
+          eyebrow={`${org.industry[lang]} · UNIFIED OPERATIONS`}
           title={org.name[lang]}
           subtitle={t(
-            'نمای کلی زنده سازمان متصل به API بکند: رخدادهای فعال، هشدارها، همکاری متخصصان و شاخص‌های تحلیلی.',
-            'Live Backend operational overview: active incidents, open alerts, collaborations, and resolution analytics.'
+            'نمای یکپارچه عملیات زنده بکند: سلامت سرویس‌ها، نرخ خطا و تاخیر، هشدارها، رخدادها، SLOها و وابستگی‌ها.',
+            'Unified live operations dashboard: service health, error rate & latency, active alerts, incidents, SLO availability, and dependencies.'
           )}
           actions={
             <div className="flex flex-wrap items-center gap-2">
+              <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
               <Link
                 to={`${base}/onboarding`}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs font-bold"
@@ -225,122 +116,10 @@ export const OrgOverviewPage: React.FC = () => {
           }
         />
 
-        {liveError && (
-          <LiveBackendErrorGate
-            errorStatus={liveErrorStatus}
-            errorMessage={liveError}
-            onAuthenticated={() => setLiveReloadSeq((n) => n + 1)}
-            onRetry={() => setLiveReloadSeq((n) => n + 1)}
-          />
-        )}
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <Link
-            to={`${base}/incidents`}
-            className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] hover:border-emerald-500 transition space-y-1.5"
-          >
-            <span className="text-[11px] font-semibold text-[var(--text-secondary)] block">
-              {t('رخدادهای فعال بکند', 'Live Active Incidents')}
-            </span>
-            <div className="flex items-baseline justify-between gap-2">
-              <span className="text-2xl font-mono font-extrabold tabular-nums text-emerald-600">
-                {liveLoading ? '...' : activeLiveIncidents.length}
-              </span>
-              <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
-                {criticalLiveIncidents.length} {t('بحرانی', 'critical')}
-              </span>
-            </div>
-          </Link>
-
-          <Link
-            to={`${base}/alerts`}
-            className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] hover:border-emerald-500 transition space-y-1.5"
-          >
-            <span className="text-[11px] font-semibold text-[var(--text-secondary)] block">
-              {t('هشدارهای باز', 'Open Live Alerts')}
-            </span>
-            <div className="flex items-baseline justify-between gap-2">
-              <span className="text-2xl font-mono font-extrabold tabular-nums">
-                {liveLoading ? '...' : openLiveAlerts.length}
-              </span>
-              <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
-                {liveAlerts.length} {t('کل هشدارها', 'total')}
-              </span>
-            </div>
-          </Link>
-
-          <Link
-            to={`${base}/analytics`}
-            className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] hover:border-emerald-500 transition space-y-1.5"
-          >
-            <span className="text-[11px] font-semibold text-[var(--text-secondary)] block">
-              {t('نرخ حل و MTTR (۳۰ روز)', 'Resolution & MTTR (30d)')}
-            </span>
-            <div className="flex items-baseline justify-between gap-2">
-              <span className="text-2xl font-mono font-extrabold tabular-nums">
-                {liveLoading
-                  ? '...'
-                  : liveAnalytics
-                  ? `${Math.round(liveAnalytics.summary.resolution_rate_pct)}%`
-                  : '—'}
-              </span>
-              <span className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">
-                MTTR {mttrLabel}
-              </span>
-            </div>
-          </Link>
-
-          <Link
-            to={`${base}/expert-requests`}
-            className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] hover:border-emerald-500 transition space-y-1.5"
-          >
-            <span className="text-[11px] font-semibold text-[var(--text-secondary)] block">
-              {t('همکاری متخصص و سرویس‌ها', 'Collaborations & Services')}
-            </span>
-            <div className="flex items-baseline justify-between gap-2">
-              <span className="text-2xl font-mono font-extrabold tabular-nums">
-                {liveLoading ? '...' : activeLiveCollabs.length}
-              </span>
-              <span className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">
-                {liveServices.length} svc · {liveIntegrations.length} OTel
-              </span>
-            </div>
-          </Link>
-        </div>
-
-        <div className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-extrabold">{t('آخرین رخدادهای زنده بکند', 'Recent Live Incidents')}</h2>
-            <Link to={`${base}/incidents`} className="text-xs font-bold text-emerald-600 dark:text-emerald-400 hover:underline">
-              {t('مدیریت رخدادها →', 'Open Incidents →')}
-            </Link>
-          </div>
-          {liveLoading ? (
-            <p className="text-xs text-[var(--text-muted)]">{t('در حال بارگذاری...', 'Loading live telemetry summary...')}</p>
-          ) : liveIncidents.length === 0 ? (
-            <p className="text-xs text-[var(--text-muted)]">
-              {t('هنوز رخدادی در بکند برای این سازمان ثبت نشده است.', 'No live incidents recorded for this organization yet.')}
-            </p>
-          ) : (
-            <div className="space-y-2">
-              {liveIncidents.slice(0, 5).map((inc) => (
-                <Link
-                  key={inc.id}
-                  to={`${base}/incidents/${inc.id}`}
-                  className="block p-3.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-emerald-500 transition"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-extrabold">{inc.title}</span>
-                    <StatusBadge label={inc.status.toUpperCase()} tone={toneFromSeverity(inc.severity)} />
-                  </div>
-                  <p className="text-[11px] text-[var(--text-secondary)] mt-1">
-                    {inc.service_name} · {inc.monitoring_module} · {inc.severity.toUpperCase()}
-                  </p>
-                </Link>
-              ))}
-            </div>
-          )}
-        </div>
+        <LiveUnifiedOperationsDashboard
+          orgSlug={effectiveOrgSlug}
+          onSwitchToDemo={() => setDataSourceMode('demo')}
+        />
       </div>
     );
   }
@@ -383,22 +162,34 @@ export const OrgOverviewPage: React.FC = () => {
   return (
     <div className="space-y-6">
       <PageHeader
-        eyebrow={org.industry[lang]}
+        eyebrow={`${org.industry[lang]} · DEMO SANDBOX`}
         title={org.name[lang]}
         subtitle={t(
-          'مرکز فرماندهی عملیات: رخدادهای فعال، سرویس‌های نیازمند توجه، موارد منتظر تایید و اقدام‌های فوری.',
-          'Operational command view: active incidents, services needing attention, pending approvals, and immediate next actions.'
+          'مرکز فرماندهی عملیات (حالت دموی تعاملی): رخدادهای فعال، سرویس‌های نیازمند توجه و اقدام‌های فوری.',
+          'Operational command view (Demo Sandbox): active incidents, services needing attention, pending approvals, and immediate next actions.'
         )}
         actions={
-          <Link
-            to={`${base}/incidents`}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
-          >
-            <AlertTriangle className="w-3.5 h-3.5" />
-            <span>{t('مشاهده رخدادهای فعال', 'View Active Incidents')}</span>
-          </Link>
+          <div className="flex flex-wrap items-center gap-2">
+            <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+            <Link
+              to={`${base}/incidents`}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+            >
+              <AlertTriangle className="w-3.5 h-3.5" />
+              <span>{t('مشاهده رخدادهای فعال', 'View Active Incidents')}</span>
+            </Link>
+          </div>
         }
       />
+
+      {!isDemoOrg && (
+        <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-800 dark:text-amber-200 font-semibold">
+          {t(
+            'حالت دموی تعاملی فعال است؛ داده‌های این نما محلی و نمایشی هستند. برای مشاهده داده‌های واقعی بکند روی «API زنده بکند» کلیک کنید.',
+            'Demo Sandbox mode is active; figures shown here are isolated browser sample records. Switch to Live Backend API for real organizational operations.'
+          )}
+        </div>
+      )}
 
       {/* Resumable Onboarding Banner */}
       {!org.onboardingCompleted && (

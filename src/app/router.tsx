@@ -134,6 +134,9 @@ const OrgSettingsPage = React.lazy(() =>
 const OrgBillingPage = React.lazy(() =>
   import('../pages/organization/OrgKnowledgeAndGovernancePages').then((m) => ({ default: m.OrgBillingPage }))
 );
+const OrgAuditLogsPage = React.lazy(() =>
+  import('../pages/organization/OrgKnowledgeAndGovernancePages').then((m) => ({ default: m.OrgAuditLogsPage }))
+);
 
 // Expert pages
 const ExpertOverviewPage = React.lazy(() =>
@@ -271,6 +274,7 @@ export const AppRoutes: React.FC = () => (
         <Route path="notifications" element={<OrgNotificationsPage />} />
         <Route path="settings" element={<OrgSettingsPage />} />
         <Route path="billing" element={<OrgBillingPage />} />
+        <Route path="audit-logs" element={<OrgAuditLogsPage />} />
       </Route>
 
       {/* Environment C: Expert Workspace */}

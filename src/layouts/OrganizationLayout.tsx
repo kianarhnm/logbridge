@@ -24,6 +24,7 @@ import {
   CheckCircle2,
   ChevronDown,
   CreditCard,
+  FileSearch,
   GitBranch,
   HelpCircle,
   KeyRound,
@@ -187,6 +188,7 @@ export const OrganizationLayout: React.FC = () => {
         },
         { to: `${base}/settings`, icon: Settings, label: t('تنظیمات سازمان', 'Settings'), secondaryTag: demoOnlyTag },
         { to: `${base}/billing`, icon: CreditCard, label: t('مصرف و حاکمیت', 'Usage & Governance') },
+        { to: `${base}/audit-logs`, icon: FileSearch, label: t('گزارش ممیزی', 'Audit Logs') },
       ],
     },
   ];

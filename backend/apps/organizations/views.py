@@ -25,6 +25,10 @@ from apps.organizations.models import (
     OrganizationMembership,
     Team,
 )
+from apps.organizations.operations_overview import (
+    get_unified_operations_overview,
+    parse_operations_range,
+)
 from apps.organizations.serializers import (
     DepartmentCreateSerializer,
     DepartmentSerializer,
@@ -33,6 +37,7 @@ from apps.organizations.serializers import (
     OrganizationInvitationCreateSerializer,
     OrganizationInvitationSerializer,
     OrganizationMembershipSummarySerializer,
+    OrganizationOperationsOverviewSerializer,
     OrganizationSerializer,
     OrganizationUpdateSerializer,
     OrganizationUsageSummarySerializer,
@@ -528,4 +533,45 @@ class OrganizationUsageView(APIView):
             window_days=window_days,
         )
         return Response({"usage": usage}, status=status.HTTP_200_OK)
+
+
+class OrganizationOperationsOverviewView(APIView):
+    """Retrieve live tenant- and RBAC-scoped Unified Operations Overview."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Organizations"],
+        summary="Retrieve unified operations dashboard overview",
+        parameters=[
+            OpenApiParameter(
+                name="range",
+                type=str,
+                required=False,
+                description="Time-range window for telemetry and event metrics (1h, 24h, 7d, 30d; default 24h).",
+            ),
+        ],
+        responses={
+            200: inline_serializer(
+                name="OrganizationOperationsOverviewResponse",
+                fields={"overview": OrganizationOperationsOverviewSerializer()},
+            ),
+            400: OpenApiResponse(description="Invalid range parameter."),
+            403: OpenApiResponse(description="Permission 'organization.view' required."),
+            404: OpenApiResponse(description="Not found or not an active member."),
+        },
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_permission(
+            user=request.user,
+            slug=slug,
+            permission_code="organization.view",
+        )
+        range_key = parse_operations_range(request.query_params.get("range"))
+        overview = get_unified_operations_overview(
+            organization=org,
+            actor=request.user,
+            range_key=range_key,
+        )
+        return Response({"overview": overview}, status=status.HTTP_200_OK)
 

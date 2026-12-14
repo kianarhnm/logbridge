@@ -53,6 +53,7 @@ import {
   LiveOrgTeamsPanel,
   LiveOrgUsageGovernancePanel,
 } from '../../components/governance/LiveOrgGovernancePanels';
+import { LiveOrgAuditLogsPanel } from '../../components/governance/LiveOrgAuditLogsPanel';
 import { Bell, BookOpen, CheckCircle2, Lock, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
 
 export const OrgKnowledgeBasePage: React.FC = () => {
@@ -1354,3 +1355,88 @@ export const OrgBillingPage: React.FC = () => {
     </div>
   );
 };
+
+export const OrgAuditLogsPage: React.FC = () => {
+  const { orgSlug } = useParams<{ orgSlug: string }>();
+  const { t } = useUiPreferences();
+  const { apiBearerToken } = useAuthSession();
+  const { organizations, auditEvents } = usePlatformStore();
+
+  const { org, isDemoOrg } = useResolvedOrg(orgSlug);
+  const matchesKnownDemoOrg = Boolean(orgSlug && organizations.some((o) => o.slug === orgSlug));
+  const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
+    !matchesKnownDemoOrg || !isDemoOrg || apiBearerToken.trim() ? 'api' : 'demo'
+  );
+
+  const demoOrgAuditEvents = auditEvents.filter(
+    (ev) => ev.organizationId === org.id || (!ev.organizationId && ev.environment === 'organization')
+  );
+
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        eyebrow={t('امنیت و ممیزی', 'Security & Governance')}
+        title={t('گزارش ممیزی و رویدادهای مجوز سازمان', 'Organization Audit Logs')}
+        subtitle={t(
+          'بررسی، فیلتر و جستجوی رویدادهای غیرقابل تغییر مجوز دسترسی، تغییرات نقش و سیاست‌های حاکمیتی سازمان.',
+          'Inspect, filter, and search immutable authorization, role-assignment, and governance audit records for this organization.'
+        )}
+      />
+
+      <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+
+      {dataSourceMode === 'api' ? (
+        <LiveOrgAuditLogsPanel
+          orgSlug={orgSlug || org.slug}
+          onSwitchToDemo={() => setDataSourceMode('demo')}
+        />
+      ) : (
+        <>
+          <DemoNotice
+            text={t(
+              'رویدادهای این بخش از داده‌های شبیه‌سازی دمو خوانده می‌شوند و بازتاب‌دهنده لاگ واقعی سرور نیستند.',
+              'Entries in this tab reflect isolated browser Demo Sandbox audit events.'
+            )}
+          />
+          {demoOrgAuditEvents.length === 0 ? (
+            <EmptyState
+              title={t('رویداد دمویی ثبت نشده است', 'No Demo Audit Events')}
+              description={t(
+                'در حالت دمو رویداد ممیزی برای این سازمان ثبت نشده است.',
+                'No simulated audit events exist for this demo organization yet.'
+              )}
+            />
+          ) : (
+            <div className="space-y-2 text-xs">
+              {demoOrgAuditEvents.map((ev) => (
+                <div
+                  key={ev.id}
+                  className="p-4 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <StatusBadge
+                        label={ev.severity.toUpperCase()}
+                        tone={ev.severity === 'security' ? 'critical' : ev.severity === 'warning' ? 'warning' : 'info'}
+                        mono
+                      />
+                      <span className="font-mono font-bold">{ev.action}</span>
+                      <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                        · {ev.target}
+                      </span>
+                    </div>
+                    <p className="text-[var(--text-secondary)]">{ev.detail}</p>
+                  </div>
+                  <div className="text-[11px] font-mono text-[var(--text-muted)] shrink-0">
+                    {ev.actorName} · {ev.timestamp}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+};
+

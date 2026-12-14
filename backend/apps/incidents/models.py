@@ -113,6 +113,12 @@ class Incident(UUIDTimestampedModel):
         RESOLVED = "resolved", "Resolved"
         CLOSED = "closed", "Closed"
 
+    class Priority(models.TextChoices):
+        P1 = "P1", "P1 - Critical"
+        P2 = "P2", "P2 - High"
+        P3 = "P3", "P3 - Medium"
+        P4 = "P4", "P4 - Low"
+
     ACTIVE_STATUSES: tuple[str, ...] = (
         Status.OPEN,
         Status.ACKNOWLEDGED,
@@ -148,6 +154,12 @@ class Incident(UUIDTimestampedModel):
         max_length=16,
         choices=LogEvent.Severity.choices,
         default=LogEvent.Severity.ERROR,
+        db_index=True,
+    )
+    priority = models.CharField(
+        max_length=8,
+        choices=Priority.choices,
+        default=Priority.P2,
         db_index=True,
     )
     status = models.CharField(
@@ -305,6 +317,10 @@ class Incident(UUIDTimestampedModel):
                 name="chk_incident_valid_severity",
             ),
             models.CheckConstraint(
+                condition=Q(priority__in=["P1", "P2", "P3", "P4"]),
+                name="chk_incident_valid_priority",
+            ),
+            models.CheckConstraint(
                 condition=Q(monitoring_module__in=CanonicalModule.values),
                 name="chk_incident_canonical_mod",
             ),
@@ -337,6 +353,10 @@ class Incident(UUIDTimestampedModel):
             models.Index(
                 fields=["organization", "severity", "status"],
                 name="idx_incident_org_sev_st",
+            ),
+            models.Index(
+                fields=["organization", "priority", "status"],
+                name="idx_incident_org_pri_st",
             ),
             models.Index(
                 fields=["organization", "assigned_to", "status"],
@@ -377,6 +397,8 @@ class Incident(UUIDTimestampedModel):
 
         if self.severity not in LogEvent.Severity.values:
             raise ValidationError({"severity": f"Unsupported severity '{self.severity}'."})
+        if self.priority not in self.Priority.values:
+            raise ValidationError({"priority": f"Unsupported priority '{self.priority}'."})
         if self.status not in self.Status.values:
             raise ValidationError({"status": f"Unsupported incident status '{self.status}'."})
         if self.occurrence_count < 1:
@@ -598,10 +620,13 @@ class IncidentTimelineEvent(UUIDTimestampedModel):
         INCIDENT_CREATED = "incident_created", "Incident Created"
         STATUS_CHANGED = "status_changed", "Status Changed"
         SEVERITY_CHANGED = "severity_changed", "Severity Changed"
+        PRIORITY_CHANGED = "priority_changed", "Priority Changed"
         ASSIGNMENT_CHANGED = "assignment_changed", "Assignment Changed"
         ALERT_CORRELATED = "alert_correlated", "Alert Correlated"
         CORRELATION_UPDATED = "correlation_updated", "Correlation Updated"
         ROOT_CAUSE_DECISION = "root_cause_decision", "Root Cause Decision"
+        AFFECTED_SERVICE_UPDATED = "affected_service_updated", "Affected Service Updated"
+        POSTMORTEM_UPDATED = "postmortem_updated", "Post-Incident Review Updated"
         NOTE_ADDED = "note_added", "Note Added"
         RESOLUTION_RECORDED = "resolution_recorded", "Resolution Recorded"
         INCIDENT_CLOSED = "incident_closed", "Incident Closed"
@@ -653,10 +678,13 @@ class IncidentTimelineEvent(UUIDTimestampedModel):
                         "incident_created",
                         "status_changed",
                         "severity_changed",
+                        "priority_changed",
                         "assignment_changed",
                         "alert_correlated",
                         "correlation_updated",
                         "root_cause_decision",
+                        "affected_service_updated",
+                        "postmortem_updated",
                         "note_added",
                         "resolution_recorded",
                         "incident_closed",
@@ -1266,3 +1294,258 @@ class IncidentCorrelationDecision(UUIDTimestampedModel):
 
     def __str__(self) -> str:
         return f"decision({self.incident_id} {self.target_type}:{self.decision})"
+
+
+class IncidentAffectedService(UUIDTimestampedModel):
+    """Explicit secondary/cascade service impact record attached to an Incident."""
+
+    class ImpactRole(models.TextChoices):
+        PRIMARY = "primary", "Primary"
+        UPSTREAM = "upstream", "Upstream"
+        DOWNSTREAM = "downstream", "Downstream"
+        IMPACTED = "impacted", "Impacted"
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="incident_affected_services",
+    )
+    incident = models.ForeignKey(
+        Incident,
+        on_delete=models.PROTECT,
+        related_name="affected_services",
+    )
+    service = models.ForeignKey(
+        "services.Service",
+        on_delete=models.PROTECT,
+        related_name="incident_affections",
+    )
+    impact_role = models.CharField(
+        max_length=24,
+        choices=ImpactRole.choices,
+        default=ImpactRole.IMPACTED,
+        db_index=True,
+    )
+    notes = models.CharField(max_length=300, blank=True, default="")
+    added_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="added_incident_affected_services",
+    )
+    added_by_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="added_incident_affected_services",
+    )
+
+    class Meta:
+        db_table = "incidents_affected_service"
+        ordering = ["impact_role", "created_at"]
+        verbose_name = "Incident Affected Service"
+        verbose_name_plural = "Incident Affected Services"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["incident", "service"],
+                name="uniq_inc_affected_service",
+            ),
+            models.CheckConstraint(
+                condition=Q(impact_role__in=["primary", "upstream", "downstream", "impacted"]),
+                name="chk_inc_aff_svc_valid_role",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["organization", "service", "incident"],
+                name="idx_inc_aff_svc_org_svc",
+            ),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        self.notes = (self.notes or "").strip()[:300]
+        if self.impact_role not in self.ImpactRole.values:
+            raise ValidationError({"impact_role": f"Unsupported impact_role '{self.impact_role}'."})
+        if self.incident_id is not None and self.organization_id is not None:
+            if self.incident.organization_id != self.organization_id:
+                raise ValidationError({"incident": "Affected service incident must belong to the same organization."})
+        if self.service_id is not None and self.organization_id is not None:
+            if self.service.organization_id != self.organization_id:
+                raise ValidationError({"service": "Affected service must belong to the same organization."})
+        if self.added_by_membership_id is not None:
+            if self.organization_id is not None and self.added_by_membership.organization_id != self.organization_id:
+                raise ValidationError({"added_by_membership": "Actor membership must belong to the same organization."})
+            if self.added_by_id is not None and self.added_by_membership.user_id != self.added_by_id:
+                raise ValidationError({"added_by_membership": "Actor membership must match added_by user."})
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return f"affected({self.incident_id} -> {self.service_id} [{self.impact_role}])"
+
+
+class PostIncidentReviewQuerySet(models.QuerySet["PostIncidentReview"]):
+    """Prevent hard-deletion of post-incident review audit records."""
+
+    def delete(self) -> tuple[int, dict[str, int]]:
+        raise ValidationError(
+            "Post-incident reviews cannot be hard-deleted."
+        )
+
+
+class PostIncidentReview(UUIDTimestampedModel):
+    """Structured Post-Incident Review (Postmortem) attached to an Incident."""
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        IN_REVIEW = "in_review", "In Review"
+        PUBLISHED = "published", "Published"
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="post_incident_reviews",
+    )
+    incident = models.OneToOneField(
+        Incident,
+        on_delete=models.PROTECT,
+        related_name="post_incident_review",
+    )
+    status = models.CharField(
+        max_length=24,
+        choices=Status.choices,
+        default=Status.DRAFT,
+        db_index=True,
+    )
+    summary = models.TextField(blank=True, default="")
+    root_cause = models.TextField(blank=True, default="")
+    contributing_factors = models.JSONField(default=list, blank=True)
+    customer_and_service_impact = models.TextField(blank=True, default="")
+    detection_and_response_timeline = models.JSONField(default=list, blank=True)
+    resolution_actions = models.TextField(blank=True, default="")
+    lessons_learned = models.TextField(blank=True, default="")
+    follow_up_tasks = models.JSONField(default=list, blank=True)
+    affected_services = models.ManyToManyField(
+        "services.Service",
+        blank=True,
+        related_name="post_incident_reviews",
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="created_post_incident_reviews",
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="updated_post_incident_reviews",
+    )
+    published_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="published_post_incident_reviews",
+    )
+    published_at = models.DateTimeField(null=True, blank=True)
+
+    objects = PostIncidentReviewQuerySet.as_manager()
+
+    class Meta:
+        db_table = "incidents_post_incident_review"
+        ordering = ["-updated_at", "-created_at"]
+        verbose_name = "Post-Incident Review"
+        verbose_name_plural = "Post-Incident Reviews"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(status__in=["draft", "in_review", "published"]),
+                name="chk_pir_valid_status",
+            ),
+            models.CheckConstraint(
+                condition=~Q(status="published", published_at__isnull=True),
+                name="chk_pir_published_ts",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["organization", "status", "-updated_at"],
+                name="idx_pir_org_status_ts",
+            ),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        self.summary = (self.summary or "").strip()
+        self.root_cause = (self.root_cause or "").strip()
+        self.customer_and_service_impact = (self.customer_and_service_impact or "").strip()
+        self.resolution_actions = (self.resolution_actions or "").strip()
+        self.lessons_learned = (self.lessons_learned or "").strip()
+
+        if self.status not in self.Status.values:
+            raise ValidationError({"status": f"Unsupported review status '{self.status}'."})
+        if self.incident_id is not None and self.organization_id is not None:
+            if self.incident.organization_id != self.organization_id:
+                raise ValidationError({"incident": "Post-incident review incident must belong to the same organization."})
+
+        if self.contributing_factors is None:
+            self.contributing_factors = []
+        if not isinstance(self.contributing_factors, list):
+            raise ValidationError({"contributing_factors": "contributing_factors must be a JSON list."})
+        cleaned_factors: list[str] = []
+        for idx, item in enumerate(self.contributing_factors):
+            if not isinstance(item, str):
+                raise ValidationError({"contributing_factors": f"Contributing factor at index {idx} must be a string."})
+            text = item.strip()
+            if text:
+                cleaned_factors.append(text[:500])
+        self.contributing_factors = cleaned_factors
+
+        if self.detection_and_response_timeline is None:
+            self.detection_and_response_timeline = []
+        if not isinstance(self.detection_and_response_timeline, list):
+            raise ValidationError(
+                {"detection_and_response_timeline": "detection_and_response_timeline must be a JSON list."}
+            )
+        for idx, entry in enumerate(self.detection_and_response_timeline):
+            if not isinstance(entry, dict):
+                raise ValidationError(
+                    {"detection_and_response_timeline": f"Timeline entry at index {idx} must be a JSON object."}
+                )
+            _validate_timeline_metadata_safe(entry, path=f"detection_and_response_timeline[{idx}]")
+
+        if self.follow_up_tasks is None:
+            self.follow_up_tasks = []
+        if not isinstance(self.follow_up_tasks, list):
+            raise ValidationError({"follow_up_tasks": "follow_up_tasks must be a JSON list."})
+        for idx, task in enumerate(self.follow_up_tasks):
+            if not isinstance(task, dict):
+                raise ValidationError({"follow_up_tasks": f"Follow-up task at index {idx} must be a JSON object."})
+            _validate_timeline_metadata_safe(task, path=f"follow_up_tasks[{idx}]")
+
+        if self.status == self.Status.PUBLISHED:
+            if self.published_at is None:
+                raise ValidationError({"published_at": "Published post-incident reviews require published_at."})
+            if not self.summary:
+                raise ValidationError({"summary": "Published post-incident reviews require a summary."})
+            if not self.root_cause:
+                raise ValidationError({"root_cause": "Published post-incident reviews require root_cause findings."})
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
+        raise ValidationError("Post-incident reviews cannot be hard-deleted.")
+
+    def __str__(self) -> str:
+        return f"postmortem({self.incident_id} [{self.status}])"
+

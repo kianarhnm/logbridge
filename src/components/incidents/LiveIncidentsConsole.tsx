@@ -32,6 +32,7 @@ import {
   IncidentApiError,
   IncidentDto,
   IncidentListFilters,
+  IncidentPriority,
   IncidentSeverity,
   IncidentStatus,
   OrgMemberSummaryDto,
@@ -69,8 +70,12 @@ const SEVERITY_OPTIONS: IncidentSeverity[] = [
   'debug',
 ];
 
+const PRIORITY_OPTIONS: IncidentPriority[] = ['P1', 'P2', 'P3', 'P4'];
+
 const ORDERING_OPTIONS: Array<{ value: string; fa: string; en: string }> = [
   { value: 'open_first', fa: 'بازها در ابتدا (اولویت عملیاتی)', en: 'Open first (operational priority)' },
+  { value: 'priority', fa: 'اولویت بالاتر (P1 → P4)', en: 'Priority highest first (P1 → P4)' },
+  { value: '-priority', fa: 'اولویت پایین‌تر (P4 → P1)', en: 'Priority lowest first (P4 → P1)' },
   { value: '-created_at', fa: 'جدیدترین ثبت', en: 'Newest created' },
   { value: 'created_at', fa: 'قدیمی‌ترین ثبت', en: 'Oldest created' },
   { value: '-last_alert_at', fa: 'آخرین هشدار', en: 'Latest alert' },
@@ -78,6 +83,19 @@ const ORDERING_OPTIONS: Array<{ value: string; fa: string; en: string }> = [
   { value: '-severity', fa: 'شدت نزولی', en: 'Severity descending' },
   { value: 'severity', fa: 'شدت صعودی', en: 'Severity ascending' },
 ];
+
+function priorityBadgeClass(priority?: string): string {
+  switch ((priority || '').toUpperCase()) {
+    case 'P1':
+      return 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35';
+    case 'P2':
+      return 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/35';
+    case 'P3':
+      return 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/35';
+    default:
+      return 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-subtle)]';
+  }
+}
 
 function severityTextClass(severity: string): string {
   switch (severity.toLowerCase()) {
@@ -154,6 +172,7 @@ export const LiveIncidentsConsole: React.FC<LiveIncidentsConsoleProps> = ({
   const [searchInput, setSearchInput] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<IncidentStatus | ''>('');
   const [severityFilter, setSeverityFilter] = useState<IncidentSeverity | ''>('');
+  const [priorityFilter, setPriorityFilter] = useState<IncidentPriority | ''>('');
   const [serviceFilter, setServiceFilter] = useState<string>('');
   const [environmentFilter, setEnvironmentFilter] = useState<string>('');
   const [moduleFilter, setModuleFilter] = useState<string>('');
@@ -183,6 +202,7 @@ export const LiveIncidentsConsole: React.FC<LiveIncidentsConsoleProps> = ({
   const [newEnvironmentId, setNewEnvironmentId] = useState<string>('');
   const [newModule, setNewModule] = useState<string>('SOFTWARE');
   const [newSeverity, setNewSeverity] = useState<IncidentSeverity>('error');
+  const [newPriority, setNewPriority] = useState<IncidentPriority | ''>('');
   const [newAssigneeMembershipId, setNewAssigneeMembershipId] = useState<string>('');
 
   const canCreateIncident = authMe
@@ -315,6 +335,7 @@ export const LiveIncidentsConsole: React.FC<LiveIncidentsConsoleProps> = ({
       monitoring_module: moduleFilter || undefined,
       status: statusFilter || undefined,
       severity: severityFilter || undefined,
+      priority: priorityFilter || undefined,
       assignee_membership_id: assigneeFilter || undefined,
       search: searchInput.trim() || undefined,
       since: sinceFilter ? new Date(sinceFilter).toISOString() : undefined,
@@ -328,6 +349,7 @@ export const LiveIncidentsConsole: React.FC<LiveIncidentsConsoleProps> = ({
     setSearchInput('');
     setStatusFilter('');
     setSeverityFilter('');
+    setPriorityFilter('');
     setServiceFilter('');
     setEnvironmentFilter('');
     setModuleFilter('');
@@ -407,6 +429,7 @@ export const LiveIncidentsConsole: React.FC<LiveIncidentsConsoleProps> = ({
           title: newTitle.trim(),
           description: newDescription.trim(),
           severity: newSeverity,
+          ...(newPriority ? { priority: newPriority } : {}),
           assigned_membership_id: newAssigneeMembershipId.trim() || null,
         },
         clientOptions
@@ -414,6 +437,7 @@ export const LiveIncidentsConsole: React.FC<LiveIncidentsConsoleProps> = ({
       setCreateOpen(false);
       setNewTitle('');
       setNewDescription('');
+      setNewPriority('');
       setNewAssigneeMembershipId('');
       pushToast(t('رخداد جدید با موفقیت ثبت شد.', 'Incident created successfully.'), 'success');
       navigate(`/org/${orgSlug}/incidents/${created.id}`);
@@ -445,12 +469,26 @@ export const LiveIncidentsConsole: React.FC<LiveIncidentsConsoleProps> = ({
     },
     {
       key: 'severity_status',
-      header: t('شدت / وضعیت', 'Severity & Status'),
+      header: t('اولویت / شدت / وضعیت', 'Priority · Severity / Status'),
       render: (row) => (
-        <div className="flex items-center gap-2 text-xs whitespace-nowrap">
+        <div className="flex flex-wrap items-center gap-1.5 text-xs whitespace-nowrap">
+          {row.priority && (
+            <span
+              className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-bold ${priorityBadgeClass(
+                row.priority
+              )}`}
+            >
+              {row.priority}
+            </span>
+          )}
           <span className={severityTextClass(row.severity)}>{row.severity.toUpperCase()}</span>
           <span aria-hidden="true" className="text-[var(--text-muted)]">/</span>
           <span className={statusTextClass(row.status)}>{row.status.toUpperCase()}</span>
+          {row.post_incident_review?.status && (
+            <span className="px-1.5 py-0.5 rounded border border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-mono text-[10px] font-bold">
+              PIR: {row.post_incident_review.status.toUpperCase()}
+            </span>
+          )}
         </div>
       ),
     },
@@ -715,6 +753,20 @@ export const LiveIncidentsConsole: React.FC<LiveIncidentsConsoleProps> = ({
               {members.map((mem) => (
                 <option key={mem.id} value={mem.id}>
                   {mem.email}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label={t('فیلتر اولویت', 'Filter by priority')}
+              value={priorityFilter}
+              onChange={(e) => setPriorityFilter(e.target.value as IncidentPriority | '')}
+              className="px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono font-semibold"
+            >
+              <option value="">{t('همه اولویت‌ها', 'All Priorities')}</option>
+              {PRIORITY_OPTIONS.map((pri) => (
+                <option key={pri} value={pri}>
+                  {pri}
                 </option>
               ))}
             </select>
@@ -1042,7 +1094,7 @@ export const LiveIncidentsConsole: React.FC<LiveIncidentsConsoleProps> = ({
             </label>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <label className="space-y-1 block">
               <span className="font-bold">{t('ماژول پایش', 'Monitoring Module')}</span>
               <select
@@ -1070,6 +1122,23 @@ export const LiveIncidentsConsole: React.FC<LiveIncidentsConsoleProps> = ({
                 {SEVERITY_OPTIONS.map((sev) => (
                   <option key={sev} value={sev}>
                     {sev}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="space-y-1 block">
+              <span className="font-bold">{t('اولویت (اختیاری)', 'Priority')}</span>
+              <select
+                aria-label={t('اولویت رخداد', 'Incident priority')}
+                value={newPriority}
+                onChange={(e) => setNewPriority(e.target.value as IncidentPriority | '')}
+                className="w-full px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono"
+              >
+                <option value="">{t('خودکار از روی شدت', 'Auto from severity')}</option>
+                {PRIORITY_OPTIONS.map((pri) => (
+                  <option key={pri} value={pri}>
+                    {pri}
                   </option>
                 ))}
               </select>

@@ -7,6 +7,7 @@ from django.core.exceptions import ImproperlyConfigured
 from .base import *  # noqa: F403
 from .base import (
     build_postgres_database_config,
+    build_redis_cache_config,
     get_bool_env,
     get_int_env,
     get_required_env,
@@ -14,16 +15,6 @@ from .base import (
 )
 
 DEBUG = False
-
-if not REDIS_URL:  # noqa: F405
-    import warnings
-
-    warnings.warn(
-        "REDIS_URL is not set: API rate limiting uses per-process memory and is NOT "
-        "effective on serverless deployments. Configure a shared Redis cache.",
-        RuntimeWarning,
-        stacklevel=1,
-    )
 
 # Report ALL missing required variables in ONE clear message (so a truncated build log
 # on Vercel still shows exactly what to configure). Still fails closed: no defaults.
@@ -34,6 +25,7 @@ _missing_env = [
         "ALLOWED_HOSTS",
         "CORS_ALLOWED_ORIGINS",
         "CSRF_TRUSTED_ORIGINS",
+        "REDIS_URL",
     )
     if not os.environ.get(name, "").strip()
 ]
@@ -74,6 +66,9 @@ if not CSRF_TRUSTED_ORIGINS:
 DATABASES = {
     "default": build_postgres_database_config(default_sslmode="require"),
 }
+
+REDIS_URL = get_required_env("REDIS_URL")
+CACHES = build_redis_cache_config(REDIS_URL)
 
 STORAGES = {
     "default": {

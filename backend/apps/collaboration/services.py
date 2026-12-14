@@ -2320,21 +2320,49 @@ def revoke_collaboration_access(
             resource_access_policy=resource_access_policy,
         )
 
+        now = timezone.now()
         active_grants = list(
             CollaborationAccessGrant.objects.select_for_update(of=("self",), no_key=True).filter(
                 collaboration_request=locked_collab,
                 status=CollaborationAccessGrant.Status.ACTIVE,
             )
         )
-        if not active_grants:
+        still_active_grants: list[CollaborationAccessGrant] = []
+        expired_active_grants: list[CollaborationAccessGrant] = []
+        for grant in active_grants:
+            if now >= grant.expires_at:
+                grant.status = CollaborationAccessGrant.Status.EXPIRED
+                grant.updated_at = now
+                grant.save(update_fields=["status", "updated_at"])
+                expired_active_grants.append(grant)
+            else:
+                still_active_grants.append(grant)
+
+        if not still_active_grants:
+            latest_grant = (
+                CollaborationAccessGrant.objects.filter(collaboration_request=locked_collab)
+                .order_by("-created_at")
+                .first()
+            )
+            if latest_grant and latest_grant.status == CollaborationAccessGrant.Status.REVOKED:
+                raise ConflictError(
+                    detail="Collaboration access grant has already been revoked.",
+                    code="grant_already_revoked",
+                )
+            if expired_active_grants or (
+                latest_grant and latest_grant.status == CollaborationAccessGrant.Status.EXPIRED
+            ):
+                raise ConflictError(
+                    detail="Collaboration access grant has already expired.",
+                    code="grant_already_expired",
+                )
             raise ConflictError(
                 detail="No active collaboration access grant exists to revoke.",
                 code="no_active_grant",
             )
 
-        now = timezone.now()
         clean_reason = (reason or "Access revoked by organization administrator.").strip()[:300]
-        for grant in active_grants:
+        for grant in still_active_grants:
             grant.status = CollaborationAccessGrant.Status.REVOKED
             grant.revoked_at = now
             grant.revoked_by = actor

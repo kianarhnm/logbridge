@@ -275,12 +275,15 @@ class OwnershipTransferSerializer(serializers.Serializer):
 class AuthorizationAuditLogSerializer(serializers.ModelSerializer):
     """Read serializer for organization-scoped authorization audit records."""
 
+    actor_email = serializers.SerializerMethodField()
+
     class Meta:
         model = AuthorizationAuditLog
         fields = [
             "id",
             "organization",
             "actor",
+            "actor_email",
             "action",
             "target_type",
             "target_id",
@@ -290,6 +293,9 @@ class AuthorizationAuditLogSerializer(serializers.ModelSerializer):
             "created_at",
         ]
         read_only_fields = fields
+
+    def get_actor_email(self, obj: AuthorizationAuditLog) -> str | None:
+        return obj.actor.email if obj.actor_id else None
 
 
 class EffectivePermissionsResponseSerializer(serializers.Serializer):

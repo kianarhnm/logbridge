@@ -11,6 +11,7 @@ from apps.alerts.validators import (
     MIN_EVALUATION_WINDOW_SECONDS,
 )
 from apps.rbac.catalog import CanonicalModule
+from apps.rbac.engine import has_permission
 from apps.telemetry.models import LogEvent
 
 
@@ -157,6 +158,7 @@ class AlertSerializer(serializers.ModelSerializer):
     rule_type = serializers.CharField(source="rule.rule_type", read_only=True)
     last_log_event_summary = serializers.SerializerMethodField()
     last_metric_point_summary = serializers.SerializerMethodField()
+    correlated_incidents = serializers.SerializerMethodField()
 
     class Meta:
         model = Alert
@@ -193,6 +195,7 @@ class AlertSerializer(serializers.ModelSerializer):
             "last_log_event_summary",
             "last_metric_point",
             "last_metric_point_summary",
+            "correlated_incidents",
             "created_at",
             "updated_at",
         ]
@@ -230,3 +233,47 @@ class AlertSerializer(serializers.ModelSerializer):
                 "timestamp": pt.timestamp,
             }
         ).data
+
+    def get_correlated_incidents(self, obj: Alert) -> list[dict[str, object]]:
+        actor = self.context.get("actor")
+        if actor is None:
+            return []
+        perm_cache: dict[tuple[object, object], bool] = self.context.setdefault(
+            "_incident_view_perm_cache",
+            {},
+        )
+        items: list[dict[str, object]] = []
+        links = sorted(
+            obj.incident_links.all(),
+            key=lambda link: (not link.is_primary, link.correlated_at),
+        )
+        for link in links:
+            inc = link.incident
+            if inc.organization_id != obj.organization_id:
+                continue
+            cache_key = (inc.service_id, inc.environment_id)
+            allowed = perm_cache.get(cache_key)
+            if allowed is None:
+                allowed = has_permission(
+                    actor,
+                    "incident.view",
+                    obj.organization,
+                    resource=inc.service,
+                    environment=inc.environment,
+                )
+                perm_cache[cache_key] = allowed
+            if not allowed:
+                continue
+            items.append(
+                {
+                    "id": str(inc.id),
+                    "link_id": str(link.id),
+                    "title": inc.title,
+                    "status": inc.status,
+                    "severity": inc.severity,
+                    "priority": inc.priority,
+                    "service_id": str(inc.service_id),
+                    "is_primary": link.is_primary,
+                }
+            )
+        return items
