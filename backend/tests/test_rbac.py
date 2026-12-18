@@ -1022,3 +1022,40 @@ def test_concurrent_ownership_transfer_preserves_single_owner() -> None:
     assert len(active_owners) == 1
     assert active_owners[0] in {t1_rel.id, t2_rel.id}
 
+
+@pytest.mark.django_db
+def test_has_permission_and_evaluate_permission_enforce_require_operational() -> None:
+    """require_operational blocks even read-exempt permissions on suspended orgs while preserving non-member 404."""
+    sync_permission_catalog()
+    owner = _create_verified_user(email="reqop.owner@example.com")
+    outsider = _create_verified_user(email="reqop.outsider@example.com")
+    owner_client = _auth_client(owner)
+    resp = owner_client.post(
+        "/api/v1/organizations/",
+        {"name": "ReqOp Org", "slug": "reqop-org"},
+        format="json",
+    )
+    assert resp.status_code == 201
+    org = Organization.objects.get(slug="reqop-org")
+
+    assert has_permission(owner, "organization.view", org, require_operational=True) is True
+    assert has_permission(owner, "role.manage", org, require_operational=True) is True
+
+    org.status = Organization.Status.SUSPENDED
+    org.save(update_fields=["status"])
+
+    # Read-exempt permission stays allowed when require_operational=False, denied when True.
+    assert "organization.view" in NON_OPERATIONAL_READ_PERMISSION_CODES
+    assert has_permission(owner, "organization.view", org, require_operational=False) is True
+    assert has_permission(owner, "organization.view", org, require_operational=True) is False
+    decision = evaluate_permission(owner, "organization.view", org, require_operational=True)
+    assert decision.allowed is False
+    assert decision.code == "organization_not_operational"
+
+    # Non-exempt write permission is denied on suspended orgs regardless of flag.
+    assert has_permission(owner, "role.manage", org, require_operational=False) is False
+    assert has_permission(owner, "role.manage", org, require_operational=True) is False
+
+    # Non-member check runs before operational status check (404 concealment preserved).
+    with pytest.raises(Http404):
+        require_permission(outsider, "organization.view", org, require_operational=True)

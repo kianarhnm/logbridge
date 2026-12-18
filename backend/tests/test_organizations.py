@@ -43,8 +43,9 @@ from apps.organizations.models import (
     Team,
     TeamMembership,
 )
-from apps.rbac.catalog import CanonicalModule
+from apps.rbac.catalog import CanonicalModule, ScopeType
 from apps.rbac.models import AuthorizationAuditLog
+from apps.rbac.resource_grant_services import grant_service_access
 from apps.rbac.services import (
     assign_role_to_membership,
     create_custom_role,
@@ -1280,6 +1281,21 @@ def test_unified_operations_overview_metrics_ranges_and_rbac_isolation() -> None
         membership_id=svc_only_mem.id,
         role_id=svc_only_role.id,
     )
+    svc_shell_role = create_custom_role(
+        organization=org,
+        actor=owner,
+        name="Service Shell Resource Viewer",
+        scope_type=ScopeType.SERVICE,
+        permission_codes=["service.view"],
+    )
+    for target_svc in (svc_api, svc_db):
+        grant_service_access(
+            organization=org,
+            actor=owner,
+            service_id=target_svc.id,
+            organization_membership_id=svc_only_mem.id,
+            role_ids=[svc_shell_role.id],
+        )
     svc_masked = _auth_client(svc_only_user).get(
         "/api/v1/organizations/ops-alpha/operations/overview/"
     ).json()["overview"]
@@ -1344,6 +1360,7 @@ def test_operations_overview_phase43_mtta_mttr_trends_affected_services_and_link
         condition_config={"severity_in": ["critical"]},
         severity=LogEvent.Severity.CRITICAL,
     )
+    alert_now = timezone.now()
     alert = Alert.objects.create(
         organization=org,
         service=svc_primary,
@@ -1352,6 +1369,8 @@ def test_operations_overview_phase43_mtta_mttr_trends_affected_services_and_link
         title="Payments 503 Burst",
         severity=LogEvent.Severity.CRITICAL,
         status=Alert.Status.OPEN,
+        first_detected_at=alert_now,
+        last_detected_at=alert_now,
         fingerprint=hashlib.sha256(b"ops43-alert").hexdigest(),
     )
 
@@ -1430,4 +1449,3 @@ def test_operations_overview_phase43_mtta_mttr_trends_affected_services_and_link
     alert_item = next(a for a in alerts_data["recent_active"] if a["id"] == str(alert.id))
     assert alert_item["linked_incident_id"] == str(active_inc.id)
     assert alert_item["linked_incident_title"] == "Payments Outage"
-

@@ -15,7 +15,7 @@ Epistemic discipline:
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 STRONGLY_ASSOCIATED = "strongly_associated"
@@ -624,8 +624,8 @@ def classify_change_impact(
 
 def _normalize_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 def classify_change_temporal_position(

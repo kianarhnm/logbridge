@@ -266,6 +266,7 @@ def evaluate_permission(
     *,
     resource: Any | None = None,
     environment: Any | None = None,
+    require_operational: bool = False,
     module_active_checker: ModuleActiveChecker | None = None,
     resource_access_policy: ResourceAccessPolicy | None = None,
 ) -> AuthorizationDecision:
@@ -312,9 +313,8 @@ def evaluate_permission(
             membership=membership,
         )
 
-    if (
-        not organization.is_operational
-        and permission.code not in NON_OPERATIONAL_READ_PERMISSION_CODES
+    if not organization.is_operational and (
+        require_operational or permission.code not in NON_OPERATIONAL_READ_PERMISSION_CODES
     ):
         return AuthorizationDecision(
             False,
@@ -426,6 +426,7 @@ def has_permission(
     *,
     resource: Any | None = None,
     environment: Any | None = None,
+    require_operational: bool = False,
     module_active_checker: ModuleActiveChecker | None = None,
     resource_access_policy: ResourceAccessPolicy | None = None,
 ) -> bool:
@@ -436,6 +437,7 @@ def has_permission(
         organization,
         resource=resource,
         environment=environment,
+        require_operational=require_operational,
         module_active_checker=module_active_checker,
         resource_access_policy=resource_access_policy,
     ).allowed
@@ -560,6 +562,7 @@ def require_permission(
         organization,
         resource=resource,
         environment=environment,
+        require_operational=require_operational,
         module_active_checker=module_active_checker,
         resource_access_policy=resource_access_policy,
     )
@@ -574,14 +577,6 @@ def require_permission(
         raise PermissionDenied(detail=decision.reason, code=decision.code)
 
     assert decision.membership is not None
-    if require_operational and not organization.is_operational:
-        raise PermissionDenied(
-            detail=(
-                f"Organization is currently {organization.status} and cannot perform "
-                "operational actions."
-            ),
-            code="organization_not_operational",
-        )
     return decision.membership
 
 

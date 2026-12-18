@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from datetime import timezone as dt_timezone
 
 import pytest
@@ -727,7 +727,7 @@ def test_end_to_end_change_impact_analysis_and_incident_linking() -> None:
         environment_id=chk_prd.id,
         name="Checkout 5xx",
         rule_type=AlertRule.RuleType.EVENT_MATCH,
-        condition_config={"severity": "error"},
+        condition_config={"severity_in": ["error"]},
         severity=LogEvent.Severity.ERROR,
     )
     Alert.objects.create(
@@ -1173,12 +1173,12 @@ def test_tenant_isolation_rbac_and_snapshot_redaction() -> None:
 
 def test_classify_change_temporal_position_pure_python() -> None:
     """Verify deterministic before/during/after classification and timezone normalization."""
-    i_start = datetime(2026, 12, 18, 10, 0, 0, tzinfo=dt_timezone.utc)
-    i_end = datetime(2026, 12, 18, 11, 0, 0, tzinfo=dt_timezone.utc)
+    i_start = datetime(2026, 12, 18, 10, 0, 0, tzinfo=UTC)
+    i_end = datetime(2026, 12, 18, 11, 0, 0, tzinfo=UTC)
 
     before = classify_change_temporal_position(
-        change_started_at=datetime(2026, 12, 18, 9, 42, 0, tzinfo=dt_timezone.utc),
-        change_completed_at=datetime(2026, 12, 18, 9, 45, 0, tzinfo=dt_timezone.utc),
+        change_started_at=datetime(2026, 12, 18, 9, 42, 0, tzinfo=UTC),
+        change_completed_at=datetime(2026, 12, 18, 9, 45, 0, tzinfo=UTC),
         incident_detected_at=i_start,
         incident_ended_at=i_end,
     )
@@ -1189,8 +1189,8 @@ def test_classify_change_temporal_position_pure_python() -> None:
     }
 
     overlapping = classify_change_temporal_position(
-        change_started_at=datetime(2026, 12, 18, 9, 55, 0, tzinfo=dt_timezone.utc),
-        change_completed_at=datetime(2026, 12, 18, 10, 5, 0, tzinfo=dt_timezone.utc),
+        change_started_at=datetime(2026, 12, 18, 9, 55, 0, tzinfo=UTC),
+        change_completed_at=datetime(2026, 12, 18, 10, 5, 0, tzinfo=UTC),
         incident_detected_at=i_start,
         incident_ended_at=i_end,
     )
@@ -1209,7 +1209,7 @@ def test_classify_change_temporal_position_pure_python() -> None:
     assert at_start["offset_minutes"] == 0.0
 
     during_open = classify_change_temporal_position(
-        change_started_at=datetime(2026, 12, 18, 12, 30, 0, tzinfo=dt_timezone.utc),
+        change_started_at=datetime(2026, 12, 18, 12, 30, 0, tzinfo=UTC),
         incident_detected_at=i_start,
         incident_ended_at=None,
     )
@@ -1217,7 +1217,7 @@ def test_classify_change_temporal_position_pure_python() -> None:
     assert during_open["offset_minutes"] == 150.0
 
     after_resolved = classify_change_temporal_position(
-        change_started_at=datetime(2026, 12, 18, 11, 15, 0, tzinfo=dt_timezone.utc),
+        change_started_at=datetime(2026, 12, 18, 11, 15, 0, tzinfo=UTC),
         incident_detected_at=i_start,
         incident_ended_at=i_end,
     )

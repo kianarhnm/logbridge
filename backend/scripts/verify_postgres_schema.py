@@ -94,12 +94,13 @@ EXPECTED_TABLES: tuple[str, ...] = (
     "changes_change_event_service",
     "changes_change_incident_link",
     "changes_impact_analysis",
+    "changes_ingestion_credential",
     "platform_admin_support_session",
     "token_blacklist_outstandingtoken",
     "token_blacklist_blacklistedtoken",
 )
 
-# All 168 CheckConstraint + UniqueConstraint names across committed migrations.
+# All 174 CheckConstraint + UniqueConstraint names across committed migrations.
 # Note: in PostgreSQL, conditional UniqueConstraint instances materialize as partial unique
 # indexes in pg_indexes rather than rows in pg_constraint, so both catalogs are checked.
 EXPECTED_CONSTRAINTS: tuple[str, ...] = (
@@ -126,11 +127,15 @@ EXPECTED_CONSTRAINTS: tuple[str, ...] = (
     "chk_chg_ana_valid_level",
     "chk_chg_ana_window_bounds",
     "chk_chg_ana_window_order",
+    "chk_chg_cred_env_req_svc",
+    "chk_chg_cred_valid_status",
     "chk_chg_event_completed_after_start",
     "chk_chg_event_rollback_after_start",
     "chk_chg_event_valid_env_type",
+    "chk_chg_event_valid_ing_src",
     "chk_chg_event_valid_status",
     "chk_chg_event_valid_type",
+    "chk_chg_event_webhook_ids",
     "chk_chg_inc_valid_label",
     "chk_collab_grant_exp_after_start",
     "chk_collab_grant_valid_status",
@@ -220,6 +225,7 @@ EXPECTED_CONSTRAINTS: tuple[str, ...] = (
     "rbac_role_scope_organization_match",
     "uniq_active_alert_correlation_fp",
     "uniq_active_alert_rule_svc_name",
+    "uniq_active_chg_cred_org_name",
     "uniq_active_collab_grant_per_req",
     "uniq_active_collab_per_incident",
     "uniq_active_collab_proposal_req_exp",
@@ -234,6 +240,7 @@ EXPECTED_CONSTRAINTS: tuple[str, ...] = (
     "uniq_active_slo_org_svc_name",
     "uniq_alert_eval_rule_event",
     "uniq_alert_eval_rule_metric_pt",
+    "uniq_chg_event_webhook_ext_id",
     "uniq_chg_inc_link",
     "uniq_chg_svc_no_env",
     "uniq_chg_svc_with_env",
@@ -273,7 +280,7 @@ EXPECTED_CONSTRAINTS: tuple[str, ...] = (
     "uniq_telemetry_trace_span_fp",
 )
 
-# All 68 explicit Meta.indexes names across committed migrations.
+# All 70 explicit Meta.indexes names across committed migrations.
 EXPECTED_INDEXES: tuple[str, ...] = (
     "idx_alert_eval_alert_ts",
     "idx_alert_eval_rule_ts",
@@ -287,6 +294,8 @@ EXPECTED_INDEXES: tuple[str, ...] = (
     "idx_alert_supp_svc_win",
     "idx_chg_ana_chg_created",
     "idx_chg_ana_org_level",
+    "idx_chg_cred_org_status",
+    "idx_chg_event_org_ing_src",
     "idx_chg_event_org_rel",
     "idx_chg_event_org_start",
     "idx_chg_event_org_type_st",

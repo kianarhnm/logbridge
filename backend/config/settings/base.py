@@ -273,6 +273,7 @@ REST_FRAMEWORK = {
         "auth_email_verification": os.environ.get("AUTH_EMAIL_VERIFICATION_THROTTLE_RATE", "5/minute"),
         "telemetry_webhook": os.environ.get("TELEMETRY_WEBHOOK_THROTTLE_RATE", "120/minute"),
         "telemetry_otlp": os.environ.get("TELEMETRY_OTLP_THROTTLE_RATE", "300/minute"),
+        "change_webhook": os.environ.get("CHANGE_WEBHOOK_THROTTLE_RATE", "120/minute"),
     },
 }
 
@@ -354,3 +355,8 @@ if REDIS_URL:
 CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", "")
 CELERY_RESULT_BACKEND = os.environ.get("CELERY_RESULT_BACKEND", "")
 S3_BUCKET_NAME = os.environ.get("S3_BUCKET_NAME", "")
+
+# CI/CD Change Event Webhook Ingestion (Phase 4.8)
+# Leave blank to derive signing secrets via domain-separated HKDF-SHA256 from DJANGO_SECRET_KEY.
+CHANGE_WEBHOOK_SIGNING_KEY = os.environ.get("CHANGE_WEBHOOK_SIGNING_KEY", "").strip()
+CHANGE_WEBHOOK_MAX_SKEW_SECONDS = get_int_env("CHANGE_WEBHOOK_MAX_SKEW_SECONDS", 300)

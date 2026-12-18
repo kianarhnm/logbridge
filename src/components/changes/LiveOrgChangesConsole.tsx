@@ -13,6 +13,7 @@ import {
   ChevronRight,
   Clock,
   Edit3,
+  ExternalLink,
   GitCommitHorizontal,
   Link2,
   Lock,
@@ -21,6 +22,7 @@ import {
   RotateCcw,
   Search,
   Unlink,
+  Webhook,
 } from 'lucide-react';
 import { useAuthSession } from '../../context/AuthSessionContext';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
@@ -47,6 +49,7 @@ import {
   CHANGE_TYPES,
   ChangeImpactApiError,
   ENVIRONMENT_TYPES,
+  INGESTION_SOURCES,
   analyzeChange,
   associationTone,
   formatUtcTimestamp,
@@ -55,14 +58,18 @@ import {
   getChangeAnalysis,
   getChangeStatusLabel,
   getChangeTypeLabel,
+  getIngestionSourceLabel,
+  ingestionSourceTone,
   linkIncidentToChange,
   listChanges,
+  safeExternalHttpUrl,
   statusTone,
   unlinkIncidentFromChange,
   type AssociationLevel,
   type ChangeAnalyzePayload,
   type ChangeDetailDto,
   type ChangeImpactAnalysisDto,
+  type ChangeIngestionSource,
   type ChangeStatus,
   type ChangeSummaryDto,
   type ChangeTimeRange,
@@ -127,6 +134,7 @@ export const LiveOrgChangesConsole: React.FC<LiveOrgChangesConsoleProps> = ({
   const [changeType, setChangeType] = useState<ChangeType | ''>('');
   const [status, setStatus] = useState<ChangeStatus | ''>('');
   const [environmentType, setEnvironmentType] = useState<EnvironmentTypeOption>('');
+  const [ingestionSource, setIngestionSource] = useState<ChangeIngestionSource | ''>('');
   const [serviceId, setServiceId] = useState('');
   const [environmentId, setEnvironmentId] = useState('');
   const [range, setRange] = useState<ChangeTimeRange>('');
@@ -255,6 +263,7 @@ export const LiveOrgChangesConsole: React.FC<LiveOrgChangesConsoleProps> = ({
         change_type: changeType || undefined,
         status: status || undefined,
         environment_type: environmentType || undefined,
+        ingestion_source: ingestionSource || undefined,
         service_id: serviceId || undefined,
         environment_id: environmentId || undefined,
         range: range || undefined,
@@ -296,6 +305,7 @@ export const LiveOrgChangesConsole: React.FC<LiveOrgChangesConsoleProps> = ({
     changeType,
     status,
     environmentType,
+    ingestionSource,
     serviceId,
     environmentId,
     range,
@@ -367,6 +377,7 @@ export const LiveOrgChangesConsole: React.FC<LiveOrgChangesConsoleProps> = ({
     setChangeType('');
     setStatus('');
     setEnvironmentType('');
+    setIngestionSource('');
     setServiceId('');
     setEnvironmentId('');
     setRange('');
@@ -516,6 +527,10 @@ export const LiveOrgChangesConsole: React.FC<LiveOrgChangesConsoleProps> = ({
   );
 
   const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
+  const safeSelectedDeploymentUrl = useMemo(
+    () => safeExternalHttpUrl(selectedChange?.deployment_url),
+    [selectedChange?.deployment_url]
+  );
 
   // If the primary registry call failed with 401/403/404/500, show the explicit LiveBackendErrorGate
   if (listError) {
@@ -583,7 +598,7 @@ export const LiveOrgChangesConsole: React.FC<LiveOrgChangesConsoleProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-2 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-8 gap-2 text-xs">
           <div className="relative xl:col-span-2">
             <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute top-1/2 -translate-y-1/2 start-2.5 pointer-events-none" />
             <input
@@ -594,7 +609,10 @@ export const LiveOrgChangesConsole: React.FC<LiveOrgChangesConsoleProps> = ({
                 setSearch(e.target.value);
                 setPage(1);
               }}
-              placeholder={t('جستجو در عنوان یا شناسه انتشار...', 'Search title or release ID...')}
+              placeholder={t(
+                'جستجو در عنوان، انتشار، شناسه رویداد یا کمیت...',
+                'Search title, release, event ID, or commit...'
+              )}
               className="w-full ps-8 pe-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
             />
           </div>
@@ -644,6 +662,23 @@ export const LiveOrgChangesConsole: React.FC<LiveOrgChangesConsoleProps> = ({
           >
             <option value="">{t('همه انواع محیط', 'All env types')}</option>
             {ENVIRONMENT_TYPES.filter((o) => o.value !== '').map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {t(opt.fa, opt.en)}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label={t('فیلتر منبع ثبت', 'Filter by ingestion source')}
+            value={ingestionSource}
+            onChange={(e) => {
+              setIngestionSource(e.target.value as ChangeIngestionSource | '');
+              setPage(1);
+            }}
+            className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
+          >
+            <option value="">{t('همه منابع ثبت', 'All sources')}</option>
+            {INGESTION_SOURCES.map((opt) => (
               <option key={opt.value} value={opt.value}>
                 {t(opt.fa, opt.en)}
               </option>
@@ -777,6 +812,25 @@ export const LiveOrgChangesConsole: React.FC<LiveOrgChangesConsoleProps> = ({
                         <span className="px-1.5 py-0.5 rounded bg-[var(--bg-panel)] text-[var(--text-secondary)] font-semibold">
                           {getChangeTypeLabel(item.change_type, t)}
                         </span>
+                        <StatusBadge
+                          label={getIngestionSourceLabel(
+                            item.ingestion_source,
+                            t,
+                            item.verification_status
+                          )}
+                          tone={ingestionSourceTone(
+                            item.ingestion_source,
+                            item.verification_status
+                          )}
+                        />
+                        {item.provider && (
+                          <span
+                            className="px-1.5 py-0.5 rounded bg-[var(--bg-panel)] text-[var(--text-secondary)] font-mono"
+                            dir="ltr"
+                          >
+                            {item.provider}
+                          </span>
+                        )}
                         {item.environment_type && (
                           <span className="px-1.5 py-0.5 rounded bg-[var(--bg-panel)] text-[var(--text-secondary)] font-mono">
                             {item.environment_type}
@@ -785,6 +839,14 @@ export const LiveOrgChangesConsole: React.FC<LiveOrgChangesConsoleProps> = ({
                         {item.release_identifier && (
                           <span className="font-mono text-[var(--text-muted)]" dir="ltr">
                             {item.release_identifier}
+                          </span>
+                        )}
+                        {item.commit_sha && (
+                          <span
+                            className="px-1.5 py-0.5 rounded bg-[var(--bg-panel)] font-mono text-[var(--text-muted)]"
+                            dir="ltr"
+                          >
+                            {item.commit_sha.slice(0, 7)}
                           </span>
                         )}
                         {item.latest_analysis && (
@@ -895,6 +957,17 @@ export const LiveOrgChangesConsole: React.FC<LiveOrgChangesConsoleProps> = ({
                           label={getChangeTypeLabel(selectedChange.change_type, t)}
                           tone="info"
                         />
+                        <StatusBadge
+                          label={getIngestionSourceLabel(
+                            selectedChange.ingestion_source,
+                            t,
+                            selectedChange.verification_status
+                          )}
+                          tone={ingestionSourceTone(
+                            selectedChange.ingestion_source,
+                            selectedChange.verification_status
+                          )}
+                        />
                         {selectedChange.environment_type && (
                           <StatusBadge label={selectedChange.environment_type} tone="neutral" mono />
                         )}
@@ -989,6 +1062,106 @@ export const LiveOrgChangesConsole: React.FC<LiveOrgChangesConsoleProps> = ({
                     </div>
                   </div>
                 </section>
+
+                {/* CI/CD Ingestion & Provenance Card */}
+                {(selectedChange.ingestion_source === 'webhook' ||
+                  Boolean(selectedChange.provider) ||
+                  Boolean(selectedChange.external_event_id) ||
+                  Boolean(selectedChange.commit_sha) ||
+                  Boolean(safeSelectedDeploymentUrl)) && (
+                  <section
+                    aria-label={t('منبع و اصالت رویداد CI/CD', 'Ingestion & Provenance')}
+                    className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-4 space-y-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 font-extrabold text-[var(--text-primary)]">
+                        <Webhook className="w-4 h-4 text-emerald-600 shrink-0" />
+                        <h3>{t('منبع و اصالت رویداد CI/CD', 'Ingestion & Provenance')}</h3>
+                      </div>
+                      <StatusBadge
+                        label={getIngestionSourceLabel(
+                          selectedChange.ingestion_source,
+                          t,
+                          selectedChange.verification_status
+                        )}
+                        tone={ingestionSourceTone(
+                          selectedChange.ingestion_source,
+                          selectedChange.verification_status
+                        )}
+                        dot
+                      />
+                    </div>
+
+                    <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 pt-2 border-t border-[var(--border-subtle)]">
+                      <div>
+                        <dt className="text-[10px] font-bold uppercase text-[var(--text-muted)]">
+                          {t('ارائه‌دهنده / منبع', 'Provider')}
+                        </dt>
+                        <dd className="font-mono text-[11px] text-[var(--text-primary)] break-all" dir="ltr">
+                          {selectedChange.provider || '—'}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-[10px] font-bold uppercase text-[var(--text-muted)]">
+                          {t('شناسه رویداد / استقرار', 'External Event ID')}
+                        </dt>
+                        <dd className="font-mono text-[11px] text-[var(--text-primary)] break-all" dir="ltr">
+                          {selectedChange.external_event_id || '—'}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-[10px] font-bold uppercase text-[var(--text-muted)]">
+                          {t('شناسه کمیت / نسخه', 'Commit / Revision')}
+                        </dt>
+                        <dd className="font-mono text-[11px] text-[var(--text-primary)] break-all" dir="ltr">
+                          {selectedChange.commit_sha || '—'}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-[10px] font-bold uppercase text-[var(--text-muted)]">
+                          {t('وضعیت استقرار', 'Deployment Status')}
+                        </dt>
+                        <dd className="font-semibold text-[var(--text-primary)]">
+                          {getChangeStatusLabel(selectedChange.status, t)}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-[10px] font-bold uppercase text-[var(--text-muted)]">
+                          {t('زمان رویداد', 'Event Timestamp')}
+                        </dt>
+                        <dd className="font-mono text-[11px]" dir="ltr">
+                          {formatUtcTimestamp(selectedChange.event_timestamp, lang)}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-[10px] font-bold uppercase text-[var(--text-muted)]">
+                          {t('زمان دریافت (Ingested)', 'Ingested At')}
+                        </dt>
+                        <dd className="font-mono text-[11px]" dir="ltr">
+                          {formatUtcTimestamp(selectedChange.ingested_at, lang)}
+                        </dd>
+                      </div>
+                    </dl>
+
+                    {safeSelectedDeploymentUrl && (
+                      <div className="pt-2 border-t border-[var(--border-subtle)] flex items-center gap-2 min-w-0">
+                        <span className="text-[10px] font-bold uppercase text-[var(--text-muted)] shrink-0">
+                          {t('پیوند استقرار', 'Deployment URL')}
+                        </span>
+                        <a
+                          href={safeSelectedDeploymentUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          dir="ltr"
+                          className="inline-flex items-center gap-1 font-mono text-[11px] text-emerald-700 dark:text-emerald-300 hover:underline truncate"
+                        >
+                          <span className="truncate">{safeSelectedDeploymentUrl}</span>
+                          <ExternalLink className="w-3 h-3 shrink-0" />
+                        </a>
+                      </div>
+                    )}
+                  </section>
+                )}
 
                 {/* Rollback Info Card */}
                 {(selectedChange.rollback_plan ||

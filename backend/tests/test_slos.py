@@ -5,7 +5,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
-from datetime import timedelta
+from datetime import UTC, timedelta
 
 import pytest
 from django.contrib.auth import get_user_model
@@ -157,8 +157,15 @@ def _seed_metric_series(
     )
 
 
-def _seed_metric_point(*, series: MetricSeries, timestamp, value: float, tag: str) -> MetricPoint:
-    return MetricPoint.objects.create(
+def _seed_metric_point(
+    *,
+    series: MetricSeries,
+    timestamp,
+    value: float,
+    tag: str,
+    bypass_validation: bool = False,
+) -> MetricPoint:
+    point = MetricPoint(
         organization=series.organization,
         service=series.service,
         environment=series.environment,
@@ -167,6 +174,10 @@ def _seed_metric_point(*, series: MetricSeries, timestamp, value: float, tag: st
         value=value,
         point_fingerprint=hashlib.sha256(f"{series.id}:{tag}".encode()).hexdigest(),
     )
+    if bypass_validation:
+        return MetricPoint.objects.bulk_create([point])[0]
+    point.save()
+    return point
 
 
 @pytest.mark.django_db
@@ -626,7 +637,7 @@ def test_slo_intelligence_forecasting_burn_velocity_service_rollup_and_rbac() ->
         source_service=svc_api,
         target_service=svc_db,
         dependency_type=ServiceDependency.DependencyType.HARD,
-        protocol="postgresql",
+        protocol=ServiceDependency.Protocol.SQL,
         status=ServiceDependency.Status.ACTIVE,
         created_by=owner,
     )
@@ -1324,7 +1335,7 @@ def test_phase441_recovery_watch_tier_stale_drivers_and_atomic_bulk_evaluate() -
             cred=cred,
             event_type="bill.tx",
             severity="info",
-            occurred_at=now - timedelta(hours=2, minutes=idx % 90),
+            occurred_at=now - timedelta(seconds=idx * 2 + 1),
             source_event_id=f"bill-rec-{idx}",
         )
 
@@ -1387,8 +1398,20 @@ def test_phase442_deep_slo_math_invalid_metrics_dst_and_stale_guard() -> None:
         temporality=MetricSeries.Temporality.DELTA,
     )
     _seed_metric_point(series=bad_only_series, timestamp=now - timedelta(minutes=20), value=-5.0, tag="neg-1")
-    _seed_metric_point(series=bad_only_series, timestamp=now - timedelta(minutes=10), value=float("nan"), tag="nan-1")
-    _seed_metric_point(series=bad_only_series, timestamp=now - timedelta(minutes=5), value=float("inf"), tag="inf-1")
+    _seed_metric_point(
+        series=bad_only_series,
+        timestamp=now - timedelta(minutes=10),
+        value=float("nan"),
+        tag="nan-1",
+        bypass_validation=True,
+    )
+    _seed_metric_point(
+        series=bad_only_series,
+        timestamp=now - timedelta(minutes=5),
+        value=float("inf"),
+        tag="inf-1",
+        bypass_validation=True,
+    )
 
     inv_resp = owner_client.post(
         "/api/v1/organizations/math-p442/slos/",
@@ -1402,6 +1425,7 @@ def test_phase442_deep_slo_math_invalid_metrics_dst_and_stale_guard() -> None:
             "evaluation_config": {
                 "telemetry_source": "metrics",
                 "total_metric_name": "edge.invalid.total",
+                "bad_metric_name": "edge.invalid.bad",
                 "min_events": 10,
                 "alerting_enabled": False,
             },
@@ -1423,6 +1447,7 @@ def test_phase442_deep_slo_math_invalid_metrics_dst_and_stale_guard() -> None:
         metric_type=MetricSeries.MetricType.SUM,
         temporality=MetricSeries.Temporality.CUMULATIVE,
     )
+    _seed_metric_point(series=cum_zero, timestamp=now - timedelta(days=8), value=100.0, tag="cz-prior")
     _seed_metric_point(series=cum_zero, timestamp=now - timedelta(minutes=30), value=-10.0, tag="cz-neg")
     _seed_metric_point(series=cum_zero, timestamp=now - timedelta(minutes=20), value=100.0, tag="cz-1")
     _seed_metric_point(series=cum_zero, timestamp=now - timedelta(minutes=10), value=100.0, tag="cz-2")
@@ -1438,6 +1463,7 @@ def test_phase442_deep_slo_math_invalid_metrics_dst_and_stale_guard() -> None:
             "evaluation_config": {
                 "telemetry_source": "metrics",
                 "total_metric_name": "edge.cum.zero",
+                "bad_metric_name": "edge.cum.bad",
                 "min_events": 10,
                 "alerting_enabled": False,
             },
@@ -1532,9 +1558,11 @@ def test_phase442_deep_slo_math_invalid_metrics_dst_and_stale_guard() -> None:
         created_by=owner,
     )
     snap_dst = evaluate_slo(
-        slo_dst,
-        now=datetime(2026, 11, 3, 12, 0, tzinfo=timezone.utc),
-    )
+        organization=org,
+        actor=owner,
+        slo_id=slo_dst.id,
+        evaluated_at=datetime(2026, 11, 3, 12, 0, tzinfo=UTC),
+    )["latest_evaluation"]
     assert snap_dst.data_status == SLOEvaluationSnapshot.DataStatus.HEALTHY
     dates_populated = {pt["date"]: pt["total_events"] for pt in snap_dst.daily_series if pt["total_events"] > 0}
     assert dates_populated == {"2026-11-01": 10, "2026-11-02": 10}
@@ -1653,7 +1681,7 @@ def test_phase442_active_incident_preservation_restricted_env_and_query_budget()
             cred=cred,
             event_type="gw.req",
             severity="info",
-            occurred_at=now - timedelta(hours=3, minutes=idx % 120),
+            occurred_at=now - timedelta(seconds=idx * 2 + 1),
             source_event_id=f"gw-rec-{idx}",
         )
     rec_resp = owner_client.post(f"/api/v1/organizations/guard-p442/slos/{slo_id}/evaluate/")
@@ -1680,6 +1708,12 @@ def test_phase442_active_incident_preservation_restricted_env_and_query_budget()
         name="Env SLO Only",
         scope_type=ScopeType.ENVIRONMENT,
         permission_codes=["slo.view"],
+    )
+    grant_service_access(
+        organization=org,
+        actor=owner,
+        service_id=svc_api.id,
+        organization_membership_id=mem.id,
     )
     grant_environment_access(
         organization=org,
@@ -1891,5 +1925,3 @@ def test_phase442_reliability_intelligence_explanations_history_actions_and_blas
     org_intel = owner_client.get("/api/v1/organizations/intel-p442/slos/intelligence/").json()
     assert org_intel["summary"]["status_transitions_detected"] >= 1
     assert org_intel["summary"]["degraded_upstream_impacted_slos"] >= 1
-
-

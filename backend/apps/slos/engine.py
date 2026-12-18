@@ -451,6 +451,10 @@ def compute_slo_evaluation(
             )
             skipped_invalid_samples += total_skipped
             sub_contribs: list[tuple[datetime, float]] = []
+            extra_bad_contribs: list[tuple[datetime, float]] = []
+            has_both_good_bad = bool(
+                config.get("good_metric_name") and config.get("bad_metric_name")
+            )
             sub_mode = "good"
             if config.get("good_metric_name"):
                 sub_mode = "good"
@@ -462,6 +466,15 @@ def compute_slo_evaluation(
                     attribute_match=attribute_match,
                 )
                 skipped_invalid_samples += sub_skipped
+                if has_both_good_bad:
+                    extra_bad_contribs, _, _, extra_bad_skipped = _query_metric_contributions(
+                        slo=slo,
+                        metric_name=str(config["bad_metric_name"]),
+                        window_start=window_start,
+                        window_end=window_end,
+                        attribute_match=attribute_match,
+                    )
+                    skipped_invalid_samples += extra_bad_skipped
             elif config.get("bad_metric_name"):
                 sub_mode = "bad"
                 sub_contribs, _, _, sub_skipped = _query_metric_contributions(
@@ -493,7 +506,10 @@ def compute_slo_evaluation(
                         day_good[day_key] += delta
                         if ts >= short_window_start:
                             short_good += delta
-                    if good_total > total_count:
+                    observed_bad_total = sum(delta for _, delta in extra_bad_contribs)
+                    if good_total > total_count or (
+                        has_both_good_bad and (good_total + observed_bad_total) > total_count
+                    ):
                         metadata["good_bad_skew_adjusted"] = True
                     good_total = min(good_total, total_count)
                     bad_total = max(0.0, total_count - good_total)

@@ -29,6 +29,7 @@ from apps.changes.engine import (
     compute_change_impact_payload,
     filter_analysis_for_actor,
 )
+from apps.changes.ingestion_core import ChangeIngestionValidationError, normalize_provider
 from apps.changes.models import (
     DEFAULT_ANALYSIS_WINDOW_MINUTES,
     MAX_ANALYSIS_WINDOW_MINUTES,
@@ -340,6 +341,8 @@ def list_change_events(
     service_id: uuid.UUID | None = None,
     environment_id: uuid.UUID | None = None,
     environment_type: str | None = None,
+    ingestion_source: str | None = None,
+    provider: str | None = None,
     range_key: str | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
@@ -384,6 +387,20 @@ def list_change_events(
                 {"environment_type": [f"Unsupported environment_type '{environment_type}'."]}
             )
         environment_type = cleaned_env_type
+    if ingestion_source:
+        cleaned_source = ingestion_source.strip().lower()
+        if cleaned_source not in ChangeEvent.IngestionSource.values:
+            raise ValidationError(
+                {"ingestion_source": [f"Unsupported ingestion_source '{ingestion_source}'."]}
+            )
+        ingestion_source = cleaned_source
+    if provider and provider.strip():
+        try:
+            provider = normalize_provider(provider, field="provider")
+        except ChangeIngestionValidationError as exc:
+            raise ValidationError({"provider": [exc.message]}) from exc
+    else:
+        provider = None
 
     resolved_since = ensure_utc_aware(since) if since is not None else None
     resolved_until = ensure_utc_aware(until) if until is not None else None
@@ -412,6 +429,10 @@ def list_change_events(
             Q(environment_type=environment_type)
             | Q(affected_service_links__environment__environment_type=environment_type)
         )
+    if ingestion_source:
+        qs = qs.filter(ingestion_source=ingestion_source)
+    if provider:
+        qs = qs.filter(provider=provider)
     if resolved_since is not None:
         qs = qs.filter(started_at__gte=resolved_since)
     if resolved_until is not None:
@@ -422,6 +443,9 @@ def list_change_events(
             Q(title__icontains=term)
             | Q(description__icontains=term)
             | Q(release_identifier__icontains=term)
+            | Q(external_event_id__icontains=term)
+            | Q(commit_sha__icontains=term)
+            | Q(provider__icontains=term)
             | Q(initiator_label__icontains=term)
             | Q(affected_service_links__service__name__icontains=term)
             | Q(affected_service_links__service__slug__icontains=term)

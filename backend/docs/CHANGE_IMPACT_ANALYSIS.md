@@ -28,7 +28,7 @@ Dependencies:
 - `("services", "0002_service_dependency_mapping_and_history")`
 - `settings.AUTH_USER_MODEL`
 
-Registered in `backend/scripts/verify_postgres_schema.py` (totals updated from `64` to `68` tables, `155` to `168` constraints, and `60` to `68` indexes).
+Registered in `backend/scripts/verify_postgres_schema.py` (totals updated to `69` tables, `174` constraints, and `70` indexes including Phase 4.8 migration `0002_phase4_8_change_ingestion`).
 
 ### Tables (4)
 1. **`changes_change_event`** (`ChangeEvent`): Core operational change record with 8 `change_type` values (`deployment`, `release`, `configuration`, `infrastructure`, `database_migration`, `network`, `security_policy`, `maintenance`), 6 `status` values (`planned`, `in_progress`, `completed`, `rolled_back`, `failed`, `cancelled`), optional `environment_type`, UTC timestamps (`started_at`, `completed_at`, `rolled_back_at`), initiator membership / external `initiator_label`, `release_identifier`, `rollback_plan`, `rollback_reference`, sanitized `metadata` (capped at 32 keys), and `created_by` / `updated_by`.
@@ -99,7 +99,7 @@ All endpoints sit under `/api/v1/organizations/<slug>/` and require `IsAuthentic
 
 | Method | Path | Purpose | Status |
 | --- | --- | --- | --- |
-| `GET` | `changes/` | Paginated registry with `search`, `change_type`, `status`, `service_id`, `environment_id`, `environment_type`, `range`, `since`, `until`, `page`, `page_size`. | `200` |
+| `GET` | `changes/` | Paginated registry with `search` (includes `external_event_id`, `commit_sha`, `provider`), `change_type`, `status`, `service_id`, `environment_id`, `environment_type`, `ingestion_source` (`manual`/`webhook`), `provider`, `range`, `since`, `until`, `page`, `page_size`. | `200` |
 | `POST` | `changes/` | Register a change event (optional `auto_analyze=true`). | `201` |
 | `GET` | `changes/<uuid:change_id>/` | Full detail, `linked_incidents`, `latest_analysis`, `analysis_history`, `capabilities`. | `200` |
 | `PATCH` | `changes/<uuid:change_id>/` | Partial update of change fields and/or affected services. | `200` |
@@ -261,3 +261,59 @@ All endpoints sit under `/api/v1/organizations/<slug>/` and require `IsAuthentic
   - Change-freeze and high-risk-window advisory indicators (reusing `AlertSuppressionRule` maintenance schedules and active SLO burn status).
   - Cross-change trend analytics (change failure/rollback rate by service, strictly from observed status transitions).
   - Optional operator feedback loop on linked incidents (mirroring `IncidentCorrelationDecision`) to calibrate deterministic threshold defaults empirically.
+
+---
+
+## Phase 4.8 — CI/CD Change Event Ingestion
+
+Phase 4.8 adds a provider-neutral, authenticated webhook ingestion path feeding directly into the existing `ChangeEvent` registry, deterministic `ChangeImpactAnalysis` snapshots, Incident reverse lookup, and Post-Incident Review workflows without introducing a parallel change store.
+
+### Architecture & Data Model Reuse
+
+- Migration: `backend/apps/changes/migrations/0002_phase4_8_change_ingestion.py` (registered in `backend/scripts/verify_postgres_schema.py`: `69` tables, `174` constraints, `70` indexes).
+- **`ChangeIngestionCredential`** (`changes_ingestion_credential`): Dedicated, hard-delete-blocked, revocable, rotatable webhook credential scoped to an `Organization` and optionally pinned to `service`, `environment`, and/or `provider`. Kept separate from telemetry `IngestionCredential` for least privilege. Stores only a per-credential random 32-byte `secret_salt` and SHA-256 `secret_hash`; no plaintext signing secret is persisted.
+- **`ChangeEvent` additive columns**: `ingestion_source` (`manual` | `webhook`), `provider`, `external_event_id`, `commit_sha`, `deployment_url` (validated strictly as `http://` or `https://` without embedded credentials), `event_timestamp`, `ingested_at`, and optional `ingestion_credential`.
+- **Database-enforced idempotency**: Partial `UniqueConstraint` `uniq_chg_event_webhook_ext_id` on `(organization, provider, external_event_id)` where `ingestion_source="webhook"` and `external_event_id != ""`. Concurrent deliveries resolve safely via nested savepoint `IntegrityError` handling and return `200 OK` with `"idempotent_replay": true`.
+- **Pure-Python core**: `backend/apps/changes/ingestion_core.py` (zero Django imports) handles RFC 5869 HKDF-SHA256 secret derivation, HMAC-SHA256 verification, replay-window validation, strict URL validation, bounded UTF-8 JSON parsing (max `65,536` bytes, max depth `16`, rejecting `NaN`/`Infinity`), recursive metadata scrubbing (stripping secret-like/reserved keys), and provider/type/status alias normalization.
+
+### API Endpoints
+
+| Method | Path | Auth / RBAC | Status |
+| --- | --- | --- | --- |
+| `POST` | `/api/v1/changes/webhooks/ingest/` | `X-LogBridge-Key-Id`, `X-LogBridge-Timestamp`, `X-LogBridge-Signature: sha256=<hex>` (query-param credentials rejected with `401`) | `201` created, `200` duplicate replay |
+| `GET` | `/api/v1/organizations/<slug>/changes/ingestion-credentials/` | JWT + `change.view` + (`integration.view` or `integration.secret.manage`); metadata only (never returns secret, salt, or hash) | `200` |
+| `POST` | `/api/v1/organizations/<slug>/changes/ingestion-credentials/` | JWT + operational org + `change.create` + `integration.secret.manage`; returns one-time `signing_secret` | `201` |
+| `POST` | `/api/v1/organizations/<slug>/changes/ingestion-credentials/<uuid:credential_id>/rotate/` | JWT + operational org + `change.create` + `integration.secret.manage`; marks previous credential `rotated` and returns new one-time `signing_secret` | `201` |
+| `POST` | `/api/v1/organizations/<slug>/changes/ingestion-credentials/<uuid:credential_id>/revoke/` | JWT + operational org + `change.create` + `integration.secret.manage`; immediately disables credential | `200` |
+
+### Signing Formula & Replay Protection
+
+```text
+signature = "sha256=" + hex(HMAC-SHA256(signing_secret, f"{timestamp}.{raw_body}"))
+```
+
+- `X-LogBridge-Timestamp` accepts Unix epoch seconds or timezone-aware ISO-8601 UTC/offset timestamps and must fall within `±300` seconds (configurable via `CHANGE_WEBHOOK_MAX_SKEW_SECONDS`).
+- Signing secrets are derived from `CHANGE_WEBHOOK_SIGNING_KEY` (optional; falls back to domain-separated HKDF-SHA256 from `DJANGO_SECRET_KEY`). Verification checks `secret_hash` before HMAC comparison so an unexpected master-key change fails closed with `401`.
+- Rate limiting uses DRF throttle scope `change_webhook` (`CHANGE_WEBHOOK_THROTTLE_RATE`, default `120/minute`, keyed by `key_id:ip`).
+- When `auto_analyze` is `true` (default), a `ChangeImpactAnalysis` snapshot runs only if the credential issuer still holds an active membership and `change.analyze` on all affected targets (no privilege escalation).
+
+### Example `curl` Delivery
+
+```bash
+TS=$(date -u +%s)
+BODY='{"provider":"github_actions","event_id":"gha-run-9001","change_type":"deploy","status":"success","service":"billing-api","environment":"production","release":"v2.4.0","commit_sha":"a1b2c3d4e5f6","deployment_url":"https://github.com/acme/billing/actions/runs/9001","started_at":"2026-12-18T12:00:00Z"}'
+SIG="sha256=$(printf '%s.%s' "$TS" "$BODY" | openssl dgst -sha256 -hmac "$LOGBRIDGE_SIGNING_SECRET" -hex | awk '{print $NF}')"
+
+curl -sS -X POST "https://api.example.com/api/v1/changes/webhooks/ingest/" \
+  -H "Content-Type: application/json" \
+  -H "X-LogBridge-Key-Id: $LOGBRIDGE_KEY_ID" \
+  -H "X-LogBridge-Timestamp: $TS" \
+  -H "X-LogBridge-Signature: $SIG" \
+  --data-binary "$BODY"
+```
+
+### Verification Status (Honest Reporting)
+
+- **Implemented & Statically Checked**: Backend models, migration `0002_phase4_8_change_ingestion`, schema script updates, ingestion services, views, URLs, `backend/tests/test_change_ingestion.py`, frontend provenance UI, and `src/tests/changeIngestion.test.tsx`.
+- **Runtime Tested**: Pure-Python `ingestion_core` checks and frontend Vitest/build/lint checks.
+- **CI Verified**: **Pending (NOT READY)** — Django system checks, `makemigrations --check --dry-run`, PostgreSQL 16 migrations, `verify_postgres_schema.py`, `pytest`, and `ruff` require execution in GitHub Actions or a provisioned Python/PostgreSQL 16 environment.

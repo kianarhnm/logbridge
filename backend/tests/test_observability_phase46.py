@@ -45,7 +45,11 @@ from apps.rbac.resource_grant_services import (
     grant_environment_access,
     grant_service_access,
 )
-from apps.rbac.services import assign_role_to_membership, create_custom_role, sync_permission_catalog
+from apps.rbac.services import (
+    assign_role_to_membership,
+    create_custom_role,
+    sync_permission_catalog,
+)
 from apps.services.models import Environment, Service
 from apps.services.services import (
     create_environment,
@@ -706,7 +710,7 @@ def test_phase46_golden_signals_metrics_logs_traces_anomalies_and_rbac_isolation
         org=org,
         service_name="Gateway API",
     )
-    svc_api, stg_env, prd_env, stg_token, prd_token = (
+    svc_api, stg_env, _prd_env, stg_token, prd_token = (
         fx_api.service,
         fx_api.staging,
         fx_api.prod,
@@ -1498,3 +1502,16 @@ def test_phase461_rbac_slicing_and_golden_signal_math_regressions() -> None:
     )
     assert res_a["anomaly"] is not None and res_b["anomaly"] is not None
     assert res_a["anomaly"]["id"] != res_b["anomaly"]["id"]
+
+
+def test_normalize_error_signature_collapses_unit_suffixed_numbers() -> None:
+    """Error signature clustering collapses telemetry-unit numbers while keeping tokens like 5xx/v4.1."""
+    from apps.telemetry.observability import _normalize_error_signature
+
+    sig_a = _normalize_error_signature("Connection timeout after 300ms on shard 0")
+    sig_b = _normalize_error_signature("Connection timeout after 302ms on shard 4")
+    assert sig_a == sig_b == "Connection timeout after <n>ms on shard <n>"
+    assert _normalize_error_signature("HTTP 5xx from TLS v4 http_500") == (
+        "HTTP 5xx from TLS v4 http_500"
+    )
+    assert _normalize_error_signature("Payload 12.5MB took 0.45s") == "Payload <n>MB took <n>s"

@@ -10,11 +10,29 @@ from apps.changes.views import (
     ChangeImpactAnalyzeView,
     ChangeIncidentLinkDeleteView,
     ChangeIncidentLinkListCreateView,
+    ChangeIngestionCredentialListCreateView,
+    ChangeIngestionCredentialRevokeView,
+    ChangeIngestionCredentialRotateView,
     IncidentRelatedChangesListView,
 )
 
 urlpatterns = [
     path("changes/", ChangeEventListCreateView.as_view(), name="change-list-create"),
+    path(
+        "changes/ingestion-credentials/",
+        ChangeIngestionCredentialListCreateView.as_view(),
+        name="change-ingestion-credential-list-create",
+    ),
+    path(
+        "changes/ingestion-credentials/<uuid:credential_id>/rotate/",
+        ChangeIngestionCredentialRotateView.as_view(),
+        name="change-ingestion-credential-rotate",
+    ),
+    path(
+        "changes/ingestion-credentials/<uuid:credential_id>/revoke/",
+        ChangeIngestionCredentialRevokeView.as_view(),
+        name="change-ingestion-credential-revoke",
+    ),
     path("changes/<uuid:change_id>/", ChangeEventDetailView.as_view(), name="change-detail"),
     path(
         "changes/<uuid:change_id>/analyze/",

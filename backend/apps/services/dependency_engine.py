@@ -80,6 +80,7 @@ def compute_services_health_map(
     telemetry_lookback_days: int = 7,
     actor: Any | None = None,
     resource_access_policy: Any | None = None,
+    exclude_rule_ids: set[uuid.UUID] | None = None,
 ) -> dict[uuid.UUID, ServiceHealthSummary]:
     """Compute honest, non-fabricated service health summaries from live repository data."""
     if not services:
@@ -147,15 +148,14 @@ def compute_services_health_map(
     alerts_by_svc: dict[uuid.UUID, list[str]] = {}
     alt_scope_q = _scope_q("alerts.view")
     if alt_scope_q is not None:
-        for svc_id, sev in (
-            Alert.objects.filter(
-                organization=organization,
-                service_id__in=service_ids,
-                status__in=Alert.ACTIVE_STATUSES,
-            )
-            .filter(alt_scope_q)
-            .values_list("service_id", "severity")
-        ):
+        alt_qs = Alert.objects.filter(
+            organization=organization,
+            service_id__in=service_ids,
+            status__in=Alert.ACTIVE_STATUSES,
+        ).filter(alt_scope_q)
+        if exclude_rule_ids:
+            alt_qs = alt_qs.exclude(rule_id__in=exclude_rule_ids)
+        for svc_id, sev in alt_qs.values_list("service_id", "severity"):
             alerts_by_svc.setdefault(svc_id, []).append(sev)
 
     slo_scope_q = _scope_q("slo.view")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import timedelta
 
@@ -23,6 +24,7 @@ from apps.alerts.models import (
 )
 from apps.alerts.services import (
     create_alert_rule,
+    evaluate_alerts_for_log_event,
     evaluate_alerts_for_metric_series,
     evaluate_organization_alert_rules,
     list_alert_evaluations,
@@ -31,6 +33,7 @@ from apps.alerts.services import (
 )
 from apps.incidents.models import Incident
 from apps.incidents.services import correlate_alert_to_incident
+from apps.monitoring.models import OrganizationModule
 from apps.monitoring.services import (
     activate_organization_module,
     assign_service_monitoring_module,
@@ -45,7 +48,7 @@ from apps.rbac.resource_grant_services import (
     grant_environment_access,
     grant_service_access,
 )
-from apps.rbac.services import assign_role_to_membership, create_custom_role, sync_permission_catalog
+from apps.rbac.services import create_custom_role, sync_permission_catalog
 from apps.services.models import Environment, Service
 from apps.services.services import (
     create_environment,
@@ -53,7 +56,13 @@ from apps.services.services import (
     create_service_dependency,
 )
 from apps.slos.services import create_slo, evaluate_slo
-from apps.telemetry.models import LogEvent, MetricPoint, MetricSeries
+from apps.telemetry.models import (
+    IngestionCredential,
+    LogEvent,
+    MetricPoint,
+    MetricSeries,
+    RawTelemetryRecord,
+)
 from apps.telemetry.services import create_ingestion_credential
 
 User = get_user_model()
@@ -124,11 +133,16 @@ def _setup_service_with_envs(
         environment_type=Environment.EnvironmentType.PRODUCTION,
     )
     for mod in modules:
-        activate_organization_module(
+        if not OrganizationModule.objects.filter(
             organization=org,
-            actor=owner,
             module_code=mod,
-        )
+            is_active=True,
+        ).exists():
+            activate_organization_module(
+                organization=org,
+                actor=owner,
+                module_code=mod,
+            )
         assign_service_monitoring_module(
             organization=org,
             actor=owner,
@@ -295,16 +309,30 @@ def test_metric_non_finite_and_negative_values_fail_closed() -> None:
         name="api_latency_ms",
         metric_type=MetricSeries.MetricType.GAUGE,
         unit="ms",
+        series_fingerprint=hashlib.sha256(
+            f"{org.id}:{service.id}:{staging.id}:api_latency_ms".encode()
+        ).hexdigest(),
     )
-    pt = MetricPoint.objects.create(
+    pt = MetricPoint.objects.bulk_create(
+        [
+            MetricPoint(
+                organization=org,
+                service=service,
+                environment=staging,
+                series=series,
+                value=float("nan"),
+                timestamp=timezone.now(),
+                point_fingerprint=hashlib.sha256(f"{series.id}:nan-1".encode()).hexdigest(),
+            )
+        ]
+    )[0]
+    evals = evaluate_alerts_for_metric_series(
         organization=org,
         service=service,
         environment=staging,
         series=series,
-        value=float("nan"),
-        timestamp=timezone.now(),
+        latest_point=pt,
     )
-    evals = evaluate_alerts_for_metric_series(metric_series=series, points=[pt])
     assert len(evals) == 1
     assert evals[0].outcome == AlertRuleEvaluation.Outcome.INSUFFICIENT_TELEMETRY
     assert evals[0].matched is False
@@ -454,18 +482,34 @@ def test_suppression_window_lifecycle_expired_critical_and_security_guardrails()
     ).exists()
 
     # 2) Critical SECURITY signal CANNOT be silenced by wildcard (non-security) window!
-    code, _ = _post_webhook(
-        key_id=key_id,
-        secret=secret,
-        payload={
-            "source_event_id": "sup-sec-1",
-            "monitoring_module": CanonicalModule.SECURITY,
-            "event_type": "auth_bypass",
-            "severity": "critical",
-            "message": "critical security signal must bypass wildcard window",
-        },
+    # Generic webhook ingestion intentionally pins monitoring_module to 'software', so seed a
+    # persisted security-module LogEvent directly and evaluate alert rules against it.
+    stg_cred = IngestionCredential.objects.get(key_id=key_id)
+    sec_raw = RawTelemetryRecord.objects.create(
+        organization=org,
+        credential=stg_cred,
+        service=service,
+        environment=staging,
+        payload_bytes=128,
+        payload={"source_event_id": "sup-sec-1", "event_type": "auth_bypass"},
+        payload_hash=hashlib.sha256(b"sup-sec-1-raw").hexdigest(),
+        processing_status=RawTelemetryRecord.ProcessingStatus.PROCESSED,
     )
-    assert code == 201
+    sec_event = LogEvent.objects.create(
+        organization=org,
+        service=service,
+        environment=staging,
+        raw_record=sec_raw,
+        monitoring_module=CanonicalModule.SECURITY,
+        source_event_id="sup-sec-1",
+        event_type="auth_bypass",
+        severity=LogEvent.Severity.CRITICAL,
+        message="critical security signal must bypass wildcard window",
+        occurred_at=now,
+        received_at=now,
+        fingerprint=hashlib.sha256(f"{service.id}:sup-sec-1".encode()).hexdigest(),
+    )
+    evaluate_alerts_for_log_event(sec_event)
     assert Alert.objects.filter(organization=org, rule=sec_rule).count() == 1
 
     # 3) Revoke window -> software error immediately fires alert
@@ -628,16 +672,23 @@ def test_alert_routing_assignment_validation_and_overdue_escalation() -> None:
 
     viewer_role = create_custom_role(
         organization=org,
-        name="Alert Responder",
-        scope_type=ScopeType.ORGANIZATION,
-        permission_codes=["alerts.view", "alerts.manage"],
-        created_by=owner,
-    )
-    assign_role_to_membership(
-        organization=org,
-        membership=responder_mem,
-        role=viewer_role,
         actor=owner,
+        name="Alert Responder",
+        scope_type=ScopeType.SERVICE,
+        permission_codes=["alerts.view", "alerts.manage"],
+    )
+    responder_grant = grant_service_access(
+        organization=org,
+        actor=owner,
+        service_id=service.id,
+        organization_membership_id=responder_mem.id,
+    )
+    assign_role_to_service_grant(
+        organization=org,
+        actor=owner,
+        service_id=service.id,
+        grant_id=responder_grant.id,
+        role_id=viewer_role.id,
     )
 
     rule = create_alert_rule(
@@ -853,22 +904,29 @@ def test_rbac_filtered_alert_grouping_and_n_plus_one_query_bounds() -> None:
     # Grant stg_user alerts.view ONLY on svc_a / stg_a (NOT prod_a, NOT svc_b, NOT incident.view)
     env_alert_role = create_custom_role(
         organization=org,
+        actor=owner,
         name="Env Alert Viewer",
         scope_type=ScopeType.ENVIRONMENT,
         permission_codes=["alerts.view"],
-        created_by=owner,
+    )
+    grant_service_access(
+        organization=org,
+        actor=owner,
+        service_id=svc_a.id,
+        organization_membership_id=stg_mem.id,
     )
     grant = grant_environment_access(
         organization=org,
-        membership=stg_mem,
-        environment=stg_a,
         actor=owner,
+        environment_id=stg_a.id,
+        organization_membership_id=stg_mem.id,
     )
     assign_role_to_environment_grant(
         organization=org,
-        grant=grant,
-        role=env_alert_role,
         actor=owner,
+        environment_id=stg_a.id,
+        grant_id=grant.id,
+        role_id=env_alert_role.id,
     )
 
     rule_a = create_alert_rule(
@@ -958,15 +1016,26 @@ def test_rbac_filtered_alert_grouping_and_n_plus_one_query_bounds() -> None:
     # Also test service-grant RBAC check on list_alerts
     svc_role = create_custom_role(
         organization=org,
+        actor=owner,
         name="Service Alert Viewer",
         scope_type=ScopeType.SERVICE,
         permission_codes=["alerts.view"],
-        created_by=owner,
     )
     svc_viewer = _create_verified_user(email="grp.svc@example.com")
     svc_mem = _add_member(org, svc_viewer)
-    svc_grant = grant_service_access(organization=org, membership=svc_mem, service=svc_b, actor=owner)
-    assign_role_to_service_grant(organization=org, grant=svc_grant, role=svc_role, actor=owner)
+    svc_grant = grant_service_access(
+        organization=org,
+        actor=owner,
+        service_id=svc_b.id,
+        organization_membership_id=svc_mem.id,
+    )
+    assign_role_to_service_grant(
+        organization=org,
+        actor=owner,
+        service_id=svc_b.id,
+        grant_id=svc_grant.id,
+        role_id=svc_role.id,
+    )
     assert len(list_alerts(organization=org, actor=svc_viewer)) == 1
 
     # Unused warning prevention

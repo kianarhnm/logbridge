@@ -35,15 +35,17 @@ from apps.alerts.advanced_services import (
     ALERT_SEVERITY_RANK,
     build_alert_groups,
     compute_alert_group_key,
-    create_suppression_rule as create_suppression_rule,
-    evaluate_organization_alert_rules as evaluate_organization_alert_rules,
     find_active_suppression_for_signal,
-    list_alert_evaluations as list_alert_evaluations,
-    list_suppression_rules as list_suppression_rules,
     max_alert_severity,
     resolve_rule_initial_routing,
-    revoke_suppression_rule as revoke_suppression_rule,
 )
+from apps.alerts.advanced_services import create_suppression_rule as create_suppression_rule
+from apps.alerts.advanced_services import (
+    evaluate_organization_alert_rules as evaluate_organization_alert_rules,
+)
+from apps.alerts.advanced_services import list_alert_evaluations as list_alert_evaluations
+from apps.alerts.advanced_services import list_suppression_rules as list_suppression_rules
+from apps.alerts.advanced_services import revoke_suppression_rule as revoke_suppression_rule
 from apps.alerts.models import Alert, AlertRule, AlertRuleEvaluation
 from apps.incidents.services import correlate_alert_to_incident
 from apps.monitoring.models import normalize_canonical_module_code

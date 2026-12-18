@@ -72,7 +72,7 @@ def _compute_daily_trend_delta(
         for pt in daily_series
         if isinstance(pt, dict)
         and pt.get("consumed_error_budget_pct") is not None
-        and isinstance(pt.get("consumed_error_budget_pct"), (int, float))
+        and isinstance(pt.get("consumed_error_budget_pct"), int | float)
         and math.isfinite(float(pt["consumed_error_budget_pct"]))
     ]
     if len(populated) < 2:

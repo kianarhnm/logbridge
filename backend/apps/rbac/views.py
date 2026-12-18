@@ -593,14 +593,17 @@ def _parse_audit_datetime_param(
     cleaned = (raw_value or "").strip()
     if not cleaned:
         return None
-    parsed_dt = parse_datetime(cleaned)
+    try:
+        parsed_d = parse_date(cleaned)
+        if parsed_d is not None:
+            return datetime.combine(parsed_d, time.max if end_of_day else time.min, tzinfo=UTC)
+        parsed_dt = parse_datetime(cleaned)
+    except ValueError:
+        parsed_dt = None
     if parsed_dt is not None:
         if timezone.is_naive(parsed_dt):
             return timezone.make_aware(parsed_dt, UTC)
         return parsed_dt.astimezone(UTC)
-    parsed_d = parse_date(cleaned)
-    if parsed_d is not None:
-        return datetime.combine(parsed_d, time.max if end_of_day else time.min, tzinfo=UTC)
     raise ValidationError(
         {field_name: [f"Invalid ISO-8601 date or datetime for '{field_name}'."]}
     )

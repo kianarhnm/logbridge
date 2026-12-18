@@ -43,6 +43,10 @@ export type EnvironmentTypeOption =
 
 export type ChangeTimeRange = '' | '1h' | '6h' | '24h' | '7d' | '30d' | '90d';
 
+export type ChangeIngestionSource = 'manual' | 'webhook';
+
+export type ChangeVerificationStatus = 'manual' | 'verified';
+
 export interface ChangeUserDto {
   id: string;
   email: string;
@@ -310,6 +314,14 @@ export interface ChangeSummaryDto {
   initiator_membership_id: string | null;
   initiator_label: string;
   release_identifier: string;
+  ingestion_source?: ChangeIngestionSource;
+  verification_status?: ChangeVerificationStatus;
+  provider?: string;
+  external_event_id?: string;
+  commit_sha?: string;
+  deployment_url?: string;
+  event_timestamp?: string | null;
+  ingested_at?: string | null;
   affected_services: ChangeAffectedServiceDto[];
   hidden_services_count: number;
   linked_incidents_count: number;
@@ -359,6 +371,8 @@ export interface ChangeListFilters {
   service_id?: string;
   environment_id?: string;
   environment_type?: EnvironmentTypeOption;
+  ingestion_source?: ChangeIngestionSource | '';
+  provider?: string;
   range?: ChangeTimeRange;
   since?: string;
   until?: string;
@@ -436,6 +450,14 @@ export interface IncidentRelatedChangeDto {
   completed_at: string | null;
   rolled_back_at: string | null;
   release_identifier: string;
+  ingestion_source?: ChangeIngestionSource;
+  verification_status?: ChangeVerificationStatus;
+  provider?: string;
+  external_event_id?: string;
+  commit_sha?: string;
+  deployment_url?: string;
+  event_timestamp?: string | null;
+  ingested_at?: string | null;
   initiator: ChangeUserDto | null;
   initiator_label: string;
   affected_services: ChangeAffectedServiceDto[];
@@ -485,6 +507,41 @@ export interface IncidentRelatedChangesQuery {
   window_hours?: number;
   page?: number;
   page_size?: number;
+}
+
+export type ChangeIngestionCredentialStatus = 'active' | 'revoked' | 'rotated';
+
+export interface ChangeIngestionCredentialDto {
+  id: string;
+  name: string;
+  key_id: string;
+  provider: string;
+  status: ChangeIngestionCredentialStatus;
+  service_id: string | null;
+  service_slug: string | null;
+  service_name: string | null;
+  environment_id: string | null;
+  environment_slug: string | null;
+  environment_name: string | null;
+  rotated_from_id: string | null;
+  created_by: ChangeUserDto | null;
+  created_at: string;
+  revoked_at: string | null;
+  revoked_by: ChangeUserDto | null;
+  last_used_at: string | null;
+}
+
+export interface ChangeIngestionCredentialCreatePayload {
+  name: string;
+  provider?: string;
+  service_id?: string | null;
+  environment_id?: string | null;
+}
+
+export interface ChangeIngestionCredentialSecretEnvelopeDto {
+  credential: ChangeIngestionCredentialDto;
+  signing_secret: string;
+  warning: string;
 }
 
 export type ChangeClientOptions = BackendApiClientOptions;
@@ -542,6 +599,8 @@ export async function listChanges(
     service_id: filters.service_id,
     environment_id: filters.environment_id,
     environment_type: filters.environment_type,
+    ingestion_source: filters.ingestion_source,
+    provider: filters.provider,
     range: filters.range,
     since: filters.since,
     until: filters.until,
@@ -762,6 +821,76 @@ export async function listIncidentRelatedChanges(
   };
 }
 
+export async function listChangeIngestionCredentials(
+  orgSlug: string,
+  filters: {
+    status?: ChangeIngestionCredentialStatus | '';
+    service_id?: string;
+    environment_id?: string;
+    provider?: string;
+  } = {},
+  options: ChangeClientOptions = {}
+): Promise<ChangeIngestionCredentialDto[]> {
+  const query = buildQuery(filters);
+  const data = await requestJson<{ results?: ChangeIngestionCredentialDto[] }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/changes/ingestion-credentials/${query}`,
+    options
+  );
+  return Array.isArray(data?.results) ? data.results : [];
+}
+
+export async function createChangeIngestionCredential(
+  orgSlug: string,
+  payload: ChangeIngestionCredentialCreatePayload,
+  options: ChangeClientOptions = {}
+): Promise<ChangeIngestionCredentialSecretEnvelopeDto> {
+  return requestJson<ChangeIngestionCredentialSecretEnvelopeDto>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/changes/ingestion-credentials/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function rotateChangeIngestionCredential(
+  orgSlug: string,
+  credentialId: string,
+  options: ChangeClientOptions = {}
+): Promise<ChangeIngestionCredentialSecretEnvelopeDto> {
+  return requestJson<ChangeIngestionCredentialSecretEnvelopeDto>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/changes/ingestion-credentials/${encodeURIComponent(credentialId)}/rotate/`,
+    options,
+    {
+      method: 'POST',
+    }
+  );
+}
+
+export async function revokeChangeIngestionCredential(
+  orgSlug: string,
+  credentialId: string,
+  options: ChangeClientOptions = {}
+): Promise<ChangeIngestionCredentialDto> {
+  return requestJson<ChangeIngestionCredentialDto>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/changes/ingestion-credentials/${encodeURIComponent(credentialId)}/revoke/`,
+    options,
+    {
+      method: 'POST',
+    }
+  );
+}
+
+export const INGESTION_SOURCES: Array<{
+  value: ChangeIngestionSource;
+  fa: string;
+  en: string;
+}> = [
+  { value: 'manual', fa: 'ثبت دستی', en: 'Manual' },
+  { value: 'webhook', fa: 'وب‌هوک CI/CD', en: 'CI/CD Webhook' },
+];
+
 export const CHANGE_TYPES: Array<{ value: ChangeType; fa: string; en: string }> = [
   { value: 'deployment', fa: 'استقرار (Deployment)', en: 'Deployment' },
   { value: 'release', fa: 'انتشار نسخه (Release)', en: 'Release' },
@@ -905,6 +1034,47 @@ export function formatTemporalOffset(
     return t(`${magnitude} پس از تشخیص`, `+${magnitude}`);
   }
   return t('هم‌زمان با تشخیص', '0m');
+}
+
+export function ingestionSourceTone(
+  source: ChangeIngestionSource | string | null | undefined,
+  verificationStatus?: ChangeVerificationStatus | string | null
+): BadgeTone {
+  if (source === 'webhook') {
+    return verificationStatus === 'verified' ? 'success' : 'info';
+  }
+  return 'neutral';
+}
+
+export function getIngestionSourceLabel(
+  source: ChangeIngestionSource | string | null | undefined,
+  t: (fa: string, en: string) => string,
+  verificationStatus?: ChangeVerificationStatus | string | null
+): string {
+  if (source === 'webhook') {
+    return verificationStatus === 'verified'
+      ? t('وب‌هوک (تأییدشده)', 'Webhook (Verified)')
+      : t('وب‌هوک CI/CD', 'CI/CD Webhook');
+  }
+  return t('دستی', 'Manual');
+}
+
+export function safeExternalHttpUrl(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('//')) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (!parsed.hostname || parsed.username || parsed.password) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
 
 export function formatUtcTimestamp(iso: string | null | undefined, lang: 'fa' | 'en' = 'en'): string {

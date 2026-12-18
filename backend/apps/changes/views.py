@@ -9,19 +9,29 @@ from django.utils.dateparse import parse_datetime
 from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema
 from rest_framework import status
 from rest_framework.exceptions import ValidationError
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
+from rest_framework.throttling import SimpleRateThrottle
 from rest_framework.views import APIView
 
 from apps.accounts.permissions import IsEligibleAccount, IsVerifiedAccount
 from apps.changes.engine import filter_analysis_for_actor
+from apps.changes.ingestion_services import (
+    create_change_ingestion_credential,
+    ingest_change_webhook,
+    list_change_ingestion_credentials,
+    revoke_change_ingestion_credential,
+    rotate_change_ingestion_credential,
+)
 from apps.changes.serializers import (
     ChangeEventCreateSerializer,
     ChangeEventUpdateSerializer,
     ChangeImpactAnalyzeRequestSerializer,
     ChangeIncidentLinkCreateSerializer,
+    ChangeIngestionCredentialCreateSerializer,
     serialize_change_detail,
+    serialize_change_ingestion_credential,
     serialize_change_summary,
     serialize_incident_link,
     serialize_incident_related_change,
@@ -114,6 +124,8 @@ class ChangeEventListCreateView(APIView):
             OpenApiParameter(name="service_id", type=str, required=False),
             OpenApiParameter(name="environment_id", type=str, required=False),
             OpenApiParameter(name="environment_type", type=str, required=False),
+            OpenApiParameter(name="ingestion_source", type=str, required=False),
+            OpenApiParameter(name="provider", type=str, required=False),
             OpenApiParameter(name="range", type=str, required=False),
             OpenApiParameter(name="since", type=str, required=False),
             OpenApiParameter(name="until", type=str, required=False),
@@ -134,6 +146,8 @@ class ChangeEventListCreateView(APIView):
                 "environment_id",
             ),
             environment_type=request.query_params.get("environment_type"),
+            ingestion_source=request.query_params.get("ingestion_source"),
+            provider=request.query_params.get("provider"),
             range_key=request.query_params.get("range"),
             since=_parse_optional_datetime(request.query_params.get("since"), "since"),
             until=_parse_optional_datetime(request.query_params.get("until"), "until"),
@@ -514,5 +528,201 @@ class IncidentRelatedChangesListView(APIView):
                 "results": serialized_linked,
                 **envelope_extra,
             },
+            status=status.HTTP_200_OK,
+        )
+
+
+class ChangeWebhookThrottle(SimpleRateThrottle):
+    """Rate-limit CI/CD change webhook deliveries per credential key_id and client IP."""
+
+    scope = "change_webhook"
+    rate: str | None = None
+
+    def get_cache_key(self, request: Request, view: APIView) -> str:
+        ident = self.get_ident(request)
+        key_id = (request.headers.get("X-LogBridge-Key-Id") or "").strip()[:64]
+        bucket = f"{key_id}:{ident}" if key_id else ident
+        return self.cache_format % {"scope": self.scope, "ident": bucket}
+
+
+class ChangeWebhookIngestView(APIView):
+    """Machine-facing, HMAC-authenticated CI/CD change event ingestion webhook."""
+
+    authentication_classes: list[type] = []
+    permission_classes = [AllowAny]
+    throttle_classes = [ChangeWebhookThrottle]
+
+    def get_authenticate_header(self, request: Request) -> str:
+        return 'HMAC-SHA256 realm="api"'
+
+    @extend_schema(
+        tags=["Changes", "CI/CD Ingestion"],
+        summary="Ingest a CI/CD deployment or change event via signed webhook",
+        responses={
+            200: OpenApiResponse(description="Idempotent replay of an already-ingested event"),
+            201: OpenApiResponse(description="Change event created and optionally analyzed"),
+            400: OpenApiResponse(description="Malformed JSON or invalid event payload"),
+            401: OpenApiResponse(description="Missing, invalid, expired, or revoked credential"),
+            403: OpenApiResponse(description="Credential scope mismatch or inactive organization"),
+            404: OpenApiResponse(description="Referenced service or environment not found"),
+            413: OpenApiResponse(description="Payload exceeds 65536 bytes"),
+            415: OpenApiResponse(description="Content-Type must be application/json"),
+            429: OpenApiResponse(description="Webhook rate limit exceeded"),
+        },
+    )
+    def post(self, request: Request) -> Response:
+        result = ingest_change_webhook(
+            headers=request.headers,
+            content_type=request.META.get("CONTENT_TYPE", ""),
+            raw_body=request.body,
+            query_params=request.query_params,
+            correlation_id=_get_correlation_id(request),
+        )
+        change = result.change_event
+        payload = {
+            "status": result.status,
+            "idempotent_replay": result.idempotent_replay,
+            "change_event_id": str(change.id),
+            "organization_slug": result.organization.slug,
+            "provider": change.provider,
+            "external_event_id": change.external_event_id,
+            "change_type": change.change_type,
+            "change_status": change.status,
+            "title": change.title,
+            "release_identifier": change.release_identifier,
+            "commit_sha": change.commit_sha,
+            "deployment_url": change.deployment_url,
+            "started_at": change.started_at.isoformat(),
+            "event_timestamp": change.event_timestamp.isoformat() if change.event_timestamp else None,
+            "ingested_at": change.ingested_at.isoformat() if change.ingested_at else None,
+            "ingestion_source": change.ingestion_source,
+            "verification_status": "verified",
+            "affected_services": result.affected_services,
+            "analysis_id": str(result.analysis_id) if result.analysis_id else None,
+        }
+        return Response(
+            payload,
+            status=status.HTTP_200_OK if result.idempotent_replay else status.HTTP_201_CREATED,
+        )
+
+
+class ChangeIngestionCredentialListCreateView(APIView):
+    """List or issue scoped CI/CD change webhook credentials for an organization."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Changes", "CI/CD Ingestion"],
+        summary="List CI/CD change ingestion credentials (metadata only)",
+        parameters=[
+            OpenApiParameter(name="status", type=str, required=False),
+            OpenApiParameter(name="service_id", type=str, required=False),
+            OpenApiParameter(name="environment_id", type=str, required=False),
+            OpenApiParameter(name="provider", type=str, required=False),
+        ],
+        responses={200: OpenApiResponse(description="List of credential metadata records")},
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        credentials = list_change_ingestion_credentials(
+            organization=org,
+            actor=request.user,
+            status_filter=request.query_params.get("status"),
+            service_id=_parse_optional_uuid(request.query_params.get("service_id"), "service_id"),
+            environment_id=_parse_optional_uuid(
+                request.query_params.get("environment_id"),
+                "environment_id",
+            ),
+            provider=request.query_params.get("provider"),
+        )
+        return Response(
+            {"results": [serialize_change_ingestion_credential(cred) for cred in credentials]},
+            status=status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        tags=["Changes", "CI/CD Ingestion"],
+        summary="Create a scoped CI/CD change ingestion credential",
+        request=ChangeIngestionCredentialCreateSerializer,
+        responses={201: OpenApiResponse(description="Created credential and one-time signing secret")},
+    )
+    def post(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = ChangeIngestionCredentialCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        credential, signing_secret = create_change_ingestion_credential(
+            organization=org,
+            actor=request.user,
+            name=data["name"],
+            provider=data.get("provider", ""),
+            service_id=data.get("service_id"),
+            environment_id=data.get("environment_id"),
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {
+                "credential": serialize_change_ingestion_credential(credential),
+                "signing_secret": signing_secret,
+                "warning": (
+                    "Store this signing_secret securely now. It will not be shown again; "
+                    "rotate the credential if it is lost or exposed."
+                ),
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class ChangeIngestionCredentialRotateView(APIView):
+    """Rotate an active CI/CD change ingestion credential atomically."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Changes", "CI/CD Ingestion"],
+        summary="Rotate a CI/CD change ingestion credential",
+        responses={201: OpenApiResponse(description="Rotated credential and new one-time secret")},
+    )
+    def post(self, request: Request, slug: str, credential_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        rotated, signing_secret = rotate_change_ingestion_credential(
+            organization=org,
+            actor=request.user,
+            credential_id=credential_id,
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {
+                "credential": serialize_change_ingestion_credential(rotated),
+                "signing_secret": signing_secret,
+                "warning": (
+                    "The previous credential is now rotated and inactive. "
+                    "Store the new signing_secret securely now; it will not be shown again."
+                ),
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class ChangeIngestionCredentialRevokeView(APIView):
+    """Revoke an active CI/CD change ingestion credential immediately."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Changes", "CI/CD Ingestion"],
+        summary="Revoke a CI/CD change ingestion credential",
+        responses={200: OpenApiResponse(description="Revoked credential metadata")},
+    )
+    def post(self, request: Request, slug: str, credential_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        revoked = revoke_change_ingestion_credential(
+            organization=org,
+            actor=request.user,
+            credential_id=credential_id,
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            serialize_change_ingestion_credential(revoked),
             status=status.HTTP_200_OK,
         )

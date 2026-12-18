@@ -1274,7 +1274,7 @@ def test_evidence_sharing_validation_sanitization_and_access_controls() -> None:
     )
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 def test_collaboration_access_grant_lifecycle_constraints_and_boundaries() -> None:
     """Verify grant creation, chk_collab_grant_exp_after_start, timezone awareness, and expiry boundaries."""
     ctx = _setup_northstar_stack(prefix="grlife")

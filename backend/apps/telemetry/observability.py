@@ -98,7 +98,10 @@ _UUID_OR_HEX_RE = re.compile(
     r"\b(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,64})\b",
     re.IGNORECASE,
 )
-_NUMBER_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
+_NUMBER_RE = re.compile(
+    r"\b\d+(?:\.\d+)?(?=(?:ns|us|µs|ms|s|m|h|d|b|kb|mb|gb|tb)?\b)",
+    re.IGNORECASE,
+)
 
 
 def parse_observability_window(

@@ -1321,6 +1321,9 @@ def evaluate_organization_alert_rules(
     now = evaluated_at or timezone.now()
     evaluations: list[AlertRuleEvaluation] = []
 
+    authorized_rules.sort(
+        key=lambda r: (1 if r.rule_type == AlertRule.RuleType.SERVICE_HEALTH else 0, r.created_at)
+    )
     for candidate in authorized_rules:
         with transaction.atomic():
             locked_org = Organization.objects.select_for_update(no_key=True).get(pk=organization.pk)
@@ -1506,6 +1509,7 @@ def evaluate_organization_alert_rules(
                     services=[locked_svc],
                     telemetry_lookback_days=7,
                     actor=None,
+                    exclude_rule_ids={rule.id},
                 )
                 summary = health_map.get(locked_svc.id)
                 scope_key = f"svc_health:{locked_svc.id}"

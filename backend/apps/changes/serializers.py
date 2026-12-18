@@ -21,6 +21,7 @@ from apps.changes.models import (
     ChangeEvent,
     ChangeImpactAnalysis,
     ChangeIncidentLink,
+    ChangeIngestionCredential,
 )
 from apps.changes.scoring import classify_change_temporal_position
 from apps.organizations.models import Organization
@@ -168,10 +169,81 @@ class ChangeIncidentLinkCreateSerializer(serializers.Serializer):
     rationale = serializers.CharField(required=False, allow_blank=True, default="", max_length=2000)
 
 
+class ChangeIngestionCredentialCreateSerializer(serializers.Serializer):
+    """Request serializer for issuing a CI/CD change webhook credential."""
+
+    name = serializers.CharField(max_length=120, allow_blank=False, trim_whitespace=True)
+    provider = serializers.CharField(
+        max_length=64,
+        required=False,
+        allow_blank=True,
+        default="",
+        trim_whitespace=True,
+    )
+    service_id = serializers.UUIDField(required=False, allow_null=True)
+    environment_id = serializers.UUIDField(required=False, allow_null=True)
+
+
 def _serialize_user(user: Any) -> dict[str, str] | None:
     if user is None:
         return None
     return {"id": str(user.id), "email": user.email}
+
+
+def _serialize_ingestion_fields(change: ChangeEvent) -> dict[str, Any]:
+    """Serialize non-sensitive ingestion provenance fields for a ChangeEvent."""
+    is_webhook = change.ingestion_source == ChangeEvent.IngestionSource.WEBHOOK
+    return {
+        "ingestion_source": change.ingestion_source,
+        "verification_status": "verified" if is_webhook else "manual",
+        "provider": change.provider,
+        "external_event_id": change.external_event_id,
+        "commit_sha": change.commit_sha,
+        "deployment_url": change.deployment_url,
+        "event_timestamp": (
+            ensure_utc_aware(change.event_timestamp).isoformat()
+            if change.event_timestamp is not None
+            else None
+        ),
+        "ingested_at": (
+            ensure_utc_aware(change.ingested_at).isoformat()
+            if change.ingested_at is not None
+            else None
+        ),
+    }
+
+
+def serialize_change_ingestion_credential(
+    credential: ChangeIngestionCredential,
+) -> dict[str, Any]:
+    """Serialize safe credential metadata (never exposes secret material, salt, or hash)."""
+    return {
+        "id": str(credential.id),
+        "name": credential.name,
+        "key_id": credential.key_id,
+        "provider": credential.provider,
+        "status": credential.status,
+        "service_id": str(credential.service_id) if credential.service_id else None,
+        "service_slug": credential.service.slug if credential.service else None,
+        "service_name": credential.service.name if credential.service else None,
+        "environment_id": str(credential.environment_id) if credential.environment_id else None,
+        "environment_slug": credential.environment.slug if credential.environment else None,
+        "environment_name": credential.environment.name if credential.environment else None,
+        "rotated_from_id": str(credential.rotated_from_id) if credential.rotated_from_id else None,
+        "created_by": _serialize_user(credential.created_by),
+        "created_at": ensure_utc_aware(credential.created_at).isoformat(),
+        "revoked_at": (
+            ensure_utc_aware(credential.revoked_at).isoformat()
+            if credential.revoked_at is not None
+            else None
+        ),
+        "revoked_by": _serialize_user(credential.revoked_by),
+        "last_used_at": (
+            ensure_utc_aware(credential.last_used_at).isoformat()
+            if credential.last_used_at is not None
+            else None
+        ),
+    }
 
 
 def serialize_analysis_summary(analysis: ChangeImpactAnalysis) -> dict[str, Any]:
@@ -316,6 +388,7 @@ def serialize_change_summary(
         "initiator_membership_id": str(change.initiator_membership_id) if change.initiator_membership_id else None,
         "initiator_label": change.initiator_label,
         "release_identifier": change.release_identifier,
+        **_serialize_ingestion_fields(change),
         "affected_services": visible_services,
         "hidden_services_count": hidden_services_count,
         "linked_incidents_count": len(visible_incident_links),
@@ -507,6 +580,7 @@ def serialize_incident_related_change(
             ensure_utc_aware(change.rolled_back_at).isoformat() if change.rolled_back_at else None
         ),
         "release_identifier": change.release_identifier,
+        **_serialize_ingestion_fields(change),
         "initiator": _serialize_user(change.initiator),
         "initiator_label": change.initiator_label,
         "affected_services": visible_services,

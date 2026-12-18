@@ -1243,6 +1243,7 @@ def test_incident_priority_affected_services_manual_alert_linking_and_audit_logs
         condition_config={"event_type": "foreign.err"},
         severity=LogEvent.Severity.ERROR,
     )
+    now = timezone.now()
     foreign_alert = Alert.objects.create(
         organization=foreign_org,
         service=foreign_svc,
@@ -1251,6 +1252,8 @@ def test_incident_priority_affected_services_manual_alert_linking_and_audit_logs
         title="Foreign Alert",
         severity=LogEvent.Severity.ERROR,
         status=Alert.Status.OPEN,
+        first_detected_at=now,
+        last_detected_at=now,
         fingerprint="f" * 64,
     )
 
@@ -1337,6 +1340,8 @@ def test_incident_priority_affected_services_manual_alert_linking_and_audit_logs
         severity=LogEvent.Severity.CRITICAL,
         status=Alert.Status.OPEN,
         occurrence_count=3,
+        first_detected_at=now,
+        last_detected_at=now,
         fingerprint="1" * 64,
     )
     link_resp = owner_client.post(
@@ -1422,12 +1427,20 @@ def test_post_incident_review_draft_publish_rbac_and_isolation() -> None:
         organization=org,
         actor=owner,
         name="PIR Viewer",
+        scope_type=ScopeType.SERVICE,
         permission_codes=["incident.view"],
     )
-    assign_role_to_membership(
+    viewer_grant = grant_service_access(
         organization=org,
         actor=owner,
-        membership_id=viewer_mem.id,
+        service_id=svc.id,
+        organization_membership_id=viewer_mem.id,
+    )
+    assign_role_to_service_grant(
+        organization=org,
+        actor=owner,
+        service_id=svc.id,
+        grant_id=viewer_grant.id,
         role_id=view_role.id,
     )
     viewer_client = _auth_client(viewer)
@@ -1438,12 +1451,20 @@ def test_post_incident_review_draft_publish_rbac_and_isolation() -> None:
         organization=org,
         actor=owner,
         name="PIR Editor",
+        scope_type=ScopeType.SERVICE,
         permission_codes=["incident.view", "incident.update", "service.view"],
     )
-    assign_role_to_membership(
+    resp_grant = grant_service_access(
         organization=org,
         actor=owner,
-        membership_id=responder_mem.id,
+        service_id=svc.id,
+        organization_membership_id=responder_mem.id,
+    )
+    assign_role_to_service_grant(
+        organization=org,
+        actor=owner,
+        service_id=svc.id,
+        grant_id=resp_grant.id,
         role_id=resp_role.id,
     )
     responder_client = _auth_client(responder)
@@ -1698,4 +1719,3 @@ def test_pir_affected_services_rbac_filtered_and_patch_denied_audited() -> None:
         str(svc.id),
         str(restricted_svc.id),
     }
-

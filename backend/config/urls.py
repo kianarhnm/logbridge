@@ -24,10 +24,9 @@ urlpatterns = [
     path("api/v1/auth/", include("apps.accounts.urls")),
     path("api/v1/organizations/", include("apps.organizations.urls")),
     path("api/v1/telemetry/", include("apps.telemetry.webhook_urls")),
+    path("api/v1/changes/", include("apps.changes.webhook_urls")),
     path("api/v1/otlp/", include("apps.integrations.otlp_urls")),
     path("api/v1/expert/", include("apps.collaboration.expert_urls")),
     path("api/v1/knowledge/", include("apps.collaboration.knowledge_urls")),
     path("api/v1/platform/", include("apps.platform_admin.urls")),
 ]
-
-
