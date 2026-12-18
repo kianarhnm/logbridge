@@ -4,15 +4,27 @@ from django.urls import path
 
 from apps.slos.views import (
     SLOArchiveView,
+    SLOBulkEvaluateView,
     SLODetailView,
     SLOEvaluateView,
     SLOExportView,
+    SLOIntelligenceOverviewView,
     SLOListCreateView,
     SLOTelemetryCapabilitiesView,
 )
 
 urlpatterns = [
     path("slos/", SLOListCreateView.as_view(), name="slo-list-create"),
+    path(
+        "slos/intelligence/",
+        SLOIntelligenceOverviewView.as_view(),
+        name="slo-intelligence",
+    ),
+    path(
+        "slos/evaluate-all/",
+        SLOBulkEvaluateView.as_view(),
+        name="slo-evaluate-all",
+    ),
     path(
         "slos/telemetry-capabilities/",
         SLOTelemetryCapabilitiesView.as_view(),

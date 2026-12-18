@@ -398,6 +398,14 @@ export const LiveUnifiedOperationsDashboard: React.FC<LiveUnifiedOperationsDashb
               </div>
               <p className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
                 ok {slos.healthy} · warn {slos.warning} · breach {slos.breaching} · no-data {slos.no_data}
+                {slos.compliance_pct !== null && slos.compliance_pct !== undefined
+                  ? ` · ${slos.compliance_pct}% pass`
+                  : ''}
+                {slos.highest_burn_rate !== null &&
+                slos.highest_burn_rate !== undefined &&
+                slos.highest_burn_rate > 0
+                  ? ` · max ${slos.highest_burn_rate.toFixed(2)}x`
+                  : ''}
               </p>
             </>
           ) : (
@@ -654,6 +662,12 @@ export const LiveUnifiedOperationsDashboard: React.FC<LiveUnifiedOperationsDashb
                       inc:{svc.active_incidents_count} · alt:{svc.active_alerts_count} · err:
                       {svc.error_rate_pct !== null ? `${svc.error_rate_pct}%` : '—'}
                     </span>
+                    <Link
+                      to={`${base}/observability/${svc.id}`}
+                      className="px-2 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-mono text-[10px] font-bold hover:border-emerald-500"
+                    >
+                      {t('مشاهده‌پذیری', 'Observe')}
+                    </Link>
                     <StatusBadge
                       label={svc.health_status.toUpperCase()}
                       tone={toneForHealthStatus(svc.health_status)}

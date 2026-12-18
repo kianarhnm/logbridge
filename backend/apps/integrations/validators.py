@@ -15,6 +15,7 @@ OTEL_CONFIG_ALLOWED_KEYS: frozenset[str] = frozenset(
         "strict_resource_match",
         "enable_logs",
         "enable_metrics",
+        "enable_traces",
         "max_attribute_count",
     }
 )
@@ -43,6 +44,7 @@ def validate_otel_integration_config(raw_config: Any) -> dict[str, Any]:
         "strict_resource_match": False,
         "enable_logs": True,
         "enable_metrics": True,
+        "enable_traces": True,
         "max_attribute_count": DEFAULT_OTEL_ATTRIBUTE_LIMIT,
     }
 
@@ -58,16 +60,25 @@ def validate_otel_integration_config(raw_config: Any) -> dict[str, Any]:
                 )
             normalized[str_key] = cleaned
 
-    for bool_key in ("strict_resource_match", "enable_logs", "enable_metrics"):
+    for bool_key in ("strict_resource_match", "enable_logs", "enable_metrics", "enable_traces"):
         if bool_key in raw_config and raw_config[bool_key] is not None:
             val = raw_config[bool_key]
             if not isinstance(val, bool):
                 raise ValidationError({"config": f"'{bool_key}' must be a boolean."})
             normalized[bool_key] = val
 
-    if not normalized["enable_logs"] and not normalized["enable_metrics"]:
+    if (
+        not normalized["enable_logs"]
+        and not normalized["enable_metrics"]
+        and not normalized["enable_traces"]
+    ):
         raise ValidationError(
-            {"config": "At least one OpenTelemetry signal ('enable_logs' or 'enable_metrics') must be enabled."}
+            {
+                "config": (
+                    "At least one OpenTelemetry signal "
+                    "('enable_logs', 'enable_metrics', or 'enable_traces') must be enabled."
+                )
+            }
         )
 
     if "max_attribute_count" in raw_config and raw_config["max_attribute_count"] is not None:

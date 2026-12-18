@@ -1258,6 +1258,39 @@ def test_unified_operations_overview_metrics_ranges_and_rbac_isolation() -> None
     assert masked["telemetry"]["latency_avg_ms"] is None
     assert masked["recent_events"] == []
 
+    # Member with organization.view + service.view ONLY (no incident/alert/slo/telemetry permissions)
+    # sees service rows but health_status stays 'unknown' with zero cross-domain incident/SLO leaks.
+    svc_only_user = _create_verified_user(email="ops.svconly@example.com")
+    svc_only_mem = OrganizationMembership.objects.create(
+        organization=org,
+        user=svc_only_user,
+        status=OrganizationMembership.Status.ACTIVE,
+        is_owner=False,
+        joined_at=timezone.now(),
+    )
+    svc_only_role = create_custom_role(
+        organization=org,
+        actor=owner,
+        name="Ops Service Shell Viewer",
+        permission_codes=["organization.view", "service.view"],
+    )
+    assign_role_to_membership(
+        organization=org,
+        actor=owner,
+        membership_id=svc_only_mem.id,
+        role_id=svc_only_role.id,
+    )
+    svc_masked = _auth_client(svc_only_user).get(
+        "/api/v1/organizations/ops-alpha/operations/overview/"
+    ).json()["overview"]
+    assert svc_masked["permissions"]["services_visible"] is True
+    assert svc_masked["permissions"]["incidents_visible"] is False
+    assert svc_masked["permissions"]["slos_visible"] is False
+    assert len(svc_masked["services"]) == 2
+    assert all(s["health_status"] == "unknown" for s in svc_masked["services"])
+    assert all(s["health_reasons"] == [] for s in svc_masked["services"])
+    assert svc_masked["overall_health"]["degraded_services"] == 0
+
 
 @pytest.mark.django_db
 def test_operations_overview_phase43_mtta_mttr_trends_affected_services_and_linked_alerts() -> None:

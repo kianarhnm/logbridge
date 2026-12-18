@@ -145,6 +145,8 @@ def serialize_slo_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
         ).data
     if "dependency_context" in bundle:
         payload["dependency_context"] = bundle["dependency_context"]
+    if "intelligence" in bundle:
+        payload["intelligence"] = bundle["intelligence"]
     return payload
 
 
@@ -165,3 +167,10 @@ class SLOUpdateRequestSerializer(serializers.Serializer):
     target_pct = serializers.FloatField(required=False)
     window_days = serializers.IntegerField(required=False)
     evaluation_config = serializers.JSONField(required=False)
+
+
+class SLOBulkEvaluateRequestSerializer(serializers.Serializer):
+    service_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    environment_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    stale_only = serializers.BooleanField(required=False, default=False)
+    stale_minutes = serializers.IntegerField(required=False, min_value=5, max_value=1440, default=60)

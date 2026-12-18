@@ -41,6 +41,7 @@ from apps.incidents.services import (
     add_incident_affected_service,
     add_incident_note,
     assert_can_create_incident,
+    assert_can_update_incident_metadata,
     assign_incident,
     close_incident,
     create_incident,
@@ -255,7 +256,13 @@ class IncidentDetailView(APIView):
     )
     def patch(self, request: Request, slug: str, incident_id: uuid.UUID) -> Response:
         org, _ = resolve_organization_for_user(user=request.user, slug=slug)
-        get_incident(organization=org, actor=request.user, incident_id=incident_id)
+        correlation_id = _get_correlation_id(request)
+        assert_can_update_incident_metadata(
+            organization=org,
+            actor=request.user,
+            incident_id=incident_id,
+            correlation_id=correlation_id,
+        )
         serializer = IncidentUpdateSerializer(data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         incident = update_incident_metadata(
@@ -263,7 +270,7 @@ class IncidentDetailView(APIView):
             actor=request.user,
             incident_id=incident_id,
             data=serializer.validated_data,
-            correlation_id=_get_correlation_id(request),
+            correlation_id=correlation_id,
         )
         return Response(
             {"incident": IncidentSerializer(incident, context={"actor": request.user}).data},
@@ -590,7 +597,11 @@ class IncidentPostmortemView(APIView):
         review = payload["review"]
         return Response(
             {
-                "review": PostIncidentReviewSerializer(review).data if review is not None else None,
+                "review": (
+                    PostIncidentReviewSerializer(review, context={"actor": request.user}).data
+                    if review is not None
+                    else None
+                ),
                 "incident_facts": payload["incident_facts"],
             },
             status=status.HTTP_200_OK,
@@ -613,7 +624,10 @@ class IncidentPostmortemView(APIView):
             data=serializer.validated_data,
             correlation_id=_get_correlation_id(request),
         )
-        return Response({"review": PostIncidentReviewSerializer(review).data}, status=status.HTTP_200_OK)
+        return Response(
+            {"review": PostIncidentReviewSerializer(review, context={"actor": request.user}).data},
+            status=status.HTTP_200_OK,
+        )
 
     @extend_schema(
         tags=["Incidents"],
@@ -632,7 +646,10 @@ class IncidentPostmortemView(APIView):
             data=serializer.validated_data,
             correlation_id=_get_correlation_id(request),
         )
-        return Response({"review": PostIncidentReviewSerializer(review).data}, status=status.HTTP_200_OK)
+        return Response(
+            {"review": PostIncidentReviewSerializer(review, context={"actor": request.user}).data},
+            status=status.HTTP_200_OK,
+        )
 
 
 class IncidentPostmortemPublishView(APIView):
@@ -654,7 +671,10 @@ class IncidentPostmortemPublishView(APIView):
             incident_id=incident_id,
             correlation_id=_get_correlation_id(request),
         )
-        return Response({"review": PostIncidentReviewSerializer(review).data}, status=status.HTTP_200_OK)
+        return Response(
+            {"review": PostIncidentReviewSerializer(review, context={"actor": request.user}).data},
+            status=status.HTTP_200_OK,
+        )
 
 
 class IncidentNotesCreateView(APIView):

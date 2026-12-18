@@ -35,6 +35,34 @@ from apps.core.models import UUIDTimestampedModel
 from apps.rbac.catalog import CanonicalModule
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_OTEL_TRACE_ID_RE = re.compile(r"^[0-9a-f]{1,64}$")
+_OTEL_SPAN_ID_RE = re.compile(r"^[0-9a-f]{1,32}$")
+
+
+def _validate_otel_hex_id(
+    value: Any,
+    *,
+    field_name: str,
+    pattern: re.Pattern[str],
+    allow_blank: bool = False,
+) -> str:
+    """Normalize and validate an OpenTelemetry hex trace/span identifier (rejecting all-zero IDs)."""
+    if value is None:
+        if allow_blank:
+            return ""
+        raise ValidationError({field_name: f"{field_name} cannot be blank."})
+    if not isinstance(value, str):
+        raise ValidationError({field_name: f"{field_name} must be a hexadecimal string."})
+    normalized = value.strip().lower()
+    if not normalized:
+        if allow_blank:
+            return ""
+        raise ValidationError({field_name: f"{field_name} cannot be blank."})
+    if not pattern.fullmatch(normalized) or set(normalized) <= {"0"}:
+        raise ValidationError(
+            {field_name: f"{field_name} must be a non-zero lowercase hexadecimal identifier."}
+        )
+    return normalized
 
 
 def _validate_sha256_hex(value: Any, *, field_name: str, error_message: str) -> str:
@@ -1002,3 +1030,249 @@ class MetricPoint(UUIDTimestampedModel):
 
     def __str__(self) -> str:
         return f"{self.series.name}={self.value} @ {self.timestamp.isoformat()}"
+
+
+class TraceSpan(UUIDTimestampedModel):
+    """Normalized, deduplicated, tenant-isolated distributed trace span (OTLP/HTTP Traces)."""
+
+    class SpanKind(models.TextChoices):
+        UNSPECIFIED = "unspecified", "Unspecified"
+        INTERNAL = "internal", "Internal"
+        SERVER = "server", "Server"
+        CLIENT = "client", "Client"
+        PRODUCER = "producer", "Producer"
+        CONSUMER = "consumer", "Consumer"
+
+    class StatusCode(models.TextChoices):
+        UNSET = "unset", "Unset"
+        OK = "ok", "OK"
+        ERROR = "error", "Error"
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="trace_spans",
+    )
+    service = models.ForeignKey(
+        "services.Service",
+        on_delete=models.PROTECT,
+        related_name="trace_spans",
+    )
+    environment = models.ForeignKey(
+        "services.Environment",
+        on_delete=models.PROTECT,
+        related_name="trace_spans",
+    )
+    raw_record = models.ForeignKey(
+        RawTelemetryRecord,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="trace_spans",
+    )
+    integration = models.ForeignKey(
+        "integrations.ServiceIntegration",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="trace_spans",
+    )
+    monitoring_module = models.CharField(
+        max_length=32,
+        choices=CanonicalModule.choices,
+        default=CanonicalModule.SOFTWARE,
+        db_index=True,
+    )
+    source = models.CharField(
+        max_length=64,
+        default="opentelemetry_otlp",
+        db_index=True,
+    )
+    trace_id = models.CharField(max_length=64, db_index=True)
+    span_id = models.CharField(max_length=32, db_index=True)
+    parent_span_id = models.CharField(max_length=32, blank=True, default="", db_index=True)
+    name = models.CharField(max_length=255, db_index=True)
+    kind = models.CharField(
+        max_length=16,
+        choices=SpanKind.choices,
+        default=SpanKind.UNSPECIFIED,
+        db_index=True,
+    )
+    status_code = models.CharField(
+        max_length=16,
+        choices=StatusCode.choices,
+        default=StatusCode.UNSET,
+        db_index=True,
+    )
+    status_message = models.CharField(max_length=512, blank=True, default="")
+    started_at = models.DateTimeField(db_index=True)
+    ended_at = models.DateTimeField(db_index=True)
+    duration_ms = models.FloatField()
+    instrumentation_scope = models.JSONField(default=dict, blank=True)
+    resource_attributes = models.JSONField(default=dict, blank=True)
+    attributes = models.JSONField(default=dict, blank=True)
+    fingerprint = models.CharField(max_length=64, db_index=True)
+
+    class Meta:
+        db_table = "telemetry_trace_span"
+        ordering = ["-started_at", "-created_at"]
+        verbose_name = "Trace Span"
+        verbose_name_plural = "Trace Spans"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["organization", "service", "environment", "fingerprint"],
+                name="uniq_telemetry_trace_span_fp",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    kind__in=[
+                        "unspecified",
+                        "internal",
+                        "server",
+                        "client",
+                        "producer",
+                        "consumer",
+                    ]
+                ),
+                name="chk_trace_span_valid_kind",
+            ),
+            models.CheckConstraint(
+                condition=Q(status_code__in=["unset", "ok", "error"]),
+                name="chk_trace_span_valid_status",
+            ),
+            models.CheckConstraint(
+                condition=Q(monitoring_module=CanonicalModule.SOFTWARE),
+                name="chk_trace_span_software_only",
+            ),
+            models.CheckConstraint(
+                condition=Q(duration_ms__gte=0.0),
+                name="chk_trace_span_non_neg_dur",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["organization", "trace_id", "started_at"],
+                name="idx_trace_span_org_trace_ts",
+            ),
+            models.Index(
+                fields=["organization", "service", "environment", "-started_at"],
+                name="idx_trace_span_scope_ts",
+            ),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        self.trace_id = _validate_otel_hex_id(
+            self.trace_id,
+            field_name="trace_id",
+            pattern=_OTEL_TRACE_ID_RE,
+            allow_blank=False,
+        )
+        self.span_id = _validate_otel_hex_id(
+            self.span_id,
+            field_name="span_id",
+            pattern=_OTEL_SPAN_ID_RE,
+            allow_blank=False,
+        )
+        self.parent_span_id = _validate_otel_hex_id(
+            self.parent_span_id,
+            field_name="parent_span_id",
+            pattern=_OTEL_SPAN_ID_RE,
+            allow_blank=True,
+        )
+        self.name = (self.name or "").strip()
+        if not self.name:
+            raise ValidationError({"name": "Span name cannot be blank."})
+        if self.monitoring_module != CanonicalModule.SOFTWARE:
+            raise ValidationError(
+                {"monitoring_module": "Only 'software' trace telemetry is supported."}
+            )
+        if self.kind not in self.SpanKind.values:
+            raise ValidationError({"kind": f"Unsupported span kind '{self.kind}'."})
+        if self.status_code not in self.StatusCode.values:
+            raise ValidationError(
+                {"status_code": f"Unsupported span status '{self.status_code}'."}
+            )
+        if (
+            isinstance(self.duration_ms, bool)
+            or self.duration_ms is None
+            or not math.isfinite(float(self.duration_ms))
+            or float(self.duration_ms) < 0.0
+        ):
+            raise ValidationError({"duration_ms": "Span duration_ms must be finite and >= 0."})
+        self.duration_ms = float(self.duration_ms)
+        if isinstance(self.started_at, datetime) and isinstance(self.ended_at, datetime):
+            if self.ended_at < self.started_at:
+                raise ValidationError({"ended_at": "Span ended_at cannot precede started_at."})
+        self.fingerprint = _validate_sha256_hex(
+            self.fingerprint,
+            field_name="fingerprint",
+            error_message="Span fingerprint must be a 64-character SHA-256 hex digest.",
+        )
+        for json_field in ("instrumentation_scope", "resource_attributes", "attributes"):
+            val = getattr(self, json_field)
+            if val is None:
+                setattr(self, json_field, {})
+            elif not isinstance(val, dict):
+                raise ValidationError({json_field: f"Span {json_field} must be a JSON object."})
+        if self.service_id is not None and self.organization_id is not None:
+            if self.service.organization_id != self.organization_id:
+                raise ValidationError(
+                    {"service": "Trace span service must belong to the same organization."}
+                )
+        if self.environment_id is not None and self.service_id is not None:
+            if self.environment.service_id != self.service_id:
+                raise ValidationError(
+                    {"environment": "Trace span environment must belong to the target service."}
+                )
+        if self.raw_record_id is not None:
+            if (
+                self.organization_id is not None
+                and self.raw_record.organization_id != self.organization_id
+            ):
+                raise ValidationError(
+                    {"raw_record": "Trace span raw_record must belong to the same organization."}
+                )
+            if self.service_id is not None and self.raw_record.service_id != self.service_id:
+                raise ValidationError(
+                    {"raw_record": "Trace span raw_record must match target service."}
+                )
+            if (
+                self.environment_id is not None
+                and self.raw_record.environment_id != self.environment_id
+            ):
+                raise ValidationError(
+                    {"raw_record": "Trace span raw_record must match target environment."}
+                )
+        if self.integration_id is not None:
+            if (
+                self.organization_id is not None
+                and self.integration.organization_id != self.organization_id
+            ):
+                raise ValidationError(
+                    {"integration": "Trace span integration must belong to same organization."}
+                )
+            if self.service_id is not None and self.integration.service_id != self.service_id:
+                raise ValidationError(
+                    {"integration": "Trace span integration must match target service."}
+                )
+            if (
+                self.environment_id is not None
+                and self.integration.environment_id != self.environment_id
+            ):
+                raise ValidationError(
+                    {"integration": "Trace span integration must match target environment."}
+                )
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
+        raise ValidationError("Trace spans cannot be hard-deleted.")
+
+    def __str__(self) -> str:
+        return (
+            f"{self.organization.slug}:{self.service.slug}/{self.environment.slug} "
+            f"{self.trace_id[:8]}:{self.span_id[:8]} ({self.name})"
+        )

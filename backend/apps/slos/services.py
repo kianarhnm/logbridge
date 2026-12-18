@@ -21,7 +21,7 @@ from typing import Any
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import F
+from django.db.models import F, OuterRef, Subquery
 from django.http import Http404
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -50,7 +50,12 @@ from apps.services.dependency_engine import (
 from apps.services.models import Environment, Service, ServiceDependency
 from apps.slos.engine import (
     compute_slo_evaluation,
+    ensure_utc_aware,
     inspect_service_telemetry_capabilities,
+)
+from apps.slos.intelligence import (
+    build_slo_intelligence_report,
+    enrich_bundles_with_intelligence,
 )
 from apps.slos.models import ServiceLevelObjective, SLOEvaluationSnapshot
 
@@ -257,56 +262,145 @@ def _slo_alert_fingerprint(*, slo: ServiceLevelObjective, rule: AlertRule) -> st
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _attach_latest_snapshots_and_links(slos: list[ServiceLevelObjective]) -> list[dict[str, Any]]:
+def _attach_latest_snapshots_and_links(
+    slos: list[ServiceLevelObjective],
+    *,
+    actor: User | None = None,
+    organization: Organization | None = None,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> list[dict[str, Any]]:
     if not slos:
         return []
     slo_ids = [s.id for s in slos]
-    snapshots = list(
-        SLOEvaluationSnapshot.objects.select_related("alert", "incident")
-        .filter(slo_id__in=slo_ids)
-        .order_by("slo_id", "-evaluated_at", "-created_at")
+    latest_snap_id_subq = Subquery(
+        SLOEvaluationSnapshot.objects.filter(slo_id=OuterRef("pk"))
+        .order_by("-evaluated_at", "-created_at")
+        .values("id")[:1]
     )
+    latest_ids = [
+        sid
+        for sid in ServiceLevelObjective.objects.filter(id__in=slo_ids)
+        .annotate(_latest_snap_id=latest_snap_id_subq)
+        .values_list("_latest_snap_id", flat=True)
+        if sid is not None
+    ]
+
     latest_by_slo: dict[uuid.UUID, SLOEvaluationSnapshot] = {}
-    for snap in snapshots:
-        if snap.slo_id not in latest_by_slo:
+    previous_by_slo: dict[uuid.UUID, SLOEvaluationSnapshot] = {}
+    if latest_ids:
+        for snap in SLOEvaluationSnapshot.objects.select_related(
+            "alert",
+            "alert__service",
+            "alert__environment",
+            "incident",
+            "incident__service",
+            "incident__environment",
+        ).filter(id__in=latest_ids):
             latest_by_slo[snap.slo_id] = snap
+
+        prev_snap_id_subq = Subquery(
+            SLOEvaluationSnapshot.objects.filter(slo_id=OuterRef("pk"))
+            .exclude(id__in=latest_ids)
+            .order_by("-evaluated_at", "-created_at")
+            .values("id")[:1]
+        )
+        prev_ids = [
+            sid
+            for sid in ServiceLevelObjective.objects.filter(id__in=slo_ids)
+            .annotate(_prev_snap_id=prev_snap_id_subq)
+            .values_list("_prev_snap_id", flat=True)
+            if sid is not None
+        ]
+        if prev_ids:
+            for prev_snap in SLOEvaluationSnapshot.objects.filter(id__in=prev_ids):
+                previous_by_slo[prev_snap.slo_id] = prev_snap
 
     rule_ids = [s.alert_rule_id for s in slos if s.alert_rule_id is not None]
     active_alert_by_rule: dict[uuid.UUID, Alert] = {}
-    active_incident_by_alert: dict[uuid.UUID, Incident] = {}
+    active_incident_by_rule: dict[uuid.UUID, Incident] = {}
     if rule_ids:
-        for al in Alert.objects.filter(
-            rule_id__in=rule_ids,
-            status__in=Alert.ACTIVE_STATUSES,
-        ).order_by("-last_detected_at"):
+        for al in (
+            Alert.objects.select_related("service", "environment")
+            .filter(
+                rule_id__in=rule_ids,
+                status__in=Alert.ACTIVE_STATUSES,
+            )
+            .order_by("-last_detected_at")
+        ):
             if al.rule_id not in active_alert_by_rule:
                 active_alert_by_rule[al.rule_id] = al
-        active_alert_ids = [a.id for a in active_alert_by_rule.values()]
-        if active_alert_ids:
-            for link in (
-                IncidentAlert.objects.select_related("incident")
-                .filter(
-                    alert_id__in=active_alert_ids,
-                    incident__status__in=Incident.ACTIVE_STATUSES,
-                )
-                .order_by("-incident__created_at", "-correlated_at")
-            ):
-                if link.alert_id not in active_incident_by_alert:
-                    active_incident_by_alert[link.alert_id] = link.incident
+        for link in (
+            IncidentAlert.objects.select_related(
+                "alert",
+                "incident",
+                "incident__service",
+                "incident__environment",
+            )
+            .filter(
+                alert__rule_id__in=rule_ids,
+                incident__status__in=Incident.ACTIVE_STATUSES,
+            )
+            .order_by("-incident__created_at", "-correlated_at")
+        ):
+            if link.alert.rule_id is not None and link.alert.rule_id not in active_incident_by_rule:
+                active_incident_by_rule[link.alert.rule_id] = link.incident
+
+    alert_perm_cache: dict[tuple[uuid.UUID | None, uuid.UUID | None], bool] = {}
+    incident_perm_cache: dict[tuple[uuid.UUID | None, uuid.UUID | None], bool] = {}
 
     results: list[dict[str, Any]] = []
     for slo in slos:
         snap = latest_by_slo.get(slo.id)
+        prev_snap = previous_by_slo.get(slo.id)
         active_alert = active_alert_by_rule.get(slo.alert_rule_id) if slo.alert_rule_id else None
-        active_incident = (
-            active_incident_by_alert.get(active_alert.id) if active_alert is not None else None
+        raw_incident = (
+            active_incident_by_rule.get(slo.alert_rule_id) if slo.alert_rule_id else None
         )
+        if (
+            raw_incident is None
+            and snap is not None
+            and snap.incident_id is not None
+            and snap.incident.status in Incident.ACTIVE_STATUSES
+        ):
+            raw_incident = snap.incident
+        if actor is not None and organization is not None:
+            if active_alert is not None:
+                alt_key = (active_alert.service_id, active_alert.environment_id)
+                can_alert = alert_perm_cache.get(alt_key)
+                if can_alert is None:
+                    can_alert = has_permission(
+                        actor,
+                        "alerts.view",
+                        organization,
+                        resource=active_alert.service,
+                        environment=active_alert.environment,
+                        resource_access_policy=resource_access_policy,
+                    )
+                    alert_perm_cache[alt_key] = can_alert
+                if not can_alert:
+                    active_alert = None
+            if raw_incident is not None:
+                inc_key = (raw_incident.service_id, raw_incident.environment_id)
+                can_inc = incident_perm_cache.get(inc_key)
+                if can_inc is None:
+                    can_inc = has_permission(
+                        actor,
+                        "incident.view",
+                        organization,
+                        resource=raw_incident.service,
+                        environment=raw_incident.environment,
+                        resource_access_policy=resource_access_policy,
+                    )
+                    incident_perm_cache[inc_key] = can_inc
+                if not can_inc:
+                    raw_incident = None
         results.append(
             {
                 "slo": slo,
                 "latest_evaluation": snap,
+                "previous_evaluation": prev_snap,
                 "active_alert": active_alert,
-                "active_incident": active_incident,
+                "active_incident": raw_incident,
             }
         )
     return results
@@ -400,7 +494,19 @@ def list_slos(
             resource_access_policy=resource_access_policy,
         )
 
-    return _attach_latest_snapshots_and_links(visible)
+    bundles = _attach_latest_snapshots_and_links(
+        visible,
+        actor=actor,
+        organization=organization,
+        resource_access_policy=resource_access_policy,
+    )
+    enrich_bundles_with_intelligence(
+        organization=organization,
+        actor=actor,
+        bundles=bundles,
+        resource_access_policy=resource_access_policy,
+    )
+    return bundles
 
 
 def get_slo_detail(
@@ -426,7 +532,12 @@ def get_slo_detail(
         environment=slo.environment,
         resource_access_policy=resource_access_policy,
     )
-    bundle = _attach_latest_snapshots_and_links([slo])[0]
+    bundle = _attach_latest_snapshots_and_links(
+        [slo],
+        actor=actor,
+        organization=organization,
+        resource_access_policy=resource_access_policy,
+    )[0]
     history = list(
         SLOEvaluationSnapshot.objects.select_related("alert", "incident")
         .filter(organization=organization, slo=slo)
@@ -437,6 +548,12 @@ def get_slo_detail(
         organization=organization,
         actor=actor,
         slo=slo,
+        resource_access_policy=resource_access_policy,
+    )
+    enrich_bundles_with_intelligence(
+        organization=organization,
+        actor=actor,
+        bundles=[bundle],
         resource_access_policy=resource_access_policy,
     )
     return bundle
@@ -497,6 +614,8 @@ def _build_slo_dependency_context(
     health_map = compute_services_health_map(
         organization=organization,
         services=visible_services,
+        actor=actor,
+        resource_access_policy=resource_access_policy,
     )
     impact = analyze_service_impact(
         organization=organization,
@@ -506,6 +625,8 @@ def _build_slo_dependency_context(
         health_map=health_map,
         permitted_env_ids_by_svc=permitted_envs,
         max_depth=4,
+        actor=actor,
+        resource_access_policy=resource_access_policy,
     )
     return {
         "upstream_dependencies": impact["upstream_dependencies"],
@@ -659,7 +780,19 @@ def create_slo(
                 "actor_membership_id": str(actor_membership.id),
             },
         )
-        return _attach_latest_snapshots_and_links([slo])[0] | {"latest_evaluation": snapshot}
+        bundle = _attach_latest_snapshots_and_links(
+            [slo],
+            actor=actor,
+            organization=locked_org,
+            resource_access_policy=resource_access_policy,
+        )[0] | {"latest_evaluation": snapshot}
+        enrich_bundles_with_intelligence(
+            organization=locked_org,
+            actor=actor,
+            bundles=[bundle],
+            resource_access_policy=resource_access_policy,
+        )
+        return bundle
 
 
 def update_slo(
@@ -779,7 +912,21 @@ def update_slo(
                 "actor_membership_id": str(actor_membership.id),
             },
         )
-        return _attach_latest_snapshots_and_links([locked_slo])[0] | {"latest_evaluation": snapshot}
+        bundle = _attach_latest_snapshots_and_links(
+            [locked_slo],
+            actor=actor,
+            organization=locked_org,
+            resource_access_policy=resource_access_policy,
+        )[0] | {
+            "latest_evaluation": snapshot
+        }
+        enrich_bundles_with_intelligence(
+            organization=locked_org,
+            actor=actor,
+            bundles=[bundle],
+            resource_access_policy=resource_access_policy,
+        )
+        return bundle
 
 
 def archive_slo(
@@ -856,7 +1003,19 @@ def archive_slo(
             correlation_id=correlation_id,
             metadata={"actor_membership_id": str(actor_membership.id)},
         )
-        return _attach_latest_snapshots_and_links([locked_slo])[0]
+        bundle = _attach_latest_snapshots_and_links(
+            [locked_slo],
+            actor=actor,
+            organization=locked_org,
+            resource_access_policy=resource_access_policy,
+        )[0]
+        enrich_bundles_with_intelligence(
+            organization=locked_org,
+            actor=actor,
+            bundles=[bundle],
+            resource_access_policy=resource_access_policy,
+        )
+        return bundle
 
 
 def _evaluate_locked_slo(
@@ -911,96 +1070,159 @@ def _evaluate_locked_slo(
         )
 
         if should_fire:
-            in_cooldown = False
-            alert_title = f"SLO Breach: {locked_slo.name}"[:200]
-            alert_desc = calc.status_reason
+            from apps.alerts.advanced_services import (
+                compute_alert_group_key,
+                find_active_suppression_for_signal,
+                resolve_rule_initial_routing,
+            )
 
-            if active_alert is not None:
-                cooldown_delta = timedelta(seconds=rule.cooldown_seconds)
-                in_cooldown = (now - active_alert.last_detected_at) < cooldown_delta
-                update_fields: dict[str, Any] = {
-                    "last_detected_at": now,
-                    "description": alert_desc,
-                    "severity": rule.severity,
-                    "updated_at": now,
-                }
-                if not in_cooldown:
-                    update_fields["occurrence_count"] = F("occurrence_count") + 1
-                    update_fields["last_notified_at"] = now
-                Alert.objects.filter(pk=active_alert.pk).update(**update_fields)
-                active_alert.refresh_from_db()
-                linked_alert = active_alert
+            suppression = find_active_suppression_for_signal(
+                organization=locked_org,
+                service=locked_svc,
+                environment=locked_env,
+                rule=rule,
+                monitoring_module=rule.monitoring_module,
+                severity=rule.severity,
+                now=now,
+            )
+            if suppression is not None and active_alert is None:
+                linked_alert = None
             else:
-                resolved_alert = (
-                    Alert.objects.select_for_update(of=("self",), no_key=True)
-                    .filter(
-                        organization=locked_org,
-                        service=locked_svc,
-                        fingerprint=fp,
-                        status=Alert.Status.RESOLVED,
-                    )
-                    .order_by("-last_detected_at")
-                    .first()
-                )
-                if resolved_alert is not None and rule.reopen_on_recurrence:
-                    Alert.objects.filter(pk=resolved_alert.pk).update(
-                        status=Alert.Status.REOPENED,
-                        reopened_at=now,
-                        reopened_by=actor,
-                        reopened_by_membership=actor_membership,
-                        last_detected_at=now,
-                        last_notified_at=now,
-                        occurrence_count=F("occurrence_count") + 1,
-                        description=alert_desc,
-                        severity=rule.severity,
-                        updated_at=now,
-                    )
-                    resolved_alert.refresh_from_db()
-                    linked_alert = resolved_alert
-                else:
-                    candidate_alert = Alert(
-                        organization=locked_org,
-                        service=locked_svc,
-                        environment=locked_env,
-                        rule=rule,
-                        monitoring_module=CanonicalModule.SOFTWARE,
-                        title=alert_title,
-                        description=alert_desc,
-                        severity=rule.severity,
-                        status=Alert.Status.OPEN,
-                        first_detected_at=now,
-                        last_detected_at=now,
-                        last_notified_at=now,
-                        occurrence_count=1,
-                        fingerprint=fp,
-                    )
-                    try:
-                        candidate_alert.full_clean()
-                        with transaction.atomic():
-                            candidate_alert.save()
-                        linked_alert = candidate_alert
-                    except IntegrityError:
-                        linked_alert = (
-                            Alert.objects.select_for_update(of=("self",), no_key=True)
-                            .get(
-                                organization=locked_org,
-                                service=locked_svc,
-                                fingerprint=fp,
-                                status__in=Alert.ACTIVE_STATUSES,
-                            )
-                        )
+                in_cooldown = False
+                alert_title = f"SLO Breach: {locked_slo.name}"[:200]
+                alert_desc = calc.status_reason
 
-            if (
-                linked_alert is not None
-                and auto_create_incident
-                and linked_alert.severity in ALERT_CORRELATION_SEVERITIES
-            ):
-                linked_incident = correlate_alert_to_incident(
-                    alert=linked_alert,
-                    rule=rule,
-                    triggered_at=now,
-                    in_cooldown=in_cooldown,
-                )
+                if active_alert is not None:
+                    if (
+                        active_alert.status == Alert.Status.SNOOZED
+                        and active_alert.snoozed_until is not None
+                        and active_alert.snoozed_until > now
+                    ):
+                        in_cooldown = True
+                        Alert.objects.filter(pk=active_alert.pk).update(
+                            occurrence_count=F("occurrence_count") + 1,
+                            last_detected_at=now,
+                            description=alert_desc,
+                            severity=rule.severity,
+                            updated_at=now,
+                        )
+                        active_alert.refresh_from_db()
+                        linked_alert = active_alert
+                    elif active_alert.status == Alert.Status.SNOOZED:
+                        in_cooldown = False
+                        Alert.objects.filter(pk=active_alert.pk).update(
+                            status=Alert.Status.REOPENED,
+                            reopened_at=now,
+                            snoozed_until=None,
+                            occurrence_count=F("occurrence_count") + 1,
+                            last_detected_at=now,
+                            last_notified_at=now,
+                            description=alert_desc,
+                            severity=rule.severity,
+                            updated_at=now,
+                        )
+                        active_alert.refresh_from_db()
+                        linked_alert = active_alert
+                    else:
+                        cooldown_delta = timedelta(seconds=rule.cooldown_seconds)
+                        in_cooldown = (now - active_alert.last_detected_at) < cooldown_delta
+                        update_fields: dict[str, Any] = {
+                            "last_detected_at": now,
+                            "description": alert_desc,
+                            "severity": rule.severity,
+                            "updated_at": now,
+                        }
+                        if not in_cooldown:
+                            update_fields["occurrence_count"] = F("occurrence_count") + 1
+                            update_fields["last_notified_at"] = now
+                        Alert.objects.filter(pk=active_alert.pk).update(**update_fields)
+                        active_alert.refresh_from_db()
+                        linked_alert = active_alert
+                else:
+                    resolved_alert = (
+                        Alert.objects.select_for_update(of=("self",), no_key=True)
+                        .filter(
+                            organization=locked_org,
+                            service=locked_svc,
+                            fingerprint=fp,
+                            status=Alert.Status.RESOLVED,
+                        )
+                        .order_by("-last_detected_at")
+                        .first()
+                    )
+                    if resolved_alert is not None and rule.reopen_on_recurrence:
+                        Alert.objects.filter(pk=resolved_alert.pk).update(
+                            status=Alert.Status.REOPENED,
+                            reopened_at=now,
+                            reopened_by=actor,
+                            reopened_by_membership=actor_membership,
+                            snoozed_until=None,
+                            last_detected_at=now,
+                            last_notified_at=now,
+                            occurrence_count=F("occurrence_count") + 1,
+                            description=alert_desc,
+                            severity=rule.severity,
+                            updated_at=now,
+                        )
+                        resolved_alert.refresh_from_db()
+                        linked_alert = resolved_alert
+                    else:
+                        assigned_team, assigned_membership = resolve_rule_initial_routing(
+                            rule=rule,
+                            service=locked_svc,
+                        )
+                        group_key = compute_alert_group_key(
+                            rule=rule,
+                            service=locked_svc,
+                            environment=locked_env,
+                        )
+                        candidate_alert = Alert(
+                            organization=locked_org,
+                            service=locked_svc,
+                            environment=locked_env,
+                            rule=rule,
+                            monitoring_module=CanonicalModule.SOFTWARE,
+                            title=alert_title,
+                            description=alert_desc,
+                            severity=rule.severity,
+                            status=Alert.Status.OPEN,
+                            first_detected_at=now,
+                            last_detected_at=now,
+                            last_notified_at=now,
+                            occurrence_count=1,
+                            fingerprint=fp,
+                            group_key=group_key,
+                            assigned_team=assigned_team,
+                            assigned_membership=assigned_membership,
+                        )
+                        try:
+                            candidate_alert.full_clean()
+                            with transaction.atomic():
+                                candidate_alert.save()
+                            linked_alert = candidate_alert
+                        except IntegrityError:
+                            linked_alert = (
+                                Alert.objects.select_for_update(of=("self",), no_key=True)
+                                .get(
+                                    organization=locked_org,
+                                    service=locked_svc,
+                                    fingerprint=fp,
+                                    status__in=Alert.ACTIVE_STATUSES,
+                                )
+                            )
+
+                if (
+                    linked_alert is not None
+                    and auto_create_incident
+                    and linked_alert.severity in ALERT_CORRELATION_SEVERITIES
+                    and linked_alert.status != Alert.Status.SNOOZED
+                ):
+                    linked_incident = correlate_alert_to_incident(
+                        alert=linked_alert,
+                        rule=rule,
+                        triggered_at=now,
+                        in_cooldown=in_cooldown,
+                    )
 
         elif recovered and active_alert is not None:
             Alert.objects.filter(pk=active_alert.pk).update(
@@ -1008,6 +1230,7 @@ def _evaluate_locked_slo(
                 resolved_at=now,
                 resolved_by=actor,
                 resolved_by_membership=actor_membership,
+                snoozed_until=None,
                 description=f"Recovered: {calc.status_reason}",
                 updated_at=now,
             )
@@ -1045,6 +1268,19 @@ def _evaluate_locked_slo(
                     },
                     occurred_at=now,
                 )
+        elif not should_fire and linked_incident is None:
+            linked_incident = (
+                Incident.objects.select_for_update(of=("self",), no_key=True)
+                .filter(
+                    organization=locked_org,
+                    service=locked_svc,
+                    alert_links__alert__rule=rule,
+                    alert_links__alert__fingerprint=fp,
+                    status__in=Incident.ACTIVE_STATUSES,
+                )
+                .order_by("-created_at")
+                .first()
+            )
 
     snapshot = SLOEvaluationSnapshot(
         organization=locked_org,
@@ -1089,15 +1325,16 @@ def _evaluate_locked_slo(
     return snapshot
 
 
-def evaluate_slo(
+def _evaluate_slo_transactional(
     *,
     organization: Organization,
     actor: User,
     slo_id: uuid.UUID,
     evaluated_at: datetime | None = None,
+    skip_if_fresh_after: datetime | None = None,
     correlation_id: str = "",
     resource_access_policy: ResourceAccessPolicy | None = None,
-) -> dict[str, Any]:
+) -> tuple[ServiceLevelObjective, SLOEvaluationSnapshot | None, str | None]:
     with transaction.atomic():
         locked_org = Organization.objects.select_for_update(no_key=True).get(pk=organization.pk)
         target = (
@@ -1154,6 +1391,13 @@ def evaluate_slo(
                 code="environment_archived",
             )
 
+        if (
+            skip_if_fresh_after is not None
+            and locked_slo.last_evaluated_at is not None
+            and ensure_utc_aware(locked_slo.last_evaluated_at) >= skip_if_fresh_after
+        ):
+            return locked_slo, None, "fresh_evaluation"
+
         snapshot = _evaluate_locked_slo(
             locked_org=locked_org,
             locked_svc=locked_svc,
@@ -1180,7 +1424,364 @@ def evaluate_slo(
                 "actor_membership_id": str(actor_membership.id),
             },
         )
-        return _attach_latest_snapshots_and_links([locked_slo])[0] | {"latest_evaluation": snapshot}
+        return locked_slo, snapshot, None
+
+
+def evaluate_slo(
+    *,
+    organization: Organization,
+    actor: User,
+    slo_id: uuid.UUID,
+    evaluated_at: datetime | None = None,
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    locked_slo, snapshot, _ = _evaluate_slo_transactional(
+        organization=organization,
+        actor=actor,
+        slo_id=slo_id,
+        evaluated_at=evaluated_at,
+        correlation_id=correlation_id,
+        resource_access_policy=resource_access_policy,
+    )
+    bundle = _attach_latest_snapshots_and_links(
+        [locked_slo],
+        actor=actor,
+        organization=organization,
+        resource_access_policy=resource_access_policy,
+    )[0] | {
+        "latest_evaluation": snapshot
+    }
+    enrich_bundles_with_intelligence(
+        organization=organization,
+        actor=actor,
+        bundles=[bundle],
+        resource_access_policy=resource_access_policy,
+    )
+    return bundle
+
+
+def get_slo_intelligence_overview(
+    *,
+    organization: Organization,
+    actor: User,
+    service_id: uuid.UUID | None = None,
+    environment_id: uuid.UUID | None = None,
+    sli_type: str | None = None,
+    include_archived: bool = False,
+    stale_after_minutes: int = 60,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    """Return organization-wide SLO & Reliability Intelligence report scoped by RBAC."""
+    membership = OrganizationMembership.objects.filter(
+        organization=organization,
+        user=actor,
+        status=OrganizationMembership.Status.ACTIVE,
+    ).first()
+    if membership is None:
+        raise Http404("Organization not found.")
+
+    filter_service: Service | None = None
+    filter_env: Environment | None = None
+    if service_id is not None:
+        filter_service = Service.objects.filter(organization=organization, pk=service_id).first()
+        if filter_service is None:
+            raise Http404("Service not found.")
+
+    if environment_id is not None:
+        filter_env = (
+            Environment.objects.select_related("service")
+            .filter(pk=environment_id, service__organization=organization)
+            .first()
+        )
+        if filter_env is None:
+            raise Http404("Environment not found.")
+        if filter_service is not None and filter_env.service_id != filter_service.id:
+            raise ValidationError(
+                {"environment_id": ["Environment does not belong to the specified service."]},
+                code="environment_service_mismatch",
+            )
+        if filter_service is None:
+            filter_service = filter_env.service
+
+    qs = (
+        ServiceLevelObjective.objects.select_related("service", "environment", "alert_rule")
+        .filter(organization=organization)
+        .order_by("name", "-created_at")
+    )
+    if filter_service is not None:
+        qs = qs.filter(service=filter_service)
+    if filter_env is not None:
+        qs = qs.filter(environment=filter_env)
+    if sli_type:
+        cleaned_type = sli_type.strip().lower()
+        if cleaned_type not in ServiceLevelObjective.SLIType.values:
+            raise ValidationError({"sli_type": [f"Unsupported sli_type '{sli_type}'."]})
+        qs = qs.filter(sli_type=cleaned_type)
+    if not include_archived:
+        qs = qs.filter(status=ServiceLevelObjective.Status.ACTIVE)
+
+    candidates = list(qs)
+    perm_cache: dict[tuple[uuid.UUID | None, uuid.UUID | None], bool] = {}
+
+    def _can_view_slo(slo: ServiceLevelObjective) -> bool:
+        key = (slo.service_id, slo.environment_id)
+        allowed = perm_cache.get(key)
+        if allowed is None:
+            allowed = has_permission(
+                actor,
+                "slo.view",
+                organization,
+                resource=slo.service,
+                environment=slo.environment,
+                resource_access_policy=resource_access_policy,
+            )
+            perm_cache[key] = allowed
+        return allowed
+
+    visible = [slo for slo in candidates if _can_view_slo(slo)]
+    if not visible:
+        _assert_any_scope_permission(
+            actor=actor,
+            organization=organization,
+            permission_code="slo.view",
+            filter_service=filter_service,
+            filter_env=filter_env,
+            resource_access_policy=resource_access_policy,
+        )
+
+    now = timezone.now()
+    bundles = _attach_latest_snapshots_and_links(
+        visible,
+        actor=actor,
+        organization=organization,
+        resource_access_policy=resource_access_policy,
+    )
+    _, health_status_by_svc, active_incidents_by_svc = enrich_bundles_with_intelligence(
+        organization=organization,
+        actor=actor,
+        bundles=bundles,
+        resource_access_policy=resource_access_policy,
+        stale_after_minutes=stale_after_minutes,
+        now=now,
+    )
+    return build_slo_intelligence_report(
+        bundles=bundles,
+        health_status_by_svc=health_status_by_svc,
+        active_incidents_by_svc=active_incidents_by_svc,
+        stale_after_minutes=stale_after_minutes,
+        now=now,
+    )
+
+
+_MAX_BULK_EVALUATE = 50
+
+
+def bulk_evaluate_slos(
+    *,
+    organization: Organization,
+    actor: User,
+    service_id: uuid.UUID | None = None,
+    environment_id: uuid.UUID | None = None,
+    stale_only: bool = False,
+    stale_minutes: int = 60,
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    """Evaluate active permitted SLOs deterministically in PK order (max 50 per call)."""
+    membership = OrganizationMembership.objects.filter(
+        organization=organization,
+        user=actor,
+        status=OrganizationMembership.Status.ACTIVE,
+    ).first()
+    if membership is None:
+        raise Http404("Organization not found.")
+
+    if not organization.is_operational:
+        exc = PermissionDenied(
+            detail="Organization is not operational.",
+            code="organization_not_operational",
+        )
+        _record_denied_if_active_member(
+            organization=organization,
+            actor=actor,
+            action="slo.bulk_evaluate_denied",
+            target_type="organization",
+            target_id=organization.id,
+            correlation_id=correlation_id,
+            exc=exc,
+        )
+        raise exc
+
+    filter_service: Service | None = None
+    filter_env: Environment | None = None
+    if service_id is not None or environment_id is not None:
+        if service_id is not None:
+            filter_service, filter_env = _resolve_target_scope(
+                organization=organization,
+                service_id=service_id,
+                environment_id=environment_id,
+            )
+        else:
+            filter_env = (
+                Environment.objects.select_related("service")
+                .filter(pk=environment_id, service__organization=organization)
+                .first()
+            )
+            if filter_env is None:
+                raise Http404("Environment not found.")
+            filter_service = filter_env.service
+
+    qs = (
+        ServiceLevelObjective.objects.select_related("service", "environment")
+        .filter(organization=organization, status=ServiceLevelObjective.Status.ACTIVE)
+        .order_by("id")
+    )
+    if filter_service is not None:
+        qs = qs.filter(service=filter_service)
+    if filter_env is not None:
+        qs = qs.filter(environment=filter_env)
+
+    candidates = list(qs)
+    permitted: list[ServiceLevelObjective] = []
+    perm_cache: dict[tuple[uuid.UUID | None, uuid.UUID | None], bool] = {}
+    for slo in candidates:
+        key = (slo.service_id, slo.environment_id)
+        allowed = perm_cache.get(key)
+        if allowed is None:
+            allowed = has_permission(
+                actor,
+                "slo.update",
+                organization,
+                resource=slo.service,
+                environment=slo.environment,
+                resource_access_policy=resource_access_policy,
+            )
+            perm_cache[key] = allowed
+        if allowed:
+            permitted.append(slo)
+
+    if not permitted:
+        try:
+            _assert_any_scope_permission(
+                actor=actor,
+                organization=organization,
+                permission_code="slo.update",
+                filter_service=filter_service,
+                filter_env=filter_env,
+                resource_access_policy=resource_access_policy,
+            )
+        except PermissionDenied as exc:
+            _record_denied_if_active_member(
+                organization=organization,
+                actor=actor,
+                action="slo.bulk_evaluate_denied",
+                target_type="organization",
+                target_id=organization.id,
+                correlation_id=correlation_id,
+                exc=exc,
+            )
+            raise
+
+    now = timezone.now()
+    stale_cutoff = ensure_utc_aware(now) - timedelta(minutes=stale_minutes)
+
+    evaluated_slos: list[ServiceLevelObjective] = []
+    snapshot_by_slo_id: dict[uuid.UUID, SLOEvaluationSnapshot] = {}
+    skipped: list[dict[str, Any]] = []
+
+    for slo in permitted:
+        if len(evaluated_slos) >= _MAX_BULK_EVALUATE:
+            skipped.append(
+                {
+                    "slo_id": str(slo.id),
+                    "slo_name": slo.name,
+                    "reason": "bulk_batch_limit_reached",
+                }
+            )
+            continue
+
+        if slo.service.is_archived or (slo.environment is not None and slo.environment.is_archived):
+            skipped.append(
+                {
+                    "slo_id": str(slo.id),
+                    "slo_name": slo.name,
+                    "reason": "scope_archived",
+                }
+            )
+            continue
+
+        try:
+            locked_slo, snapshot, skip_reason = _evaluate_slo_transactional(
+                organization=organization,
+                actor=actor,
+                slo_id=slo.id,
+                evaluated_at=now,
+                skip_if_fresh_after=stale_cutoff if stale_only else None,
+                correlation_id=correlation_id,
+                resource_access_policy=resource_access_policy,
+            )
+            if skip_reason is not None or snapshot is None:
+                skipped.append(
+                    {
+                        "slo_id": str(slo.id),
+                        "slo_name": slo.name,
+                        "reason": skip_reason or "fresh_evaluation",
+                    }
+                )
+            else:
+                evaluated_slos.append(locked_slo)
+                snapshot_by_slo_id[locked_slo.id] = snapshot
+        except (PermissionDenied, ValidationError) as exc:
+            skipped.append(
+                {
+                    "slo_id": str(slo.id),
+                    "slo_name": slo.name,
+                    "reason": str(getattr(exc, "detail", exc)),
+                }
+            )
+
+    evaluated_bundles: list[dict[str, Any]] = []
+    if evaluated_slos:
+        evaluated_bundles = _attach_latest_snapshots_and_links(
+            evaluated_slos,
+            actor=actor,
+            organization=organization,
+            resource_access_policy=resource_access_policy,
+        )
+        for bundle in evaluated_bundles:
+            bundle_slo_id = bundle["slo"].id
+            if bundle_slo_id in snapshot_by_slo_id:
+                bundle["latest_evaluation"] = snapshot_by_slo_id[bundle_slo_id]
+        enrich_bundles_with_intelligence(
+            organization=organization,
+            actor=actor,
+            bundles=evaluated_bundles,
+            resource_access_policy=resource_access_policy,
+            now=now,
+        )
+
+    record_authorization_audit(
+        organization=organization,
+        actor=actor,
+        action="slo.bulk_evaluated",
+        target_type="organization",
+        target_id=organization.id,
+        correlation_id=correlation_id,
+        metadata={
+            "evaluated_count": len(evaluated_bundles),
+            "skipped_count": len(skipped),
+            "stale_only": stale_only,
+            "actor_membership_id": str(membership.id),
+        },
+    )
+    return {
+        "evaluated_at": ensure_utc_aware(now).isoformat(),
+        "evaluated_count": len(evaluated_bundles),
+        "skipped_count": len(skipped),
+        "results": evaluated_bundles,
+        "skipped": skipped,
+    }
 
 
 def build_slo_export_csv(detail_payload: dict[str, Any]) -> str:

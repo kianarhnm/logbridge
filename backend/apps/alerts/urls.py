@@ -1,10 +1,14 @@
-"""Organization-scoped Alert Rule and Alert URL routing under /api/v1/organizations/<slug>/."""
+"""Organization-scoped Alert Rule, Alert, Grouping, and Suppression URL routing under /api/v1/organizations/<slug>/."""
 
 from django.urls import path
 
 from apps.alerts.views import (
     AlertAcknowledgeView,
+    AlertAssignView,
     AlertDetailView,
+    AlertEscalateView,
+    AlertEvaluationListView,
+    AlertGroupListView,
     AlertListView,
     AlertReopenView,
     AlertResolveView,
@@ -12,7 +16,12 @@ from apps.alerts.views import (
     AlertRuleDetailView,
     AlertRuleDisableView,
     AlertRuleEnableView,
+    AlertRuleEvaluateView,
     AlertRuleListCreateView,
+    AlertSnoozeView,
+    AlertSuppressionListCreateView,
+    AlertSuppressionRevokeView,
+    AlertUnsnoozeView,
 )
 
 urlpatterns = [
@@ -20,6 +29,11 @@ urlpatterns = [
         "alert-rules/",
         AlertRuleListCreateView.as_view(),
         name="org-alert-rule-list-create",
+    ),
+    path(
+        "alert-rules/evaluate/",
+        AlertRuleEvaluateView.as_view(),
+        name="org-alert-rule-evaluate",
     ),
     path(
         "alert-rules/<uuid:rule_id>/",
@@ -42,14 +56,34 @@ urlpatterns = [
         name="org-alert-rule-archive",
     ),
     path(
+        "alert-suppressions/",
+        AlertSuppressionListCreateView.as_view(),
+        name="org-alert-suppression-list-create",
+    ),
+    path(
+        "alert-suppressions/<uuid:suppression_id>/revoke/",
+        AlertSuppressionRevokeView.as_view(),
+        name="org-alert-suppression-revoke",
+    ),
+    path(
         "alerts/",
         AlertListView.as_view(),
         name="org-alert-list",
     ),
     path(
+        "alerts/groups/",
+        AlertGroupListView.as_view(),
+        name="org-alert-group-list",
+    ),
+    path(
         "alerts/<uuid:alert_id>/",
         AlertDetailView.as_view(),
         name="org-alert-detail",
+    ),
+    path(
+        "alerts/<uuid:alert_id>/evaluations/",
+        AlertEvaluationListView.as_view(),
+        name="org-alert-evaluation-list",
     ),
     path(
         "alerts/<uuid:alert_id>/acknowledge/",
@@ -65,5 +99,25 @@ urlpatterns = [
         "alerts/<uuid:alert_id>/reopen/",
         AlertReopenView.as_view(),
         name="org-alert-reopen",
+    ),
+    path(
+        "alerts/<uuid:alert_id>/snooze/",
+        AlertSnoozeView.as_view(),
+        name="org-alert-snooze",
+    ),
+    path(
+        "alerts/<uuid:alert_id>/unsnooze/",
+        AlertUnsnoozeView.as_view(),
+        name="org-alert-unsnooze",
+    ),
+    path(
+        "alerts/<uuid:alert_id>/assign/",
+        AlertAssignView.as_view(),
+        name="org-alert-assign",
+    ),
+    path(
+        "alerts/<uuid:alert_id>/escalate/",
+        AlertEscalateView.as_view(),
+        name="org-alert-escalate",
     ),
 ]

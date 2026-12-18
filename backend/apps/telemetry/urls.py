@@ -3,12 +3,19 @@
 from django.urls import path
 
 from apps.telemetry.views import (
+    DistributedTraceDetailView,
+    DistributedTraceListView,
     IngestionCredentialListCreateView,
     IngestionCredentialRevokeView,
     IngestionCredentialRotateView,
     LogEventListView,
+    LogIntelligenceView,
     MetricPointListView,
     MetricSeriesListView,
+    MetricsExplorerView,
+    ObservabilityAnomaliesView,
+    ObservabilityGoldenSignalsView,
+    ServiceObservabilityWorkspaceView,
 )
 
 urlpatterns = [
@@ -41,5 +48,45 @@ urlpatterns = [
         "telemetry/metrics/series/<uuid:series_id>/points/",
         MetricPointListView.as_view(),
         name="org-telemetry-metric-point-list",
+    ),
+    path(
+        "observability/golden-signals/",
+        ObservabilityGoldenSignalsView.as_view(),
+        name="org-observability-golden-signals",
+    ),
+    path(
+        "observability/services/<uuid:service_id>/golden-signals/",
+        ObservabilityGoldenSignalsView.as_view(),
+        name="org-observability-service-golden-signals",
+    ),
+    path(
+        "observability/services/<uuid:service_id>/workspace/",
+        ServiceObservabilityWorkspaceView.as_view(),
+        name="org-observability-service-workspace",
+    ),
+    path(
+        "observability/metrics/explorer/",
+        MetricsExplorerView.as_view(),
+        name="org-observability-metrics-explorer",
+    ),
+    path(
+        "observability/logs/intelligence/",
+        LogIntelligenceView.as_view(),
+        name="org-observability-logs-intelligence",
+    ),
+    path(
+        "observability/traces/",
+        DistributedTraceListView.as_view(),
+        name="org-observability-trace-list",
+    ),
+    path(
+        "observability/traces/<str:trace_id>/",
+        DistributedTraceDetailView.as_view(),
+        name="org-observability-trace-detail",
+    ),
+    path(
+        "observability/anomalies/",
+        ObservabilityAnomaliesView.as_view(),
+        name="org-observability-anomalies",
     ),
 ]

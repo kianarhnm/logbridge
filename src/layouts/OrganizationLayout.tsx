@@ -26,6 +26,7 @@ import {
   CreditCard,
   FileSearch,
   GitBranch,
+  GitCommitHorizontal,
   HelpCircle,
   KeyRound,
   LayoutDashboard,
@@ -33,6 +34,7 @@ import {
   Menu,
   MessageSquare,
   Plug,
+  Radar,
   RotateCcw,
   ScrollText,
   Settings,
@@ -97,7 +99,7 @@ export const OrganizationLayout: React.FC = () => {
     : 0;
 
   const resolveHelpKey = () => {
-    if (location.pathname.includes('/incidents')) return 'incident_management';
+    if (location.pathname.includes('/incidents') || location.pathname.includes('/changes')) return 'incident_management';
     if (location.pathname.includes('/sanitization')) return 'sanitization';
     if (location.pathname.includes('/expert-requests') || location.pathname.includes('/collaboration')) {
       return 'expert_requests';
@@ -116,7 +118,7 @@ export const OrganizationLayout: React.FC = () => {
       to: `${base}/monitoring`,
       icon: Activity,
       label: t('پایش فنی', 'Monitoring'),
-      matchPrefixes: [`${base}/monitoring`, `${base}/logs`, `${base}/alerts`],
+      matchPrefixes: [`${base}/monitoring`, `${base}/logs`, `${base}/alerts`, `${base}/observability`],
       badge: openAlertsCount > 0 ? String(openAlertsCount) : undefined,
       secondaryTag: !isDemoOrg ? t('دمو', 'Demo') : undefined,
     },
@@ -149,6 +151,7 @@ export const OrganizationLayout: React.FC = () => {
       items: [
         { to: `${base}/services`, icon: Building2, label: t('سرویس‌ها و محیط‌ها', 'Services & Environments'), secondaryTag: demoOnlyTag },
         { to: `${base}/dependencies`, icon: GitBranch, label: t('وابستگی سرویس‌ها و اثرگذاری', 'Service Dependencies') },
+        { to: `${base}/changes`, icon: GitCommitHorizontal, label: t('تحلیل اثر تغییرات', 'Change Impact Analysis') },
         { to: `${base}/teams`, icon: Users, label: t('دپارتمان‌ها و تیم‌ها', 'Teams & Departments'), secondaryTag: demoOnlyTag },
         { to: `${base}/members`, icon: UserPlus, label: t('اعضا و دعوت‌نامه‌ها', 'Members & Invites'), secondaryTag: demoOnlyTag },
         { to: `${base}/roles`, icon: KeyRound, label: t('نقش‌ها و مجوزها', 'Roles & Permissions'), secondaryTag: demoOnlyTag },
@@ -159,6 +162,7 @@ export const OrganizationLayout: React.FC = () => {
       title: t('اتصال‌ها و قوانین', 'Integrations & Policies'),
       items: [
         { to: `${base}/integrations`, icon: Plug, label: t('اتصال‌دهنده‌ها', 'Integrations') },
+        { to: `${base}/observability`, icon: Radar, label: t('مشاهده‌پذیری پیشرفته', 'Observability & Traces') },
         { to: `${base}/slos`, icon: Target, label: t('اهداف SLO و بودجه خطا', 'SLOs & Error Budgets') },
         { to: `${base}/policies`, icon: Sliders, label: t('قوانین هشدار', 'Alert Policies'), secondaryTag: demoOnlyTag },
         { to: `${base}/logs`, icon: ScrollText, label: t('لاگ‌های زنده', 'Live Logs'), secondaryTag: demoOnlyTag },

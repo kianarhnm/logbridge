@@ -119,6 +119,9 @@ npm test
 npm run build
 ```
 
+### Backend Verification (PostgreSQL 16 & CI)
+The Django/DRF backend lives under `backend/` (Python `>=3.11`, CI pinned to `3.12` via `backend/.python-version`, dependencies in `backend/requirements/dev.txt` and `backend/pyproject.toml`, `pytest` and `ruff` configured in `backend/pyproject.toml`). Automated PostgreSQL 16 verification runs via `.github/workflows/backend-postgres-ci.yml` (`Backend PostgreSQL CI`) using disposable runner-local databases guarded by `backend/scripts/check_ci_database_target.py`. See [`backend/docs/DEPLOYMENT_AND_OPERATIONS.md`](backend/docs/DEPLOYMENT_AND_OPERATIONS.md) (Section 4) for the exact CI stages and trigger procedure.
+
 ---
 
 ## 8. Implementation Status & Production Requirements
@@ -132,6 +135,7 @@ npm run build
   - Bilingual localization (Persian/English) with RTL/LTR layout transitions.
   - Semantic theme engine (Light and Charcoal Dark modes).
   - 3D WebGL log stream animation using Three.js.
+  - **Change Impact Analysis** (`backend/apps/changes`, `/org/:orgSlug/changes`): deterministic, non-causal baseline vs. post-change impact analysis with RBAC-scoped snapshot redaction and strict Live/Demo separation. See [`backend/docs/CHANGE_IMPACT_ANALYSIS.md`](backend/docs/CHANGE_IMPACT_ANALYSIS.md) (live PostgreSQL 16 / pytest / Ruff backend execution remains pending a provisioned backend environment).
 - **Simulated (Demo)**:
   - Telemetry streaming (simulated continuous log and metric generation).
   - External notifications (Slack, PagerDuty, Webhooks - displayed with simulated delivery status).

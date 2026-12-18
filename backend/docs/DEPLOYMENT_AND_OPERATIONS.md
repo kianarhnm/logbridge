@@ -42,20 +42,34 @@ python manage.py sweep_expired_access --limit 500
 ---
 
 ## 4. PostgreSQL 16 Verification & GitHub Actions CI
-The repository includes `.github/workflows/backend-postgres-ci.yml` (`Backend PostgreSQL CI`) which provisions a fresh `postgres:16-alpine` service and executes:
-1. `python -m compileall -q .`
-2. `ruff check .` (rules `E`, `F`, `I`, `UP`, `B`, `DJ`; ignore `E501`)
-3. `python manage.py check`
-4. `python manage.py makemigrations --check --dry-run`
-5. `python manage.py migrate --noinput && python manage.py migrate --check`
-6. `python scripts/verify_postgres_schema.py`
-7. `pytest -v --tb=short -ra --junitxml=test-results/pytest-postgres.xml`
+The repository includes `.github/workflows/backend-postgres-ci.yml` (`Backend PostgreSQL CI`), configured with least-privilege permissions (`contents: read`), Python from `backend/.python-version` (`3.12`, matching `requires-python = ">=3.11"`), and ephemeral `postgres:16-alpine` service containers. It defines two jobs:
+
+1. **`backend-postgres-verify`** (disposable DB `logbridge_ci` on `127.0.0.1:5432`):
+   - Installs strictly from `requirements/dev.txt` (with pip caching over `backend/requirements/*.txt`), runs `python -m pip check`, and records `test-results/pip-freeze.txt`.
+   - Verifies the target is a disposable local test DB via `python scripts/check_ci_database_target.py --expected-db logbridge_ci` and asserts PostgreSQL major version `16` (`server_version_num` in `160000..169999`).
+   - Executes 8 required checks in order (any failure fails the job; no `continue-on-error`):
+     1. `python -m compileall -q .`
+     2. `python manage.py check`
+     3. `python manage.py makemigrations --check --dry-run`
+     4. `python scripts/check_ci_database_target.py --expected-db logbridge_ci && python manage.py migrate --noinput && python manage.py migrate --check`
+     5. `python scripts/verify_postgres_schema.py`
+     6. `pytest tests/test_changes.py -v --tb=short -ra --junitxml=test-results/pytest-changes.xml`
+     7. `pytest tests/test_incidents.py tests/test_incident_correlation_rca.py tests/test_observability_phase46.py tests/test_telemetry.py tests/test_opentelemetry_integrations.py tests/test_rbac.py tests/test_resource_grants.py tests/test_organizations.py -v --tb=short -ra --junitxml=test-results/pytest-related.xml`
+     8. `ruff check --output-format=full .` (rules `E`, `F`, `I`, `UP`, `B`, `DJ`; ignore `E501`)
+   - Writes a per-step outcome table to `$GITHUB_STEP_SUMMARY` and uploads `backend/test-results/` (`pip-freeze.txt`, JUnit XML files, and `.log` transcripts) for 14 days via artifact `backend-postgres-verify-artifacts`.
+2. **`backend-full-regression`** (disposable DB `logbridge_ci_full` on `127.0.0.1:5432`):
+   - Runs the complete `pytest` suite configured in `backend/pyproject.toml` (`testpaths = ["tests", "apps/services/tests"]`, 25 files / 210 test functions, including `tests/test_postgres_concurrency_and_constraints.py`).
+   - Runs automatically on `push` (`main`, `master`, `develop`) and `pull_request` touching `backend/**` or `.github/workflows/backend-postgres-ci.yml`, and on `workflow_dispatch` unless `run_full_suite` is unchecked. Uploads `backend-postgres-pytest-report` for 14 days.
+
+> **Dependency lockfile note**: `backend/requirements/base.txt`, `dev.txt`, and `prod.txt` currently declare bounded version ranges (no committed lockfile). CI logs `pip-freeze.txt` for auditability; to freeze exact transitive versions later in a provisioned Python/pip environment, generate a lockfile (for example with `pip-compile` or `uv pip compile`) and verify it in CI before pinning.
+
+> **Database isolation**: `pytest-django` runs against Django's isolated `test_<POSTGRES_DB>` database (e.g., `test_logbridge_ci`) and tears it down automatically, while `manage.py migrate` and `verify_postgres_schema.py` target the disposable `logbridge_ci` container database. Never set `TEST_USE_POSTGRES=true` against a shared or production database; `scripts/check_ci_database_target.py` rejects non-local hosts and non-disposable database names.
 
 ### How to Trigger CI on GitHub
-Because sandboxed build environments lack PostgreSQL, `pytest`, `ruff`, and GitHub credentials, run full PostgreSQL 16 verification in GitHub Actions via any of:
+Because sandboxed build environments may lack PostgreSQL 16, `pip`, `pytest`, `ruff`, Docker, and Git metadata, run authoritative PostgreSQL 16 verification in GitHub Actions via:
 1. **Push** changes touching `backend/**` or `.github/workflows/backend-postgres-ci.yml` to `main`, `master`, or `develop`.
-2. **Open or update a Pull Request** modifying `backend/**`.
-3. **Manual Dispatch**: On GitHub, open **Actions -> Backend PostgreSQL CI -> Run workflow** (`workflow_dispatch`), or via GitHub CLI:
+2. **Open or update a Pull Request** modifying `backend/**` or `.github/workflows/backend-postgres-ci.yml`.
+3. **Manual Dispatch**: On GitHub, open **Actions -> Backend PostgreSQL CI -> Run workflow** (`workflow_dispatch`, optionally toggling `run_full_suite`), or via GitHub CLI:
    ```bash
    gh workflow run backend-postgres-ci.yml
    ```

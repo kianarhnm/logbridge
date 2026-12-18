@@ -121,6 +121,155 @@ export interface SloDependencyContextDto {
   summary: DependencyImpactSummaryDto;
 }
 
+export type SloRiskTier =
+  | 'critical'
+  | 'high'
+  | 'elevated'
+  | 'watch'
+  | 'unverified'
+  | 'healthy'
+  | 'archived';
+
+export type SloBurnVelocity =
+  | 'critical_dual_window'
+  | 'fast_spike'
+  | 'slow_sustained'
+  | 'normal'
+  | 'zero_burn'
+  | 'none';
+
+export interface SloForecastDto {
+  forecast_status:
+    | 'exhausted'
+    | 'fast_depletion'
+    | 'accelerating'
+    | 'depleting_within_window'
+    | 'sustainable'
+    | 'stable'
+    | 'unavailable';
+  exhaustion_risk: 'critical' | 'high' | 'elevated' | 'low' | 'unknown';
+  estimated_hours_to_exhaustion: number | null;
+  sustained_hours_to_exhaustion: number | null;
+  projected_exhaustion_at: string | null;
+  effective_burn_rate: number | null;
+  is_projection?: boolean;
+  projection_basis?: string;
+  projection_disclaimer?: string;
+}
+
+export interface SloTrendDeltaDto {
+  direction: 'worsening' | 'improving' | 'stable' | 'insufficient_history';
+  populated_days_count: number;
+  total_days_count: number;
+  recent_avg_consumed_pct: number | null;
+  prior_avg_consumed_pct: number | null;
+}
+
+export interface SloScoreFactorDto {
+  factor: string;
+  label: string;
+  points: number;
+  evidence: string;
+  kind: 'observed' | 'freshness' | 'posture' | string;
+}
+
+export interface SloEvidenceFactDto {
+  key: string;
+  label: string;
+  value: string;
+  is_projection: boolean;
+}
+
+export interface SloRiskExplanationDto {
+  risk_tier: SloRiskTier;
+  risk_score: number;
+  is_verified_telemetry: boolean;
+  summary: string;
+  score_breakdown: SloScoreFactorDto[];
+  observed_facts: SloEvidenceFactDto[];
+  projected_estimates: SloEvidenceFactDto[];
+}
+
+export interface SloDependencyUpstreamDto {
+  service_id: string;
+  service_name: string;
+  service_slug: string;
+  health_status: string;
+  reasons: string[];
+}
+
+export interface SloDependencyDownstreamDto {
+  service_id: string;
+  service_name: string;
+  service_slug: string;
+  health_status: string;
+  hop_distance: number;
+}
+
+export interface SloDependencyImpactDto {
+  degraded_upstream_count: number;
+  degraded_upstream_services: SloDependencyUpstreamDto[];
+  downstream_impacted_count: number;
+  downstream_impacted_services: SloDependencyDownstreamDto[];
+  blast_radius_level: 'none' | 'moderate' | 'high' | string;
+  upstream_impact_explanation: string;
+  downstream_blast_explanation: string;
+}
+
+export interface SloReliabilityTransitionDto {
+  snapshot_id: string;
+  evaluated_at: string;
+  data_status: SloDataStatus;
+  previous_status: SloDataStatus | null;
+  status_changed: boolean;
+  sli_value: number | null;
+  sli_delta: number | null;
+  burn_rate: number | null;
+  burn_rate_delta: number | null;
+  total_events: number;
+}
+
+export interface SloReliabilityHistoryDto {
+  snapshot_count: number;
+  previous_data_status: SloDataStatus | null;
+  previous_evaluated_at: string | null;
+  status_transition: string | null;
+  status_changed: boolean;
+  sli_delta: number | null;
+  burn_rate_delta: number | null;
+  consumed_budget_delta_pct: number | null;
+  trajectory_summary: string;
+  transitions: SloReliabilityTransitionDto[];
+}
+
+export interface SloPrioritizedActionDto {
+  action_id: string;
+  priority: 'P1' | 'P2' | 'P3' | string;
+  rule_code: string;
+  title: string;
+  detail: string;
+  evidence: string;
+}
+
+export interface SloIntelligenceDto {
+  risk_tier: SloRiskTier;
+  risk_score: number;
+  burn_velocity: SloBurnVelocity;
+  is_stale: boolean;
+  evaluation_age_minutes: number | null;
+  forecast: SloForecastDto;
+  trend: SloTrendDeltaDto;
+  degraded_upstream_count: number;
+  degraded_upstream_services: string[];
+  downstream_impacted_count: number;
+  drivers: string[];
+  recommended_actions: string[];
+  prioritized_actions?: SloPrioritizedActionDto[];
+  risk_explanation?: SloRiskExplanationDto;
+  dependency_impact?: SloDependencyImpactDto;
+  reliability_history?: SloReliabilityHistoryDto;
+}
+
 export interface SloBundleDto {
   slo: SloDto;
   latest_evaluation: SloEvaluationSnapshotDto | null;
@@ -128,6 +277,109 @@ export interface SloBundleDto {
   active_incident: SloLinkedIncidentDto | null;
   recent_evaluations?: SloEvaluationSnapshotDto[];
   dependency_context?: SloDependencyContextDto;
+  intelligence?: SloIntelligenceDto;
+}
+
+export interface SloIntelligenceRiskItemDto {
+  slo_id: string;
+  slo_name: string;
+  service_id: string;
+  service_name: string;
+  service_slug: string;
+  environment_id: string | null;
+  environment_slug: string | null;
+  sli_type: SloType;
+  target_pct: number;
+  window_days: 7 | 30 | 90;
+  data_status: SloDataStatus | 'unevaluated';
+  sli_value: number | null;
+  consumed_error_budget_pct: number | null;
+  remaining_budget_share_pct: number | null;
+  burn_rate: number | null;
+  short_window_burn_rate: number | null;
+  active_alert_id: string | null;
+  active_alert_title?: string | null;
+  active_incident_id: string | null;
+  active_incident_title?: string | null;
+  active_incident_status?: string | null;
+  intelligence: SloIntelligenceDto;
+}
+
+export interface SloServiceRollupDto {
+  service_id: string;
+  service_name: string;
+  service_slug: string;
+  health_status: string;
+  total_slos: number;
+  healthy: number;
+  warning: number;
+  breaching: number;
+  exhausted: number;
+  unverified: number;
+  worst_burn_rate: number | null;
+  min_remaining_budget_share_pct: number | null;
+  active_incidents_count: number;
+  degraded_upstream_count: number;
+}
+
+export interface SloOrgTrendPointDto {
+  date: string;
+  slos_reporting: number;
+  avg_consumed_error_budget_pct: number | null;
+  breaching_count: number;
+}
+
+export interface SloIntelligenceOverviewDto {
+  generated_at: string;
+  stale_after_minutes: number;
+  summary: {
+    total_slos: number;
+    active_slos: number;
+    archived_slos: number;
+    evaluated_qualified_count: number;
+    unverified_count: number;
+    meeting_objective_count: number;
+    at_risk_count: number;
+    reliability_attainment_pct: number | null;
+    average_availability_sli_pct: number | null;
+    average_consumed_budget_pct: number | null;
+    highest_burn_rate: number | null;
+    stale_evaluations_count: number;
+    linked_open_alerts_count: number;
+    linked_open_incidents_count: number;
+    critical_risk_count?: number;
+    high_risk_count?: number;
+    status_transitions_detected?: number;
+    degraded_upstream_impacted_slos?: number;
+    status_counts: Record<string, number>;
+  };
+  sli_type_breakdown: Record<
+    string,
+    {
+      total: number;
+      meeting_objective: number;
+      at_risk: number;
+      unverified: number;
+    }
+  >;
+  risk_queue: SloIntelligenceRiskItemDto[];
+  service_reliability_rollup: SloServiceRollupDto[];
+  trend_series: SloOrgTrendPointDto[];
+}
+
+export interface SloBulkEvaluatePayload {
+  service_id?: string | null;
+  environment_id?: string | null;
+  stale_only?: boolean;
+  stale_minutes?: number;
+}
+
+export interface SloBulkEvaluateResponseDto {
+  evaluated_at: string;
+  evaluated_count: number;
+  skipped_count: number;
+  results: SloBundleDto[];
+  skipped: Array<{ slo_id: string; slo_name: string; reason: string }>;
 }
 
 export interface SloTelemetryCapabilitiesDto {
@@ -221,6 +473,45 @@ export async function listSlos(
     options
   );
   return Array.isArray(data.results) ? data.results : [];
+}
+
+export async function getSloIntelligenceOverview(
+  orgSlug: string,
+  filters: SloListFilters & { stale_minutes?: number } = {},
+  options: BackendApiClientOptions = {}
+): Promise<SloIntelligenceOverviewDto | null> {
+  const sp = new URLSearchParams();
+  if (filters.service_id) sp.set('service_id', filters.service_id);
+  if (filters.environment_id) sp.set('environment_id', filters.environment_id);
+  if (filters.sli_type) sp.set('sli_type', filters.sli_type);
+  if (filters.include_archived) sp.set('include_archived', 'true');
+  if (filters.stale_minutes) sp.set('stale_minutes', String(filters.stale_minutes));
+  const q = sp.toString();
+  const parsed = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/slos/intelligence/${q ? `?${q}` : ''}`,
+    options
+  );
+  if (
+    parsed &&
+    typeof parsed === 'object' &&
+    'summary' in parsed &&
+    Array.isArray((parsed as SloIntelligenceOverviewDto).risk_queue)
+  ) {
+    return parsed as SloIntelligenceOverviewDto;
+  }
+  return null;
+}
+
+export async function bulkEvaluateSlos(
+  orgSlug: string,
+  payload: SloBulkEvaluatePayload = {},
+  options: BackendApiClientOptions = {}
+): Promise<SloBulkEvaluateResponseDto> {
+  return requestJson<SloBulkEvaluateResponseDto>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/slos/evaluate-all/`,
+    options,
+    { method: 'POST', body: JSON.stringify(payload) }
+  );
 }
 
 export async function getSloDetail(

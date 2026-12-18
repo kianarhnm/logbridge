@@ -17,6 +17,7 @@ from apps.accounts.permissions import IsEligibleAccount, IsVerifiedAccount
 from apps.organizations.tenancy import resolve_organization_for_user
 from apps.rbac.services import record_authorization_audit
 from apps.slos.serializers import (
+    SLOBulkEvaluateRequestSerializer,
     SLOCreateRequestSerializer,
     SLOUpdateRequestSerializer,
     serialize_slo_bundle,
@@ -24,9 +25,11 @@ from apps.slos.serializers import (
 from apps.slos.services import (
     archive_slo,
     build_slo_export_csv,
+    bulk_evaluate_slos,
     create_slo,
     evaluate_slo,
     get_slo_detail,
+    get_slo_intelligence_overview,
     get_slo_telemetry_capabilities,
     list_slos,
     update_slo,
@@ -117,6 +120,90 @@ class SLOListCreateView(APIView):
             correlation_id=(request.headers.get("X-Correlation-ID") or "").strip()[:128],
         )
         return Response(serialize_slo_bundle(bundle), status=status.HTTP_201_CREATED)
+
+
+class SLOIntelligenceOverviewView(APIView):
+    """Organization-wide SLO & Reliability Intelligence report."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["SLOs"],
+        summary="Get organization SLO reliability intelligence, exhaustion forecasts, and risk triage queue",
+        parameters=[
+            OpenApiParameter(name="service_id", type=str, required=False),
+            OpenApiParameter(name="environment_id", type=str, required=False),
+            OpenApiParameter(name="sli_type", type=str, required=False),
+            OpenApiParameter(name="include_archived", type=bool, required=False),
+            OpenApiParameter(name="stale_minutes", type=int, required=False),
+        ],
+        responses={200: OpenApiResponse(description="SLO reliability intelligence report")},
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        raw_stale = request.query_params.get("stale_minutes")
+        stale_minutes = 60
+        if raw_stale is not None and raw_stale.strip():
+            try:
+                stale_minutes = int(raw_stale.strip())
+            except ValueError as exc:
+                raise ValidationError(
+                    {"stale_minutes": ["stale_minutes must be an integer between 5 and 1440."]}
+                ) from exc
+            if stale_minutes < 5 or stale_minutes > 1440:
+                raise ValidationError(
+                    {"stale_minutes": ["stale_minutes must be between 5 and 1440."]}
+                )
+
+        report = get_slo_intelligence_overview(
+            organization=org,
+            actor=request.user,
+            service_id=_parse_optional_uuid(request.query_params.get("service_id"), "service_id"),
+            environment_id=_parse_optional_uuid(
+                request.query_params.get("environment_id"), "environment_id"
+            ),
+            sli_type=request.query_params.get("sli_type"),
+            include_archived=_parse_bool_param(request.query_params.get("include_archived")),
+            stale_after_minutes=stale_minutes,
+        )
+        return Response(report, status=status.HTTP_200_OK)
+
+
+class SLOBulkEvaluateView(APIView):
+    """Evaluate active permitted SLOs in bulk."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["SLOs"],
+        summary="Bulk evaluate active SLOs within permitted scope",
+        request=SLOBulkEvaluateRequestSerializer,
+        responses={200: OpenApiResponse(description="Bulk evaluation summary and results")},
+    )
+    def post(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = SLOBulkEvaluateRequestSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        outcome = bulk_evaluate_slos(
+            organization=org,
+            actor=request.user,
+            service_id=data.get("service_id"),
+            environment_id=data.get("environment_id"),
+            stale_only=bool(data.get("stale_only", False)),
+            stale_minutes=int(data.get("stale_minutes", 60)),
+            correlation_id=(request.headers.get("X-Correlation-ID") or "").strip()[:128],
+        )
+        return Response(
+            {
+                "evaluated_at": outcome["evaluated_at"],
+                "evaluated_count": outcome["evaluated_count"],
+                "skipped_count": outcome["skipped_count"],
+                "results": [serialize_slo_bundle(b) for b in outcome["results"]],
+                "skipped": outcome["skipped"],
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class SLOTelemetryCapabilitiesView(APIView):

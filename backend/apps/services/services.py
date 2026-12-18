@@ -1617,6 +1617,8 @@ def get_dependency_topology(
     health_map = compute_services_health_map(
         organization=organization,
         services=visible_services,
+        actor=actor,
+        resource_access_policy=resource_access_policy,
     )
 
     upstream_counts: dict[uuid.UUID, int] = {}
@@ -2075,6 +2077,8 @@ def run_dependency_impact_analysis(
     health_map = compute_services_health_map(
         organization=organization,
         services=visible_services,
+        actor=actor,
+        resource_access_policy=resource_access_policy,
     )
     return analyze_service_impact(
         organization=organization,
@@ -2085,5 +2089,7 @@ def run_dependency_impact_analysis(
         permitted_env_ids_by_svc=permitted_env_ids_by_svc,
         incident=incident,
         max_depth=max_depth,
+        actor=actor,
+        resource_access_policy=resource_access_policy,
     )
 

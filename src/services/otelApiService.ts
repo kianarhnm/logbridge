@@ -32,6 +32,7 @@ export interface OpenTelemetryConfigDto {
   strict_resource_match?: boolean;
   enable_logs?: boolean;
   enable_metrics?: boolean;
+  enable_traces?: boolean;
 }
 
 export type IntegrationHealthState =
@@ -64,6 +65,7 @@ export interface ServiceIntegrationDto {
   last_error_summary: string;
   otlp_logs_path: string;
   otlp_metrics_path: string;
+  otlp_traces_path?: string;
   created_by: string | null;
   updated_by: string | null;
   created_at: string;
@@ -96,6 +98,7 @@ export interface IntegrationCredentialSecretEnvelopeDto {
   otlp_endpoints?: {
     logs: string;
     metrics: string;
+    traces?: string;
   };
   credential?: IntegrationCredentialDto;
   secret?: string;
@@ -474,7 +477,9 @@ export async function listTelemetryLogs(
     service_id?: string;
     environment_id?: string;
     severity?: string;
+    event_type?: string;
     source?: string;
+    trace_id?: string;
     search?: string;
     since?: string;
     until?: string;

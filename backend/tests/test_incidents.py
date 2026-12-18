@@ -1566,3 +1566,136 @@ def test_post_incident_review_draft_publish_rbac_and_isolation() -> None:
     assert pub["status"] == PostIncidentReview.Status.PUBLISHED
     assert pub["published_at"] is not None
     assert pub["published_by_email"] == responder.email
+
+
+@pytest.mark.django_db
+def test_pir_affected_services_rbac_filtered_and_patch_denied_audited() -> None:
+    """Phase 4.3 regression: PIR affected_services must not leak restricted services; PATCH 403 logs audit."""
+    owner, owner_client, org, svc, staging, _, _ = _setup_org_stack(prefix="inc-pir-rbac")
+    restricted_svc = create_service(
+        organization=org,
+        actor=owner,
+        name="Secret Vault",
+        slug="secret-vault",
+    )
+
+    scoped_viewer = _create_verified_user(email="pir.scoped.viewer@logbridge.dev")
+    scoped_mem = _add_member(org, scoped_viewer)
+    svc_role = create_custom_role(
+        organization=org,
+        actor=owner,
+        name="Single Service Incident Viewer",
+        scope_type=ScopeType.SERVICE,
+        permission_codes=["incident.view"],
+    )
+    grant = grant_service_access(
+        organization=org,
+        actor=owner,
+        organization_membership_id=scoped_mem.id,
+        service_id=svc.id,
+    )
+    assign_role_to_service_grant(
+        organization=org,
+        actor=owner,
+        service_id=svc.id,
+        grant_id=grant.id,
+        role_id=svc_role.id,
+    )
+    scoped_client = _auth_client(scoped_viewer)
+
+    inc_id = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(staging.id),
+            "title": "Checkout cache stampede",
+            "severity": LogEvent.Severity.ERROR,
+        },
+        format="json",
+    ).json()["incident"]["id"]
+
+    # Owner links both primary svc and restricted_svc to the Post-Incident Review
+    save_resp = owner_client.put(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/postmortem/",
+        {
+            "summary": "Cache invalidation caused vault lookup spike.",
+            "root_cause": "Missing negative cache TTL.",
+            "affected_service_ids": [str(svc.id), str(restricted_svc.id)],
+        },
+        format="json",
+    )
+    assert save_resp.status_code == 200
+    assert {s["id"] for s in save_resp.json()["review"]["affected_services"]} == {
+        str(svc.id),
+        str(restricted_svc.id),
+    }
+
+    # Scoped viewer only sees primary svc in PIR affected_services (restricted_svc is filtered)
+    viewer_get = scoped_client.get(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/postmortem/"
+    )
+    assert viewer_get.status_code == 200
+    visible_ids = [s["id"] for s in viewer_get.json()["review"]["affected_services"]]
+    assert visible_ids == [str(svc.id)]
+
+    # Unauthorized PATCH (even with invalid payload) must return 403 and record incident.update_denied
+    denied_patch = scoped_client.patch(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/",
+        {"priority": "INVALID_PRIORITY"},
+        format="json",
+    )
+    assert denied_patch.status_code == 403
+    assert AuthorizationAuditLog.objects.filter(
+        organization=org,
+        actor=scoped_viewer,
+        action="incident.update_denied",
+        target_id=inc_id,
+        outcome=AuthorizationAuditLog.Outcome.DENIED,
+    ).exists()
+
+    # Scoped editor updating PIR with only visible affected_service_ids must preserve hidden restricted_svc
+    scoped_editor = _create_verified_user(email="pir.scoped.editor@logbridge.dev")
+    editor_mem = _add_member(org, scoped_editor)
+    editor_role = create_custom_role(
+        organization=org,
+        actor=owner,
+        name="Single Service Incident Editor",
+        scope_type=ScopeType.SERVICE,
+        permission_codes=["incident.view", "incident.update"],
+    )
+    editor_grant = grant_service_access(
+        organization=org,
+        actor=owner,
+        organization_membership_id=editor_mem.id,
+        service_id=svc.id,
+    )
+    assign_role_to_service_grant(
+        organization=org,
+        actor=owner,
+        service_id=svc.id,
+        grant_id=editor_grant.id,
+        role_id=editor_role.id,
+    )
+    editor_client = _auth_client(scoped_editor)
+
+    editor_put = editor_client.put(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/postmortem/",
+        {
+            "summary": "Updated summary by scoped editor.",
+            "root_cause": "Missing negative cache TTL.",
+            "affected_service_ids": [str(svc.id)],
+        },
+        format="json",
+    )
+    assert editor_put.status_code == 200
+    assert [s["id"] for s in editor_put.json()["review"]["affected_services"]] == [str(svc.id)]
+
+    owner_get_after = owner_client.get(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/postmortem/"
+    )
+    assert owner_get_after.status_code == 200
+    assert {s["id"] for s in owner_get_after.json()["review"]["affected_services"]} == {
+        str(svc.id),
+        str(restricted_svc.id),
+    }
+

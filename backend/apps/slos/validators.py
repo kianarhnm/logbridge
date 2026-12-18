@@ -151,9 +151,9 @@ def validate_slo_evaluation_config(sli_type: str, raw_config: Any) -> dict[str, 
                 raw_config[metric_key], field_name=metric_key
             )
 
-    if "bad_metric_name" in normalized and "total_metric_name" not in normalized:
+    if "bad_metric_name" in normalized and "total_metric_name" not in normalized and "good_metric_name" not in normalized:
         raise ValidationError(
-            {"evaluation_config": "'bad_metric_name' requires 'total_metric_name' to compute total events."}
+            {"evaluation_config": "'bad_metric_name' requires 'total_metric_name' or 'good_metric_name' to compute total events."}
         )
     if "good_metric_name" in normalized and "total_metric_name" not in normalized and "bad_metric_name" not in normalized:
         raise ValidationError(

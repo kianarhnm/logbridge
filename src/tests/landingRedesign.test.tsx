@@ -1,13 +1,14 @@
 /**
  * @vitest-environment jsdom
  */
-import React from 'react';
+import React, { Suspense } from 'react';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { UiPreferencesProvider } from '../context/UiPreferencesContext';
 import { PlatformStoreProvider } from '../context/PlatformStoreContext';
 import { AuthSessionProvider } from '../context/AuthSessionContext';
+import { AppRoutes, lazyWithRetry } from '../app/router';
 import { HeroPipelineAnimation } from '../components/explanation/HeroPipelineAnimation';
 import { ConceptualArchitectureDiagram } from '../components/explanation/ConceptualArchitectureDiagram';
 import { LandingPage } from '../pages/public/LandingPage';
@@ -161,5 +162,46 @@ describe('Landing Page Operational Flow & Architecture Redesign', () => {
     expect(screen.getByRole('link', { name: /Explore Interactive Demo/i })).toBeTruthy();
     expect(screen.getByRole('link', { name: /Create Org Workspace/i })).toBeTruthy();
     expect(screen.getByRole('link', { name: /Apply as Expert/i })).toBeTruthy();
+  });
+
+  it('AppRoutes renders `/` LandingPage eagerly without a dynamic module fallback', () => {
+    localStorage.setItem(STORAGE_KEYS.LANG, 'en');
+    render(
+      <UiPreferencesProvider>
+        <PlatformStoreProvider>
+          <AuthSessionProvider>
+            <MemoryRouter initialEntries={['/']}>
+              <AppRoutes />
+            </MemoryRouter>
+          </AuthSessionProvider>
+        </PlatformStoreProvider>
+      </UiPreferencesProvider>
+    );
+
+    expect(screen.queryByText(/Loading LogBridge Environment/i)).toBeNull();
+    expect(screen.getByText(/Six Canonical Monitoring Modules/i)).toBeTruthy();
+  });
+
+  it('lazyWithRetry recovers after a transient dynamic module fetch error', async () => {
+    let attempts = 0;
+    const RecoveredView: React.FC = () => <div>Recovered Lazy Module</div>;
+    const LazyComponent = lazyWithRetry(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new TypeError('Failed to fetch dynamically imported module: /src/pages/public/LandingPage.tsx');
+      }
+      return { default: RecoveredView };
+    }, 2);
+
+    render(
+      <Suspense fallback={<div>Loading...</div>}>
+        <LazyComponent />
+      </Suspense>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Recovered Lazy Module')).toBeTruthy();
+    });
+    expect(attempts).toBe(2);
   });
 });

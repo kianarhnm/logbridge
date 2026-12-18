@@ -152,6 +152,7 @@ export const OtelIntegrationPanel: React.FC<OtelIntegrationPanelProps> = ({
   const [editStrictResourceMatch, setEditStrictResourceMatch] = useState<boolean>(false);
   const [editEnableLogs, setEditEnableLogs] = useState<boolean>(true);
   const [editEnableMetrics, setEditEnableMetrics] = useState<boolean>(true);
+  const [editEnableTraces, setEditEnableTraces] = useState<boolean>(true);
   const [showTokenBar, setShowTokenBar] = useState<boolean>(false);
   const [pendingDeleteIntegration, setPendingDeleteIntegration] =
     useState<ServiceIntegrationDto | null>(null);
@@ -165,6 +166,7 @@ export const OtelIntegrationPanel: React.FC<OtelIntegrationPanelProps> = ({
   const [strictResourceMatch, setStrictResourceMatch] = useState<boolean>(false);
   const [enableLogs, setEnableLogs] = useState<boolean>(true);
   const [enableMetrics, setEnableMetrics] = useState<boolean>(true);
+  const [enableTraces, setEnableTraces] = useState<boolean>(true);
   const [createCredentialNow, setCreateCredentialNow] = useState<boolean>(true);
   const [initialCredentialName, setInitialCredentialName] = useState<string>('otel-collector-primary');
   const [newCredentialName, setNewCredentialName] = useState<string>('otel-collector-key');
@@ -310,6 +312,7 @@ export const OtelIntegrationPanel: React.FC<OtelIntegrationPanelProps> = ({
             strict_resource_match: strictResourceMatch,
             enable_logs: enableLogs,
             enable_metrics: enableMetrics,
+            enable_traces: enableTraces,
           },
           create_credential: createCredentialNow,
           credential_name: createCredentialNow
@@ -366,6 +369,7 @@ export const OtelIntegrationPanel: React.FC<OtelIntegrationPanelProps> = ({
     setEditStrictResourceMatch(Boolean(integration.config?.strict_resource_match));
     setEditEnableLogs(integration.config?.enable_logs !== false);
     setEditEnableMetrics(integration.config?.enable_metrics !== false);
+    setEditEnableTraces(integration.config?.enable_traces !== false);
     setErrorMessage(null);
   };
 
@@ -386,6 +390,7 @@ export const OtelIntegrationPanel: React.FC<OtelIntegrationPanelProps> = ({
             strict_resource_match: editStrictResourceMatch,
             enable_logs: editEnableLogs,
             enable_metrics: editEnableMetrics,
+            enable_traces: editEnableTraces,
           },
         },
         clientOptions
@@ -557,11 +562,13 @@ export const OtelIntegrationPanel: React.FC<OtelIntegrationPanelProps> = ({
 
   const otelLogsUrl = selectedIntegration?.otlp_logs_path || '/api/v1/otlp/v1/logs';
   const otelMetricsUrl = selectedIntegration?.otlp_metrics_path || '/api/v1/otlp/v1/metrics';
+  const otelTracesUrl = selectedIntegration?.otlp_traces_path || '/api/v1/otlp/v1/traces';
 
   const collectorYamlSnippet = `exporters:
   otlphttp/logbridge:
     logs_endpoint: https://YOUR_LOGBRIDGE_HOST${otelLogsUrl}
     metrics_endpoint: https://YOUR_LOGBRIDGE_HOST${otelMetricsUrl}
+    traces_endpoint: https://YOUR_LOGBRIDGE_HOST${otelTracesUrl}
     headers:
       Authorization: "Bearer <OTLP_KEY_ID>.<OTLP_SECRET>"
 service:
@@ -569,6 +576,8 @@ service:
     logs:
       exporters: [otlphttp/logbridge]
     metrics:
+      exporters: [otlphttp/logbridge]
+    traces:
       exporters: [otlphttp/logbridge]`;
 
   return (
@@ -589,12 +598,12 @@ service:
             />
           </div>
           <h2 className="text-base font-extrabold text-[var(--text-primary)]">
-            {t('اتصال‌دهنده استاندارد OpenTelemetry (لاگ و متریک نرم‌افزاری)', 'OpenTelemetry Connector (Application Logs & Metrics)')}
+            {t('اتصال‌دهنده استاندارد OpenTelemetry (لاگ، متریک و Trace نرم‌افزاری)', 'OpenTelemetry Connector (Logs, Metrics & Distributed Traces)')}
           </h2>
           <p className="text-xs text-[var(--text-secondary)]">
             {t(
-              'ثبت اتصال مجزا برای هر سرویس و محیط، صدور کلید Bearer یک‌بارنمایش و دریافت استاندارد OTLP/HTTP بدون ذخیره‌سازی Trace.',
-              'Bind OTLP/HTTP ingestion per Service and Environment, manage one-time Bearer secrets, and inspect readiness diagnostics.'
+              'ثبت اتصال مجزا برای هر سرویس و محیط، صدور کلید Bearer یک‌بارنمایش و دریافت استاندارد OTLP/HTTP برای لاگ، متریک و اسپن‌های ردیابی.',
+              'Bind OTLP/HTTP ingestion per Service and Environment for logs, metrics, and trace spans, manage one-time Bearer secrets, and inspect readiness diagnostics.'
             )}
           </p>
         </div>
@@ -886,6 +895,14 @@ service:
             <label className="inline-flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"
+                checked={enableTraces}
+                onChange={(e) => setEnableTraces(e.target.checked)}
+              />
+              <span>{t('دریافت ردیابی (Traces)', 'Enable Traces')}</span>
+            </label>
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
                 checked={strictResourceMatch}
                 onChange={(e) => setStrictResourceMatch(e.target.checked)}
               />
@@ -977,6 +994,7 @@ service:
                   <div className="flex flex-wrap items-center gap-3 text-[11px] text-[var(--text-secondary)]">
                     <span>Logs: {it.config.enable_logs !== false ? 'ON' : 'OFF'}</span>
                     <span>Metrics: {it.config.enable_metrics !== false ? 'ON' : 'OFF'}</span>
+                    <span>Traces: {it.config.enable_traces !== false ? 'ON' : 'OFF'}</span>
                     <span className="font-mono">v{it.config_version}</span>
                   </div>
                   {it.last_error_summary && (
@@ -1139,6 +1157,14 @@ service:
                     <label className="inline-flex items-center gap-1.5 cursor-pointer">
                       <input
                         type="checkbox"
+                        checked={editEnableTraces}
+                        onChange={(e) => setEditEnableTraces(e.target.checked)}
+                      />
+                      <span>{t('دریافت Traces', 'Enable Traces')}</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
                         checked={editStrictResourceMatch}
                         onChange={(e) => setEditStrictResourceMatch(e.target.checked)}
                       />
@@ -1169,7 +1195,7 @@ service:
                 <div className="text-xs font-bold">
                   {t('نشانی‌های OTLP/HTTP (Protobuf و JSON)', 'Canonical OTLP/HTTP Ingestion Endpoints')}
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2" dir="ltr">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2" dir="ltr">
                   <div className="p-2.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex items-center justify-between gap-2">
                     <div className="min-w-0">
                       <div className="text-[10px] text-[var(--text-muted)]">OTLP Logs</div>
@@ -1191,6 +1217,19 @@ service:
                     <button
                       type="button"
                       onClick={() => void handleCopyText(otelMetricsUrl, 'Metrics URL')}
+                      className="p-1 rounded border border-[var(--border-subtle)] cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                    </button>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[10px] text-[var(--text-muted)]">OTLP Traces</div>
+                      <code className="block truncate text-xs font-mono">{otelTracesUrl}</code>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyText(otelTracesUrl, 'Traces URL')}
                       className="p-1 rounded border border-[var(--border-subtle)] cursor-pointer"
                     >
                       <Copy className="w-3 h-3" />

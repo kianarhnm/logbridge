@@ -1024,6 +1024,15 @@ def validate_webhook_request(
     )
 
 
+def _sanitize_attribute_value(value: Any) -> Any:
+    """Recursively sanitize nested dicts and lists inside attribute values."""
+    if isinstance(value, dict):
+        return _sanitize_attributes(value)
+    if isinstance(value, list):
+        return [_sanitize_attribute_value(item) for item in value]
+    return value
+
+
 def _sanitize_attributes(raw_attrs: Any) -> dict[str, Any]:
     """Strip reserved platform routing keys and sensitive secret-like fields recursively."""
     if not isinstance(raw_attrs, dict):
@@ -1038,10 +1047,7 @@ def _sanitize_attributes(raw_attrs: Any) -> dict[str, Any]:
             continue
         if any(marker in lowered for marker in SENSITIVE_ATTRIBUTE_SUBSTRINGS):
             continue
-        if isinstance(value, dict):
-            sanitized[key_str] = _sanitize_attributes(value)
-        else:
-            sanitized[key_str] = value
+        sanitized[key_str] = _sanitize_attribute_value(value)
     return sanitized
 
 
@@ -1573,6 +1579,81 @@ def _assert_telemetry_view_permission(
         )
 
 
+def _resolve_allowed_telemetry_environment_ids(
+    *,
+    actor: User,
+    organization: Organization,
+    permission_code: str,
+    filter_service: Service | None,
+    filter_env: Environment | None,
+    resource_access_policy: ResourceAccessPolicy | None,
+) -> list[uuid.UUID]:
+    """Resolve permitted Environment IDs for DB-level filtering before pagination/slicing."""
+    if filter_env is not None:
+        require_permission(
+            actor,
+            permission_code,
+            organization,
+            resource=filter_env.service,
+            environment=filter_env,
+            resource_access_policy=resource_access_policy,
+        )
+        return [filter_env.id]
+
+    if filter_service is not None:
+        service_envs = list(Environment.objects.filter(service=filter_service))
+        allowed_env_ids = [
+            env.id
+            for env in service_envs
+            if has_permission(
+                actor,
+                permission_code,
+                organization,
+                resource=filter_service,
+                environment=env,
+                resource_access_policy=resource_access_policy,
+            )
+        ]
+        if not allowed_env_ids and not has_permission(
+            actor,
+            permission_code,
+            organization,
+            resource=filter_service,
+            resource_access_policy=resource_access_policy,
+        ):
+            raise PermissionDenied(
+                detail=f"Missing required permission '{permission_code}'.",
+                code="permission_denied",
+            )
+        return allowed_env_ids
+
+    org_envs = list(
+        Environment.objects.select_related("service").filter(service__organization=organization)
+    )
+    allowed_env_ids = [
+        env.id
+        for env in org_envs
+        if has_permission(
+            actor,
+            permission_code,
+            organization,
+            resource=env.service,
+            environment=env,
+            resource_access_policy=resource_access_policy,
+        )
+    ]
+    if not allowed_env_ids:
+        _assert_telemetry_view_permission(
+            actor=actor,
+            organization=organization,
+            permission_code=permission_code,
+            filter_service=None,
+            filter_env=None,
+            resource_access_policy=resource_access_policy,
+        )
+    return allowed_env_ids
+
+
 def list_log_events(
     *,
     organization: Organization,
@@ -1580,7 +1661,9 @@ def list_log_events(
     service_id: uuid.UUID | None = None,
     environment_id: uuid.UUID | None = None,
     severity: str | None = None,
+    event_type: str | None = None,
     source: str | None = None,
+    trace_id: str | None = None,
     search: str | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
@@ -1597,13 +1680,29 @@ def list_log_events(
     if since is not None and until is not None and since > until:
         raise ValidationError({"since": ["'since' must be earlier than or equal to 'until'."]})
 
+    allowed_env_ids = _resolve_allowed_telemetry_environment_ids(
+        actor=actor,
+        organization=organization,
+        permission_code="telemetry.logs.view",
+        filter_service=filter_service,
+        filter_env=filter_env,
+        resource_access_policy=resource_access_policy,
+    )
+
     bounded_limit = max(1, min(int(limit), 500))
     now = timezone.now()
     effective_since = since if since is not None else now - timedelta(days=MAX_TIMESTAMP_PAST_AGE_DAYS)
 
+    if not allowed_env_ids:
+        return []
+
     qs = (
         LogEvent.objects.select_related("service", "environment")
-        .filter(organization=organization, occurred_at__gte=effective_since)
+        .filter(
+            organization=organization,
+            environment_id__in=allowed_env_ids,
+            occurred_at__gte=effective_since,
+        )
         .order_by("-occurred_at", "-created_at")
     )
     if until is not None:
@@ -1617,45 +1716,31 @@ def list_log_events(
         if norm_sev not in LogEvent.Severity.values:
             raise ValidationError({"severity": [f"Unsupported severity '{severity}'."]})
         qs = qs.filter(severity=norm_sev)
+    if event_type:
+        cleaned_et = event_type.strip()[:120]
+        if cleaned_et:
+            qs = qs.filter(event_type__iexact=cleaned_et)
     if source:
         qs = qs.filter(source=source.strip())
+    if trace_id:
+        cleaned_trace = trace_id.strip()[:128]
+        if cleaned_trace:
+            qs = qs.filter(
+                Q(**{"attributes__otel.trace_id__iexact": cleaned_trace})
+                | Q(attributes__trace_id__iexact=cleaned_trace)
+                | Q(attributes__correlation_id__iexact=cleaned_trace)
+            )
     if search:
         term = search.strip()[:120]
         if term:
-            qs = qs.filter(Q(message__icontains=term) | Q(event_type__icontains=term))
-
-    events = list(qs[: bounded_limit * 2])
-    visible: list[LogEvent] = []
-    perm_cache: dict[tuple[uuid.UUID | None, uuid.UUID | None], bool] = {}
-    for event in events:
-        key = (event.service_id, event.environment_id)
-        allowed = perm_cache.get(key)
-        if allowed is None:
-            allowed = has_permission(
-                actor,
-                "telemetry.logs.view",
-                organization,
-                resource=event.service,
-                environment=event.environment,
-                resource_access_policy=resource_access_policy,
+            qs = qs.filter(
+                Q(message__icontains=term)
+                | Q(event_type__icontains=term)
+                | Q(**{"attributes__otel.trace_id__icontains": term})
+                | Q(attributes__trace_id__icontains=term)
             )
-            perm_cache[key] = allowed
-        if allowed:
-            visible.append(event)
-            if len(visible) >= bounded_limit:
-                break
 
-    if not visible:
-        _assert_telemetry_view_permission(
-            actor=actor,
-            organization=organization,
-            permission_code="telemetry.logs.view",
-            filter_service=filter_service,
-            filter_env=filter_env,
-            resource_access_policy=resource_access_policy,
-        )
-
-    return visible
+    return list(qs[:bounded_limit])
 
 
 def list_metric_series(
@@ -1677,11 +1762,22 @@ def list_metric_series(
         service_id=service_id,
         environment_id=environment_id,
     )
+    allowed_env_ids = _resolve_allowed_telemetry_environment_ids(
+        actor=actor,
+        organization=organization,
+        permission_code="telemetry.metrics.view",
+        filter_service=filter_service,
+        filter_env=filter_env,
+        resource_access_policy=resource_access_policy,
+    )
     bounded_limit = max(1, min(int(limit), 500))
+
+    if not allowed_env_ids:
+        return []
 
     qs = (
         MetricSeries.objects.select_related("service", "environment")
-        .filter(organization=organization)
+        .filter(organization=organization, environment_id__in=allowed_env_ids)
         .order_by("name", "-last_point_at", "-created_at")
     )
     if filter_service is not None:
@@ -1700,38 +1796,7 @@ def list_metric_series(
         if term:
             qs = qs.filter(Q(name__icontains=term) | Q(description__icontains=term))
 
-    series_list = list(qs[: bounded_limit * 2])
-    visible: list[MetricSeries] = []
-    perm_cache: dict[tuple[uuid.UUID | None, uuid.UUID | None], bool] = {}
-    for series in series_list:
-        key = (series.service_id, series.environment_id)
-        allowed = perm_cache.get(key)
-        if allowed is None:
-            allowed = has_permission(
-                actor,
-                "telemetry.metrics.view",
-                organization,
-                resource=series.service,
-                environment=series.environment,
-                resource_access_policy=resource_access_policy,
-            )
-            perm_cache[key] = allowed
-        if allowed:
-            visible.append(series)
-            if len(visible) >= bounded_limit:
-                break
-
-    if not visible:
-        _assert_telemetry_view_permission(
-            actor=actor,
-            organization=organization,
-            permission_code="telemetry.metrics.view",
-            filter_service=filter_service,
-            filter_env=filter_env,
-            resource_access_policy=resource_access_policy,
-        )
-
-    return visible
+    return list(qs[:bounded_limit])
 
 
 def list_metric_points(

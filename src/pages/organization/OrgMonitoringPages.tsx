@@ -59,6 +59,7 @@ const MonitoringSubNav: React.FC<{ orgSlug: string; active: 'hub' | 'logs' | 'al
   const base = `/org/${orgSlug}`;
   const tabs = [
     { id: 'hub', label: t('۶ ماژول پایش', '6 Monitoring Modules'), to: `${base}/monitoring` },
+    { id: 'observability', label: t('مشاهده‌پذیری و Trace', 'Observability & Traces'), to: `${base}/observability` },
     { id: 'logs', label: t('لاگ‌ها و رویدادها', 'Logs & Events'), to: `${base}/logs` },
     { id: 'alerts', label: t('مرکز هشدارها', 'Alerts Center'), to: `${base}/alerts` },
   ] as const;

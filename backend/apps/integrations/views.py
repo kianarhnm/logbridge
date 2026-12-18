@@ -36,6 +36,7 @@ from apps.integrations.services import (
     get_service_integration,
     ingest_otlp_logs,
     ingest_otlp_metrics,
+    ingest_otlp_traces,
     list_integration_checks,
     list_integration_credentials,
     list_service_integrations,
@@ -196,6 +197,7 @@ class OpenTelemetryIntegrationCreateView(APIView):
             "otlp_endpoints": {
                 "logs": "/api/v1/otlp/v1/logs",
                 "metrics": "/api/v1/otlp/v1/metrics",
+                "traces": "/api/v1/otlp/v1/traces",
             },
         }
         if created_cred is not None and raw_secret is not None:
@@ -541,6 +543,41 @@ class OtlpMetricsIngestionView(APIView):
     )
     def post(self, request: Request) -> HttpResponse:
         resp_bytes, resp_ct, http_status = ingest_otlp_metrics(
+            headers=request.headers,
+            content_type=request.META.get("CONTENT_TYPE", ""),
+            raw_body=request.body,
+            content_encoding=request.META.get("HTTP_CONTENT_ENCODING", ""),
+            query_params=request.query_params,
+        )
+        return HttpResponse(resp_bytes, content_type=resp_ct, status=http_status)
+
+
+class OtlpTracesIngestionView(APIView):
+    """Machine-facing OTLP/HTTP Traces receiver (`POST /api/v1/otlp/v1/traces`)."""
+
+    authentication_classes: list[type] = []
+    permission_classes = [AllowAny]
+    throttle_classes = [OtlpIngestionThrottle]
+    parser_classes: list[type] = []
+
+    def get_authenticate_header(self, request: Request) -> str:
+        return 'Bearer realm="api"'
+
+    @extend_schema(
+        tags=["OpenTelemetry OTLP Receiver"],
+        summary="Ingest OpenTelemetry OTLP/HTTP distributed trace spans (Protobuf or JSON)",
+        responses={
+            200: OpenApiResponse(description="OTLP ExportTraceServiceResponse"),
+            400: OpenApiResponse(description="Invalid OTLP payload or schema."),
+            401: OpenApiResponse(description="Invalid, missing, revoked, or expired OTLP credential."),
+            403: OpenApiResponse(description="Integration disabled or SOFTWARE module inactive."),
+            413: OpenApiResponse(description="OTLP payload exceeds size limit."),
+            415: OpenApiResponse(description="Unsupported Content-Type or Content-Encoding."),
+            429: OpenApiResponse(description="OTLP ingestion rate limit exceeded."),
+        },
+    )
+    def post(self, request: Request) -> HttpResponse:
+        resp_bytes, resp_ct, http_status = ingest_otlp_traces(
             headers=request.headers,
             content_type=request.META.get("CONTENT_TYPE", ""),
             raw_body=request.body,

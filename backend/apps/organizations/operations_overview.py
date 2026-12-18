@@ -7,7 +7,7 @@ import uuid
 from datetime import timedelta
 from typing import Any
 
-from django.db.models import Count, Q
+from django.db.models import Count, OuterRef, Q, Subquery
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
@@ -22,7 +22,10 @@ from apps.incidents.models import (
 from apps.organizations.models import Organization
 from apps.rbac.catalog import CanonicalModule
 from apps.rbac.engine import has_permission
-from apps.rbac.resource_access import default_module_active_checker
+from apps.rbac.resource_access import (
+    ResourceAccessPolicy,
+    default_module_active_checker,
+)
 from apps.services.dependency_engine import compute_services_health_map
 from apps.services.models import Environment, Service, ServiceDependency
 from apps.slos.engine import _extract_numeric_attr, _latency_to_ms
@@ -114,6 +117,7 @@ def get_unified_operations_overview(
     organization: Organization,
     actor: User,
     range_key: str = DEFAULT_OPERATIONS_RANGE,
+    resource_access_policy: ResourceAccessPolicy | None = None,
 ) -> dict[str, Any]:
     """Aggregate real tenant- and RBAC-scoped operations overview without fabricated fallbacks."""
     now = timezone.now()
@@ -156,6 +160,7 @@ def get_unified_operations_overview(
                 organization,
                 resource=service,
                 environment=environment,
+                resource_access_policy=resource_access_policy,
             )
             perm_cache[key] = cached
         return cached
@@ -206,11 +211,13 @@ def get_unified_operations_overview(
         or _can("dependency.analyze")
     )
 
-    # 1. Service Health via shared canonical dependency_engine helper
+    # 1. Service Health via shared canonical dependency_engine helper (RBAC-filtered)
     health_map = compute_services_health_map(
         organization=organization,
         services=visible_services,
         telemetry_lookback_days=7,
+        actor=actor,
+        resource_access_policy=resource_access_policy,
     )
 
     # Per-service window log counts & error rate (only for logs-permitted environments)
@@ -333,6 +340,9 @@ def get_unified_operations_overview(
     )
     acknowledged_alerts = sum(
         1 for a in visible_active_alerts if a.status == Alert.Status.ACKNOWLEDGED
+    )
+    snoozed_alerts = sum(
+        1 for a in visible_active_alerts if a.status == Alert.Status.SNOOZED
     )
     critical_active_alerts = sum(
         1 for a in visible_active_alerts if a.severity == LogEvent.Severity.CRITICAL
@@ -747,50 +757,95 @@ def get_unified_operations_overview(
             .filter(slo_scope_q)
         )
 
-    latest_snap_by_slo: dict[uuid.UUID, tuple[str, float | None]] = {}
+    latest_snap_by_slo: dict[uuid.UUID, tuple[str, float | None, float | None, float | None]] = {}
     if active_slos:
-        for slo_id, data_status, sli_value in (
+        latest_snap_id_subq = Subquery(
             SLOEvaluationSnapshot.objects.filter(
                 organization=organization,
-                slo_id__in=[slo.id for slo in active_slos],
+                slo_id=OuterRef("pk"),
             )
-            .order_by("slo_id", "-evaluated_at", "-created_at")
-            .values_list("slo_id", "data_status", "sli_value")
-        ):
-            if slo_id not in latest_snap_by_slo:
-                latest_snap_by_slo[slo_id] = (data_status, sli_value)
+            .order_by("-evaluated_at", "-created_at")
+            .values("id")[:1]
+        )
+        latest_snap_ids = [
+            sid
+            for sid in ServiceLevelObjective.objects.filter(
+                id__in=[slo.id for slo in active_slos]
+            )
+            .annotate(_latest_snap_id=latest_snap_id_subq)
+            .values_list("_latest_snap_id", flat=True)
+            if sid is not None
+        ]
+        if latest_snap_ids:
+            for slo_id, data_status, sli_value, burn_rate, short_burn_rate in (
+                SLOEvaluationSnapshot.objects.filter(id__in=latest_snap_ids)
+                .values_list(
+                    "slo_id",
+                    "data_status",
+                    "sli_value",
+                    "burn_rate",
+                    "short_window_burn_rate",
+                )
+            ):
+                latest_snap_by_slo[slo_id] = (
+                    data_status,
+                    sli_value,
+                    burn_rate,
+                    short_burn_rate,
+                )
 
     healthy_slos = 0
     warning_slos = 0
     breaching_slos = 0
+    exhausted_slos = 0
     no_data_slos = 0
+    insufficient_data_slos = 0
     availability_values: list[float] = []
+    burn_rate_values: list[float] = []
 
     for slo in active_slos:
         snap = latest_snap_by_slo.get(slo.id)
         if snap is None:
             no_data_slos += 1
+            insufficient_data_slos += 1
             continue
-        data_status, sli_value = snap
+        data_status, sli_value, burn_rate, short_burn_rate = snap
         if data_status == SLOEvaluationSnapshot.DataStatus.HEALTHY:
             healthy_slos += 1
         elif data_status == SLOEvaluationSnapshot.DataStatus.WARNING:
             warning_slos += 1
-        elif data_status in {
-            SLOEvaluationSnapshot.DataStatus.BREACHING,
-            SLOEvaluationSnapshot.DataStatus.EXHAUSTED,
-        }:
+        elif data_status == SLOEvaluationSnapshot.DataStatus.EXHAUSTED:
+            breaching_slos += 1
+            exhausted_slos += 1
+        elif data_status == SLOEvaluationSnapshot.DataStatus.BREACHING:
             breaching_slos += 1
         else:
             no_data_slos += 1
+            insufficient_data_slos += 1
 
-        if (
-            slo.sli_type == ServiceLevelObjective.SLIType.AVAILABILITY
-            and sli_value is not None
-            and math.isfinite(sli_value)
-        ):
-            availability_values.append(float(sli_value))
+        if data_status in {
+            SLOEvaluationSnapshot.DataStatus.HEALTHY,
+            SLOEvaluationSnapshot.DataStatus.WARNING,
+            SLOEvaluationSnapshot.DataStatus.BREACHING,
+            SLOEvaluationSnapshot.DataStatus.EXHAUSTED,
+        }:
+            if (
+                slo.sli_type == ServiceLevelObjective.SLIType.AVAILABILITY
+                and sli_value is not None
+                and math.isfinite(sli_value)
+            ):
+                availability_values.append(float(sli_value))
+            for b_val in (burn_rate, short_burn_rate):
+                if b_val is not None and math.isfinite(float(b_val)):
+                    burn_rate_values.append(float(b_val))
 
+    evaluated_qualified_slos = healthy_slos + warning_slos + breaching_slos
+    compliance_pct = (
+        round(((healthy_slos + warning_slos) / evaluated_qualified_slos) * 100.0, 2)
+        if evaluated_qualified_slos > 0
+        else None
+    )
+    highest_burn_rate = round(max(burn_rate_values), 4) if burn_rate_values else None
     availability_pct = (
         round(sum(availability_values) / len(availability_values), 3)
         if availability_values
@@ -973,6 +1028,7 @@ def get_unified_operations_overview(
             "total_active": len(visible_active_alerts),
             "active_unacknowledged": active_unacknowledged_alerts,
             "acknowledged": acknowledged_alerts,
+            "snoozed": snoozed_alerts,
             "critical_active": critical_active_alerts,
             "resolved_in_window": alerts_resolved_in_window,
             "recent_active": recent_active_alerts,
@@ -1013,7 +1069,11 @@ def get_unified_operations_overview(
             "healthy": healthy_slos,
             "warning": warning_slos,
             "breaching": breaching_slos,
+            "exhausted": exhausted_slos,
             "no_data": no_data_slos,
+            "insufficient_data": insufficient_data_slos,
+            "compliance_pct": compliance_pct,
+            "highest_burn_rate": highest_burn_rate,
         },
         "dependencies": {
             "total_active": len(dep_edges),

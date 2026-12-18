@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import uuid
 from datetime import UTC, datetime
 
@@ -19,6 +20,15 @@ from apps.core.pagination import StandardResultsSetPagination
 from apps.organizations.tenancy import resolve_organization_for_user
 from apps.rbac.catalog import CanonicalModule
 from apps.telemetry.models import IngestionCredential
+from apps.telemetry.observability import (
+    detect_observability_anomalies,
+    explore_metrics,
+    get_golden_signals,
+    get_log_intelligence,
+    get_service_observability_workspace,
+    get_trace_detail,
+    list_traces,
+)
 from apps.telemetry.serializers import (
     GenericWebhookResponseSerializer,
     IngestionCredentialCreateSerializer,
@@ -344,7 +354,9 @@ class LogEventListView(APIView):
             OpenApiParameter(name="service_id", type=str, required=False),
             OpenApiParameter(name="environment_id", type=str, required=False),
             OpenApiParameter(name="severity", type=str, required=False),
+            OpenApiParameter(name="event_type", type=str, required=False),
             OpenApiParameter(name="source", type=str, required=False),
+            OpenApiParameter(name="trace_id", type=str, required=False),
             OpenApiParameter(name="search", type=str, required=False),
             OpenApiParameter(name="since", type=str, required=False),
             OpenApiParameter(name="until", type=str, required=False),
@@ -366,7 +378,9 @@ class LogEventListView(APIView):
                 "environment_id",
             ),
             severity=request.query_params.get("severity"),
+            event_type=request.query_params.get("event_type"),
             source=request.query_params.get("source"),
+            trace_id=request.query_params.get("trace_id"),
             search=request.query_params.get("search"),
             since=_parse_optional_iso_datetime(request.query_params.get("since"), "since"),
             until=_parse_optional_iso_datetime(request.query_params.get("until"), "until"),
@@ -456,3 +470,234 @@ class MetricPointListView(APIView):
             },
             status=status.HTTP_200_OK,
         )
+
+
+def _parse_optional_non_negative_float(raw_value: str | None, param_name: str) -> float | None:
+    if raw_value is None or not raw_value.strip():
+        return None
+    try:
+        parsed = float(raw_value.strip())
+    except ValueError as exc:
+        raise ValidationError({param_name: [f"Query parameter '{param_name}' must be a number."]}) from exc
+    if not math.isfinite(parsed) or parsed < 0:
+        raise ValidationError(
+            {param_name: [f"Query parameter '{param_name}' must be a finite number >= 0."]}
+        )
+    return parsed
+
+
+class ObservabilityGoldenSignalsView(APIView):
+    """Retrieve Golden Signals (Latency, Traffic, Error Rate, Saturation) for org or service."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Observability"],
+        summary="Compute bounded Golden Signals for an organization or service",
+    )
+    def get(self, request: Request, slug: str, service_id: uuid.UUID | None = None) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        resolved_service_id = service_id or _parse_optional_uuid_query_param(
+            request.query_params.get("service_id"),
+            "service_id",
+        )
+        payload = get_golden_signals(
+            organization=org,
+            actor=request.user,
+            service_id=resolved_service_id,
+            environment_id=_parse_optional_uuid_query_param(
+                request.query_params.get("environment_id"),
+                "environment_id",
+            ),
+            range_key=request.query_params.get("range"),
+            since=_parse_optional_iso_datetime(request.query_params.get("since"), "since"),
+            until=_parse_optional_iso_datetime(request.query_params.get("until"), "until"),
+        )
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class ServiceObservabilityWorkspaceView(APIView):
+    """Unified single-service observability workspace (Golden Signals, anomalies, topology, SLOs, history)."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Observability"],
+        summary="Retrieve unified observability workspace for a single service",
+    )
+    def get(self, request: Request, slug: str, service_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        payload = get_service_observability_workspace(
+            organization=org,
+            actor=request.user,
+            service_id=service_id,
+            environment_id=_parse_optional_uuid_query_param(
+                request.query_params.get("environment_id"),
+                "environment_id",
+            ),
+            range_key=request.query_params.get("range"),
+            since=_parse_optional_iso_datetime(request.query_params.get("since"), "since"),
+            until=_parse_optional_iso_datetime(request.query_params.get("until"), "until"),
+        )
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class MetricsExplorerView(APIView):
+    """Interactive time-bucketed metrics explorer with grouping and period comparison."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Observability"],
+        summary="Explore aggregated time-bucketed application metrics",
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        compare_raw = (request.query_params.get("compare") or "").strip().lower()
+        compare_previous = compare_raw in {"previous_period", "true", "1", "yes"}
+        payload = explore_metrics(
+            organization=org,
+            actor=request.user,
+            service_id=_parse_optional_uuid_query_param(
+                request.query_params.get("service_id"),
+                "service_id",
+            ),
+            environment_id=_parse_optional_uuid_query_param(
+                request.query_params.get("environment_id"),
+                "environment_id",
+            ),
+            series_id=_parse_optional_uuid_query_param(
+                request.query_params.get("series_id"),
+                "series_id",
+            ),
+            metric_name=request.query_params.get("metric_name"),
+            aggregation=request.query_params.get("aggregation") or "avg",
+            group_by=request.query_params.get("group_by") or "series",
+            range_key=request.query_params.get("range"),
+            since=_parse_optional_iso_datetime(request.query_params.get("since"), "since"),
+            until=_parse_optional_iso_datetime(request.query_params.get("until"), "until"),
+            compare_previous=compare_previous,
+        )
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class LogIntelligenceView(APIView):
+    """Enhanced log intelligence: severity distribution, error spikes, clustering, and alert/incident correlation."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Observability"],
+        summary="Analyze logs with severity breakdown, error signatures, spike histogram, and correlations",
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        payload = get_log_intelligence(
+            organization=org,
+            actor=request.user,
+            service_id=_parse_optional_uuid_query_param(
+                request.query_params.get("service_id"),
+                "service_id",
+            ),
+            environment_id=_parse_optional_uuid_query_param(
+                request.query_params.get("environment_id"),
+                "environment_id",
+            ),
+            severity=request.query_params.get("severity"),
+            event_type=request.query_params.get("event_type"),
+            source=request.query_params.get("source"),
+            trace_id=request.query_params.get("trace_id"),
+            search=request.query_params.get("search"),
+            range_key=request.query_params.get("range"),
+            since=_parse_optional_iso_datetime(request.query_params.get("since"), "since"),
+            until=_parse_optional_iso_datetime(request.query_params.get("until"), "until"),
+            limit=_parse_optional_limit(request.query_params.get("limit"), 100, 200),
+        )
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class DistributedTraceListView(APIView):
+    """List distributed traces from OTLP TraceSpans and trace-correlated LogEvents."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Observability"],
+        summary="List distributed traces for authorized services/environments",
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        raw_status = (request.query_params.get("status") or "").strip().lower() or None
+        if raw_status is not None and raw_status not in {"error", "ok"}:
+            raise ValidationError({"status": ["status must be 'error' or 'ok'."]})
+        payload = list_traces(
+            organization=org,
+            actor=request.user,
+            service_id=_parse_optional_uuid_query_param(
+                request.query_params.get("service_id"),
+                "service_id",
+            ),
+            environment_id=_parse_optional_uuid_query_param(
+                request.query_params.get("environment_id"),
+                "environment_id",
+            ),
+            status_filter=raw_status,
+            min_duration_ms=_parse_optional_non_negative_float(
+                request.query_params.get("min_duration_ms"),
+                "min_duration_ms",
+            ),
+            search=request.query_params.get("search"),
+            range_key=request.query_params.get("range"),
+            since=_parse_optional_iso_datetime(request.query_params.get("since"), "since"),
+            until=_parse_optional_iso_datetime(request.query_params.get("until"), "until"),
+            limit=_parse_optional_limit(request.query_params.get("limit"), 50, 100),
+        )
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class DistributedTraceDetailView(APIView):
+    """Inspect full parent/child span waterfall, service hops, correlated logs, alerts & incidents."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Observability"],
+        summary="Retrieve distributed trace span waterfall and correlations",
+    )
+    def get(self, request: Request, slug: str, trace_id: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        payload = get_trace_detail(
+            organization=org,
+            actor=request.user,
+            trace_id=trace_id,
+        )
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class ObservabilityAnomaliesView(APIView):
+    """Deterministic statistical anomaly detection over real time-bucketed telemetry."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Observability"],
+        summary="Detect statistical telemetry anomalies (z-score, moving average, seasonal)",
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        payload = detect_observability_anomalies(
+            organization=org,
+            actor=request.user,
+            service_id=_parse_optional_uuid_query_param(
+                request.query_params.get("service_id"),
+                "service_id",
+            ),
+            environment_id=_parse_optional_uuid_query_param(
+                request.query_params.get("environment_id"),
+                "environment_id",
+            ),
+            range_key=request.query_params.get("range"),
+            since=_parse_optional_iso_datetime(request.query_params.get("since"), "since"),
+            until=_parse_optional_iso_datetime(request.query_params.get("until"), "until"),
+        )
+        return Response(payload, status=status.HTTP_200_OK)

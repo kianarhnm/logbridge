@@ -18,9 +18,12 @@ export type ApiRuleType =
   | 'event_threshold'
   | 'error_rate'
   | 'metric_threshold'
-  | 'slo_burn_rate';
-export type ApiAlertStatus = 'open' | 'acknowledged' | 'resolved' | 'reopened';
+  | 'slo_burn_rate'
+  | 'slo_compliance'
+  | 'service_health';
+export type ApiAlertStatus = 'open' | 'acknowledged' | 'snoozed' | 'resolved' | 'reopened';
 export type ApiSeverity = 'debug' | 'info' | 'warning' | 'error' | 'critical';
+export type ApiAlertGroupBy = 'service' | 'dependency_cluster' | 'incident' | 'rule' | 'group_key';
 
 export interface AlertRuleDto {
   id: string;
@@ -39,6 +42,12 @@ export interface AlertRuleDto {
   evaluation_window_seconds: number;
   cooldown_seconds: number;
   reopen_on_recurrence: boolean;
+  owner_team?: string | null;
+  owner_team_name?: string | null;
+  assigned_membership?: string | null;
+  assigned_membership_email?: string | null;
+  routing_config?: Record<string, unknown>;
+  grouping_config?: Record<string, unknown>;
   is_archived: boolean;
   archived_at: string | null;
   created_at: string;
@@ -65,6 +74,16 @@ export interface AlertDto {
   last_notified_at: string | null;
   occurrence_count: number;
   fingerprint: string;
+  group_key?: string;
+  assigned_team?: string | null;
+  assigned_team_name?: string | null;
+  assigned_membership?: string | null;
+  assigned_membership_email?: string | null;
+  escalation_level?: number;
+  last_escalated_at?: string | null;
+  snoozed_until?: string | null;
+  snoozed_at?: string | null;
+  snooze_reason?: string;
   acknowledged_at: string | null;
   resolved_at: string | null;
   reopened_at: string | null;
@@ -97,6 +116,80 @@ export interface AlertDto {
   }>;
   created_at: string;
   updated_at: string;
+}
+
+export interface AlertGroupDto {
+  group_key: string;
+  group_by: ApiAlertGroupBy;
+  title: string;
+  service_slugs: string[];
+  total_alerts: number;
+  open_count: number;
+  acknowledged_count: number;
+  snoozed_count: number;
+  resolved_count: number;
+  total_occurrences: number;
+  highest_severity: ApiSeverity;
+  latest_detected_at: string;
+  correlated_incidents: Array<{
+    id: string;
+    title: string;
+    status: string;
+    priority: string;
+  }>;
+  alerts: AlertDto[];
+}
+
+export interface AlertRuleEvaluationDto {
+  id: string;
+  organization: string;
+  rule: string;
+  rule_name: string;
+  rule_type: ApiRuleType;
+  evaluation_source: 'telemetry' | 'slo_evaluation' | 'service_health' | 'manual_evaluation' | string;
+  alert: string | null;
+  suppression_rule: string | null;
+  suppression_rule_name: string | null;
+  log_event: string | null;
+  metric_point: string | null;
+  matched: boolean;
+  outcome: string;
+  metric_snapshot: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface AlertSuppressionRuleDto {
+  id: string;
+  organization: string;
+  name: string;
+  description: string;
+  service: string | null;
+  service_slug: string | null;
+  environment: string | null;
+  environment_slug: string | null;
+  rule: string | null;
+  rule_name: string | null;
+  monitoring_module: string;
+  max_severity: ApiSeverity;
+  allow_critical_suppression: boolean;
+  starts_at: string;
+  ends_at: string;
+  reason: string;
+  is_revoked: boolean;
+  revoked_at: string | null;
+  revoked_by: string | null;
+  created_by: string | null;
+  is_active_now: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AlertEvaluationRunSummaryDto {
+  evaluated_at: string;
+  rules_evaluated: number;
+  evaluations_count: number;
+  escalated_alerts_count: number;
+  outcome_counts: Record<string, number>;
 }
 
 export interface ServiceDependencyDto {
@@ -193,13 +286,16 @@ function extractResults<T>(payload: unknown): T[] {
   return [];
 }
 
-// --- Alerts ---
+// --- Alerts & Phase 4.5 Grouping / Snooze / Routing / Escalation ---
 
 export async function listAlerts(
   orgSlug: string,
   filters: {
     service_id?: string;
     environment_id?: string;
+    rule_id?: string;
+    assigned_team_id?: string;
+    group_key?: string;
     monitoring_module?: string;
     status?: string;
     severity?: string;
@@ -212,6 +308,41 @@ export async function listAlerts(
     options
   );
   return extractResults<AlertDto>(data);
+}
+
+export async function listAlertGroups(
+  orgSlug: string,
+  filters: {
+    group_by: ApiAlertGroupBy;
+    service_id?: string;
+    environment_id?: string;
+    rule_id?: string;
+    monitoring_module?: string;
+    status?: string;
+    severity?: string;
+  },
+  options: ApiClientOptions = {}
+): Promise<AlertGroupDto[]> {
+  const query = buildQuery(filters);
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/alerts/groups/${query}`,
+    options
+  );
+  return extractResults<AlertGroupDto>(data);
+}
+
+export async function listAlertEvaluations(
+  orgSlug: string,
+  alertId: string,
+  limit = 25,
+  options: ApiClientOptions = {}
+): Promise<AlertRuleEvaluationDto[]> {
+  const query = buildQuery({ limit });
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/alerts/${encodeURIComponent(alertId)}/evaluations/${query}`,
+    options
+  );
+  return extractResults<AlertRuleEvaluationDto>(data);
 }
 
 export async function acknowledgeAlert(
@@ -253,7 +384,69 @@ export async function reopenAlert(
   return data.alert;
 }
 
-// --- Alert Rules / Policies ---
+export async function snoozeAlert(
+  orgSlug: string,
+  alertId: string,
+  payload: {
+    duration_minutes?: number;
+    snoozed_until?: string;
+    reason?: string;
+  },
+  options: ApiClientOptions = {}
+): Promise<AlertDto> {
+  const data = await requestJson<{ alert: AlertDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/alerts/${encodeURIComponent(alertId)}/snooze/`,
+    options,
+    { method: 'POST', body: JSON.stringify(payload) }
+  );
+  return data.alert;
+}
+
+export async function unsnoozeAlert(
+  orgSlug: string,
+  alertId: string,
+  options: ApiClientOptions = {}
+): Promise<AlertDto> {
+  const data = await requestJson<{ alert: AlertDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/alerts/${encodeURIComponent(alertId)}/unsnooze/`,
+    options,
+    { method: 'POST', body: JSON.stringify({}) }
+  );
+  return data.alert;
+}
+
+export async function assignAlert(
+  orgSlug: string,
+  alertId: string,
+  payload: {
+    team_id?: string | null;
+    membership_id?: string | null;
+  },
+  options: ApiClientOptions = {}
+): Promise<AlertDto> {
+  const data = await requestJson<{ alert: AlertDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/alerts/${encodeURIComponent(alertId)}/assign/`,
+    options,
+    { method: 'POST', body: JSON.stringify(payload) }
+  );
+  return data.alert;
+}
+
+export async function escalateAlert(
+  orgSlug: string,
+  alertId: string,
+  reason = '',
+  options: ApiClientOptions = {}
+): Promise<AlertDto> {
+  const data = await requestJson<{ alert: AlertDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/alerts/${encodeURIComponent(alertId)}/escalate/`,
+    options,
+    { method: 'POST', body: JSON.stringify({ reason }) }
+  );
+  return data.alert;
+}
+
+// --- Alert Rules / Policies & Suppressions ---
 
 export async function listAlertRules(
   orgSlug: string,
@@ -277,6 +470,18 @@ export async function listAlertRules(
   return extractResults<AlertRuleDto>(data);
 }
 
+export async function evaluateAlertRules(
+  orgSlug: string,
+  payload: { rule_id?: string | null; service_id?: string | null } = {},
+  options: ApiClientOptions = {}
+): Promise<AlertEvaluationRunSummaryDto> {
+  return requestJson<AlertEvaluationRunSummaryDto>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/alert-rules/evaluate/`,
+    options,
+    { method: 'POST', body: JSON.stringify(payload) }
+  );
+}
+
 export async function createAlertRule(
   orgSlug: string,
   payload: {
@@ -292,6 +497,10 @@ export async function createAlertRule(
     evaluation_window_seconds?: number;
     cooldown_seconds?: number;
     reopen_on_recurrence?: boolean;
+    owner_team_id?: string | null;
+    assigned_membership_id?: string | null;
+    routing_config?: Record<string, unknown>;
+    grouping_config?: Record<string, unknown>;
   },
   options: ApiClientOptions = {}
 ): Promise<AlertRuleDto> {
@@ -309,11 +518,17 @@ export async function updateAlertRule(
   payload: {
     name?: string;
     description?: string;
+    rule_type?: ApiRuleType;
     severity?: ApiSeverity;
     is_enabled?: boolean;
     evaluation_window_seconds?: number;
     cooldown_seconds?: number;
+    reopen_on_recurrence?: boolean;
     condition_config?: Record<string, unknown>;
+    owner_team_id?: string | null;
+    assigned_membership_id?: string | null;
+    routing_config?: Record<string, unknown>;
+    grouping_config?: Record<string, unknown>;
   },
   options: ApiClientOptions = {}
 ): Promise<AlertRuleDto> {
@@ -362,6 +577,69 @@ export async function archiveAlertRule(
     { method: 'POST', body: JSON.stringify({}) }
   );
   return data.alert_rule;
+}
+
+export async function listAlertSuppressions(
+  orgSlug: string,
+  filters: {
+    service_id?: string;
+    environment_id?: string;
+    include_expired?: boolean;
+    include_revoked?: boolean;
+  } = {},
+  options: ApiClientOptions = {}
+): Promise<AlertSuppressionRuleDto[]> {
+  const query = buildQuery({
+    service_id: filters.service_id,
+    environment_id: filters.environment_id,
+    include_expired:
+      filters.include_expired === undefined ? undefined : String(filters.include_expired),
+    include_revoked:
+      filters.include_revoked === undefined ? undefined : String(filters.include_revoked),
+  });
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/alert-suppressions/${query}`,
+    options
+  );
+  return extractResults<AlertSuppressionRuleDto>(data);
+}
+
+export async function createAlertSuppression(
+  orgSlug: string,
+  payload: {
+    name: string;
+    description?: string;
+    service_id?: string | null;
+    environment_id?: string | null;
+    rule_id?: string | null;
+    monitoring_module?: string;
+    max_severity?: ApiSeverity;
+    allow_critical_suppression?: boolean;
+    starts_at: string;
+    ends_at: string;
+    reason?: string;
+  },
+  options: ApiClientOptions = {}
+): Promise<AlertSuppressionRuleDto> {
+  const data = await requestJson<{ alert_suppression: AlertSuppressionRuleDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/alert-suppressions/`,
+    options,
+    { method: 'POST', body: JSON.stringify(payload) }
+  );
+  return data.alert_suppression;
+}
+
+export async function revokeAlertSuppression(
+  orgSlug: string,
+  suppressionId: string,
+  options: ApiClientOptions = {}
+): Promise<AlertSuppressionRuleDto> {
+  const data = await requestJson<{ alert_suppression: AlertSuppressionRuleDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/alert-suppressions/${encodeURIComponent(suppressionId)}/revoke/`,
+    options,
+    { method: 'POST', body: JSON.stringify({}) }
+  );
+  return data.alert_suppression;
 }
 
 // --- Services, Environments, Dependencies & Monitoring Modules ---

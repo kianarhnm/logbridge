@@ -31,6 +31,7 @@ import {
 } from '../../services/incidentApiService';
 import type { ApiServiceSummary } from '../../services/otelApiService';
 import { StatusBadge } from '../ui/StatusBadge';
+import { PostIncidentReviewChangesSection } from '../changes/PostIncidentReviewChangesSection';
 
 interface LiveIncidentPostmortemTabProps {
   orgSlug: string;
@@ -39,6 +40,7 @@ interface LiveIncidentPostmortemTabProps {
   members: OrgMemberSummaryDto[];
   canEdit: boolean;
   onUpdated?: () => Promise<void> | void;
+  changesRefreshNonce?: number;
 }
 
 const PRIORITY_OPTIONS: IncidentPriority[] = ['P1', 'P2', 'P3', 'P4'];
@@ -57,6 +59,7 @@ export const LiveIncidentPostmortemTab: React.FC<LiveIncidentPostmortemTabProps>
   members,
   canEdit,
   onUpdated,
+  changesRefreshNonce = 0,
 }) => {
   const { t, pushToast } = useUiPreferences();
   const { apiBearerToken } = useAuthSession();
@@ -567,6 +570,13 @@ export const LiveIncidentPostmortemTab: React.FC<LiveIncidentPostmortemTabProps>
           </div>
         )}
       </div>
+
+      {/* Related Changes & Impact Analysis Context */}
+      <PostIncidentReviewChangesSection
+        orgSlug={orgSlug}
+        incidentId={incident.id}
+        refreshNonce={changesRefreshNonce}
+      />
 
       {/* Detection & Response Timeline */}
       <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">

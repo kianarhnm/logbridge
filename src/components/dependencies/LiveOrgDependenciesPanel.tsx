@@ -1153,7 +1153,15 @@ export const LiveOrgDependenciesPanel: React.FC<LiveOrgDependenciesPanelProps> =
               {/* Target Health & Impact Metrics */}
               <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
                 <div className="p-4 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-1">
-                  <span className="text-[var(--text-muted)]">{t('سلامت واقعی سرویس هدف', 'Target Observed Health')}</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--text-muted)]">{t('سلامت واقعی سرویس هدف', 'Target Observed Health')}</span>
+                    <Link
+                      to={`/org/${orgSlug}/observability/${impact.target_service.service_id}`}
+                      className="font-mono text-[10px] font-bold text-emerald-600 dark:text-emerald-400 hover:underline"
+                    >
+                      {t('مشاهده‌پذیری →', 'Observe →')}
+                    </Link>
+                  </div>
                   <p className={`text-base font-mono font-bold ${HEALTH_META[impact.target_service.observed_health_status].textClass}`}>
                     {HEALTH_META[impact.target_service.observed_health_status].label}
                   </p>

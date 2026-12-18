@@ -18,23 +18,37 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import F, Q
+from django.db.models import F, Q, prefetch_related_objects
 from django.http import Http404
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
 from apps.accounts.models import User
+from apps.alerts.advanced_services import (
+    ALERT_SEVERITY_RANK,
+    build_alert_groups,
+    compute_alert_group_key,
+    create_suppression_rule as create_suppression_rule,
+    evaluate_organization_alert_rules as evaluate_organization_alert_rules,
+    find_active_suppression_for_signal,
+    list_alert_evaluations as list_alert_evaluations,
+    list_suppression_rules as list_suppression_rules,
+    max_alert_severity,
+    resolve_rule_initial_routing,
+    revoke_suppression_rule as revoke_suppression_rule,
+)
 from apps.alerts.models import Alert, AlertRule, AlertRuleEvaluation
 from apps.incidents.services import correlate_alert_to_incident
 from apps.monitoring.models import normalize_canonical_module_code
 from apps.monitoring.services import require_effective_service_module
-from apps.organizations.models import Organization, OrganizationMembership
+from apps.organizations.models import Organization, OrganizationMembership, Team
 from apps.rbac.catalog import CanonicalModule
 from apps.rbac.engine import has_permission, require_permission
 from apps.rbac.resource_access import (
@@ -51,27 +65,106 @@ from apps.services.models import Environment, Service
 from apps.telemetry.models import LogEvent, MetricPoint, MetricSeries
 
 ALLOWED_ALERT_TRANSITIONS: dict[str, frozenset[str]] = {
-    Alert.Status.OPEN: frozenset({Alert.Status.ACKNOWLEDGED, Alert.Status.RESOLVED}),
-    Alert.Status.REOPENED: frozenset({Alert.Status.ACKNOWLEDGED, Alert.Status.RESOLVED}),
-    Alert.Status.ACKNOWLEDGED: frozenset({Alert.Status.RESOLVED}),
+    Alert.Status.OPEN: frozenset(
+        {Alert.Status.ACKNOWLEDGED, Alert.Status.SNOOZED, Alert.Status.RESOLVED}
+    ),
+    Alert.Status.REOPENED: frozenset(
+        {Alert.Status.ACKNOWLEDGED, Alert.Status.SNOOZED, Alert.Status.RESOLVED}
+    ),
+    Alert.Status.ACKNOWLEDGED: frozenset({Alert.Status.SNOOZED, Alert.Status.RESOLVED}),
+    Alert.Status.SNOOZED: frozenset(
+        {Alert.Status.REOPENED, Alert.Status.ACKNOWLEDGED, Alert.Status.RESOLVED}
+    ),
     Alert.Status.RESOLVED: frozenset({Alert.Status.REOPENED}),
 }
 
-_ALERT_SEVERITY_RANK: dict[str, int] = {
-    LogEvent.Severity.DEBUG: 1,
-    LogEvent.Severity.INFO: 2,
-    LogEvent.Severity.WARNING: 3,
-    LogEvent.Severity.ERROR: 4,
-    LogEvent.Severity.CRITICAL: 5,
-}
+_ALERT_SEVERITY_RANK = ALERT_SEVERITY_RANK
+_max_severity = max_alert_severity
 
 
-def _max_severity(*severities: str) -> str:
-    """Return the highest-ranking valid LogEvent.Severity among inputs (never downgrades)."""
-    valid = [sev for sev in severities if sev in _ALERT_SEVERITY_RANK]
-    if not valid:
-        return LogEvent.Severity.ERROR
-    return max(valid, key=lambda sev: _ALERT_SEVERITY_RANK[sev])
+def _resolve_validated_rule_routing_actors(
+    *,
+    organization: Organization,
+    service: Service,
+    environment: Environment | None,
+    owner_team_id: uuid.UUID | None,
+    assigned_membership_id: uuid.UUID | None,
+    routing_config: dict[str, Any] | None,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> tuple[Team | None, OrganizationMembership | None]:
+    """Validate optional rule team ownership, assignee, and routing_config escalation targets."""
+    owner_team: Team | None = None
+    if owner_team_id is not None:
+        owner_team = Team.objects.filter(organization=organization, pk=owner_team_id).first()
+        if owner_team is None:
+            raise Http404("Team not found.")
+
+    assigned_membership: OrganizationMembership | None = None
+    if assigned_membership_id is not None:
+        assigned_membership = (
+            OrganizationMembership.objects.select_related("user")
+            .filter(
+                organization=organization,
+                pk=assigned_membership_id,
+                status=OrganizationMembership.Status.ACTIVE,
+            )
+            .first()
+        )
+        if assigned_membership is None:
+            raise ValidationError(
+                {"assigned_membership_id": ["Assignee must be an active member of this organization."]}
+            )
+        if not assigned_membership.user.is_eligible_account or not assigned_membership.user.is_email_verified:
+            raise ValidationError(
+                {"assigned_membership_id": ["Assignee account must be active and verified."]}
+            )
+        if not has_permission(
+            assigned_membership.user,
+            "alerts.view",
+            organization,
+            resource=service,
+            environment=environment,
+            resource_access_policy=resource_access_policy,
+        ):
+            raise ValidationError(
+                {"assigned_membership_id": ["Assignee does not hold alerts.view permission on this target scope."]}
+            )
+
+    if isinstance(routing_config, dict):
+        esc_team_id = routing_config.get("escalation_team_id")
+        if esc_team_id is not None:
+            if not Team.objects.filter(organization=organization, pk=esc_team_id).exists():
+                raise ValidationError(
+                    {"routing_config": ["escalation_team_id does not belong to this organization."]}
+                )
+        esc_mem_id = routing_config.get("escalation_membership_id")
+        if esc_mem_id is not None:
+            esc_mem = (
+                OrganizationMembership.objects.select_related("user")
+                .filter(
+                    organization=organization,
+                    pk=esc_mem_id,
+                    status=OrganizationMembership.Status.ACTIVE,
+                )
+                .first()
+            )
+            if esc_mem is None or not esc_mem.user.is_eligible_account or not esc_mem.user.is_email_verified:
+                raise ValidationError(
+                    {"routing_config": ["escalation_membership_id must reference an active verified member."]}
+                )
+            if not has_permission(
+                esc_mem.user,
+                "alerts.view",
+                organization,
+                resource=service,
+                environment=environment,
+                resource_access_policy=resource_access_policy,
+            ):
+                raise ValidationError(
+                    {"routing_config": ["Escalation target member lacks alerts.view permission on this scope."]}
+                )
+
+    return owner_team, assigned_membership
 
 
 def _resolve_rule_target_scope(
@@ -233,7 +326,12 @@ def list_alert_rules(
             filter_service = filter_env.service
 
     qs = (
-        AlertRule.objects.select_related("service", "environment")
+        AlertRule.objects.select_related(
+            "service",
+            "environment",
+            "owner_team",
+            "assigned_membership__user",
+        )
         .filter(organization=organization)
         .order_by("name", "-created_at")
     )
@@ -387,6 +485,10 @@ def create_alert_rule(
     evaluation_window_seconds: int = 300,
     cooldown_seconds: int = 300,
     reopen_on_recurrence: bool = False,
+    owner_team_id: uuid.UUID | None = None,
+    assigned_membership_id: uuid.UUID | None = None,
+    routing_config: dict[str, Any] | None = None,
+    grouping_config: dict[str, Any] | None = None,
     correlation_id: str = "",
     resource_access_policy: ResourceAccessPolicy | None = None,
 ) -> AlertRule:
@@ -450,6 +552,16 @@ def create_alert_rule(
                 module_code=normalized_module,
             )
 
+            owner_team, assigned_membership = _resolve_validated_rule_routing_actors(
+                organization=organization,
+                service=service,
+                environment=environment,
+                owner_team_id=owner_team_id,
+                assigned_membership_id=assigned_membership_id,
+                routing_config=routing_config,
+                resource_access_policy=resource_access_policy,
+            )
+
             rule = AlertRule(
                 organization=organization,
                 service=service,
@@ -464,6 +576,10 @@ def create_alert_rule(
                 evaluation_window_seconds=evaluation_window_seconds,
                 cooldown_seconds=cooldown_seconds,
                 reopen_on_recurrence=reopen_on_recurrence,
+                owner_team=owner_team,
+                assigned_membership=assigned_membership,
+                routing_config=routing_config if routing_config is not None else {},
+                grouping_config=grouping_config if grouping_config is not None else {},
                 created_by=actor,
                 created_by_membership=actor_membership,
                 updated_by=actor,
@@ -522,7 +638,12 @@ def get_alert_rule(
 ) -> AlertRule:
     """Retrieve a single AlertRule scoped to organization after authorization check."""
     rule = (
-        AlertRule.objects.select_related("service", "environment")
+        AlertRule.objects.select_related(
+            "service",
+            "environment",
+            "owner_team",
+            "assigned_membership__user",
+        )
         .filter(organization=organization, pk=rule_id)
         .first()
     )
@@ -644,9 +765,36 @@ def update_alert_rule(
                 "evaluation_window_seconds",
                 "cooldown_seconds",
                 "reopen_on_recurrence",
+                "routing_config",
+                "grouping_config",
             ):
                 if field in data:
                     setattr(rule, field, data[field])
+
+            if (
+                "owner_team_id" in data
+                or "assigned_membership_id" in data
+                or "routing_config" in data
+            ):
+                next_team_id = data["owner_team_id"] if "owner_team_id" in data else rule.owner_team_id
+                next_mem_id = (
+                    data["assigned_membership_id"]
+                    if "assigned_membership_id" in data
+                    else rule.assigned_membership_id
+                )
+                resolved_team, resolved_mem = _resolve_validated_rule_routing_actors(
+                    organization=organization,
+                    service=rule.service,
+                    environment=rule.environment,
+                    owner_team_id=next_team_id,
+                    assigned_membership_id=next_mem_id,
+                    routing_config=rule.routing_config,
+                    resource_access_policy=resource_access_policy,
+                )
+                if "owner_team_id" in data:
+                    rule.owner_team = resolved_team
+                if "assigned_membership_id" in data:
+                    rule.assigned_membership = resolved_mem
 
             if rule.is_enabled:
                 try:
@@ -923,6 +1071,56 @@ def _event_matches_filters(*, config: dict[str, Any], log_event: LogEvent) -> bo
     return True
 
 
+def _consecutive_prior_telemetry_breaches(
+    *,
+    rule: AlertRule,
+    scope_key: str,
+    limit: int,
+) -> int:
+    if limit <= 0:
+        return 0
+    rows = list(
+        AlertRuleEvaluation.objects.filter(
+            organization_id=rule.organization_id,
+            rule=rule,
+        )
+        .order_by("-created_at")[:limit]
+        .values_list("metric_snapshot", flat=True)
+    )
+    streak = 0
+    for snap in rows:
+        if not isinstance(snap, dict) or snap.get("scope_key") != scope_key:
+            continue
+        if snap.get("condition_met") is True:
+            streak += 1
+        else:
+            break
+    return streak
+
+
+def _extract_correlation_dimension_values(
+    *,
+    rule: AlertRule,
+    attributes: dict[str, Any] | None,
+    resource_attributes: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    config = rule.condition_config if isinstance(rule.condition_config, dict) else {}
+    dims = config.get("correlation_dimensions")
+    if not isinstance(dims, list) or not dims:
+        return None
+    attrs = attributes if isinstance(attributes, dict) else {}
+    res_attrs = resource_attributes if isinstance(resource_attributes, dict) else {}
+    out: dict[str, Any] = {}
+    for key in dims:
+        if key in attrs:
+            out[key] = attrs[key]
+        elif key in res_attrs:
+            out[key] = res_attrs[key]
+        else:
+            out[key] = None
+    return out
+
+
 def _evaluate_rule_condition(
     *,
     rule: AlertRule,
@@ -931,10 +1129,16 @@ def _evaluate_rule_condition(
     """Deterministically evaluate a single AlertRule against log_event and its window."""
     config = rule.condition_config or {}
     anchor = log_event.occurred_at
+    scope_key = f"log:{log_event.service_id}:{log_event.environment_id}"
 
     if rule.rule_type == AlertRule.RuleType.EVENT_MATCH:
         matched = _event_matches_filters(config=config, log_event=log_event)
-        return matched, {"rule_type": rule.rule_type, "matched": matched}
+        return matched, {
+            "rule_type": rule.rule_type,
+            "scope_key": scope_key,
+            "matched": matched,
+            "condition_met": matched,
+        }
 
     window_start = anchor - timedelta(seconds=rule.evaluation_window_seconds)
     base_qs = LogEvent.objects.filter(
@@ -953,9 +1157,11 @@ def _evaluate_rule_condition(
         if not _event_matches_filters(config=config, log_event=log_event):
             return False, {
                 "rule_type": rule.rule_type,
+                "scope_key": scope_key,
                 "trigger_event_matched": False,
                 "threshold_count": config["threshold_count"],
                 "window_seconds": rule.evaluation_window_seconds,
+                "condition_met": False,
             }
         qs = base_qs
         if config.get("event_type") is not None:
@@ -966,37 +1172,118 @@ def _evaluate_rule_condition(
             qs = qs.filter(severity__in=config["severity_in"])
 
         attr_match = config.get("attribute_match")
+        matched_timestamps: list[datetime] = []
         if attr_match:
-            matched_count = 0
-            for event_attrs in qs.values_list("attributes", flat=True):
+            for occurred_at_val, event_attrs in qs.order_by("occurred_at").values_list(
+                "occurred_at", "attributes"
+            ):
                 attrs_dict = event_attrs if isinstance(event_attrs, dict) else {}
                 if all(
                     k in attrs_dict and _attribute_scalar_equals(attrs_dict.get(k), v)
                     for k, v in attr_match.items()
                 ):
-                    matched_count += 1
+                    matched_timestamps.append(occurred_at_val)
+            matched_count = len(matched_timestamps)
         else:
-            matched_count = qs.count()
+            matched_timestamps = list(qs.order_by("occurred_at").values_list("occurred_at", flat=True))
+            matched_count = len(matched_timestamps)
 
         threshold = config["threshold_count"]
-        matched = matched_count >= threshold
+        condition_met = matched_count >= threshold
+
+        sustained_seconds = config.get("sustained_seconds")
+        sustained_ok = True
+        observed_span_seconds = 0.0
+        if sustained_seconds is not None:
+            if matched_timestamps:
+                observed_span_seconds = max((anchor - matched_timestamps[0]).total_seconds(), 0.0)
+            sustained_ok = condition_met and observed_span_seconds >= float(sustained_seconds)
+
+        mw_cfg = config.get("multi_window")
+        mw_ok = True
+        short_count: int | None = None
+        long_count: int | None = None
+        if isinstance(mw_cfg, dict):
+            s_cut = anchor - timedelta(seconds=int(mw_cfg["short_window_seconds"]))
+            l_cut = anchor - timedelta(seconds=int(mw_cfg["long_window_seconds"]))
+            l_qs = LogEvent.objects.filter(
+                organization_id=rule.organization_id,
+                service_id=rule.service_id,
+                environment_id=log_event.environment_id,
+                occurred_at__gte=l_cut,
+                occurred_at__lte=anchor,
+            ).filter(
+                Q(monitoring_module=rule.monitoring_module)
+                | Q(raw_record__monitoring_module=rule.monitoring_module)
+                | Q(raw_record__credential__monitoring_module=rule.monitoring_module)
+            )
+            if config.get("event_type") is not None:
+                l_qs = l_qs.filter(event_type=config["event_type"])
+            if config.get("source") is not None:
+                l_qs = l_qs.filter(source=config["source"])
+            if config.get("severity_in") is not None:
+                l_qs = l_qs.filter(severity__in=config["severity_in"])
+            long_ts = list(l_qs.values_list("occurred_at", "attributes"))
+            if attr_match:
+                long_filtered = [
+                    ts
+                    for ts, attrs_raw in long_ts
+                    if isinstance(attrs_raw, dict)
+                    and all(
+                        k in attrs_raw and _attribute_scalar_equals(attrs_raw.get(k), v)
+                        for k, v in attr_match.items()
+                    )
+                ]
+            else:
+                long_filtered = [ts for ts, _ in long_ts]
+            long_count = len(long_filtered)
+            short_count = sum(1 for ts in long_filtered if ts >= s_cut)
+            mw_ok = (
+                short_count >= int(mw_cfg["short_threshold"])
+                and long_count >= int(mw_cfg["long_threshold"])
+            )
+
+        raw_breach = condition_met and sustained_ok and mw_ok
+        needed_consecutive = int(config.get("consecutive_breaches", 1))
+        matched = raw_breach
+        prior_streak = 0
+        if raw_breach and needed_consecutive > 1:
+            prior_streak = _consecutive_prior_telemetry_breaches(
+                rule=rule,
+                scope_key=scope_key,
+                limit=needed_consecutive - 1,
+            )
+            matched = (prior_streak + 1) >= needed_consecutive
+
         return matched, {
             "rule_type": rule.rule_type,
+            "scope_key": scope_key,
             "matched_count": matched_count,
             "threshold_count": threshold,
             "window_seconds": rule.evaluation_window_seconds,
+            "sustained_seconds": sustained_seconds,
+            "observed_span_seconds": round(observed_span_seconds, 2) if sustained_seconds else None,
+            "multi_window_short_count": short_count,
+            "multi_window_long_count": long_count,
+            "consecutive_breaches": needed_consecutive,
+            "consecutive_streak": (prior_streak + 1) if raw_breach else 0,
+            "condition_met": raw_breach,
         }
 
     if rule.rule_type == AlertRule.RuleType.ERROR_RATE:
         if config.get("event_type") is not None and log_event.event_type != config["event_type"]:
             return False, {
                 "rule_type": rule.rule_type,
+                "scope_key": scope_key,
                 "trigger_event_in_scope": False,
+                "condition_met": False,
             }
         if config.get("source") is not None and log_event.source != config["source"]:
             return False, {
                 "rule_type": rule.rule_type,
+                "scope_key": scope_key,
                 "trigger_event_in_scope": False,
+                "condition_met": False,
             }
 
         qs = base_qs
@@ -1010,26 +1297,115 @@ def _evaluate_rule_condition(
             LogEvent.Severity.CRITICAL,
         ]
         total_count = qs.count()
-        error_count = qs.filter(severity__in=numerator_severities).count()
+        error_qs = qs.filter(severity__in=numerator_severities)
+        error_count = error_qs.count()
         min_events = config["min_events"]
         threshold_percent = float(config["threshold_percent"])
         error_rate_percent = (error_count / total_count) * 100.0 if total_count > 0 else 0.0
-        matched = total_count >= min_events and error_rate_percent >= threshold_percent
+        if total_count < min_events:
+            return False, {
+                "rule_type": rule.rule_type,
+                "scope_key": scope_key,
+                "total_count": total_count,
+                "error_count": error_count,
+                "min_events": min_events,
+                "error_rate_percent": round(error_rate_percent, 4),
+                "threshold_percent": threshold_percent,
+                "window_seconds": rule.evaluation_window_seconds,
+                "insufficient_telemetry": True,
+                "condition_met": False,
+            }
+
+        condition_met = error_rate_percent >= threshold_percent
+        sustained_seconds = config.get("sustained_seconds")
+        sustained_ok = True
+        if sustained_seconds is not None:
+            earliest_err = error_qs.order_by("occurred_at").values_list("occurred_at", flat=True).first()
+            if earliest_err is None:
+                sustained_ok = False
+            else:
+                span = (anchor - earliest_err).total_seconds()
+                sub_cut = anchor - timedelta(seconds=int(sustained_seconds))
+                sub_total = qs.filter(occurred_at__gte=sub_cut).count()
+                sub_err = error_qs.filter(occurred_at__gte=sub_cut).count()
+                sub_rate = (sub_err / sub_total) * 100.0 if sub_total > 0 else 0.0
+                sustained_ok = (
+                    condition_met
+                    and span >= float(sustained_seconds)
+                    and sub_total > 0
+                    and sub_rate >= threshold_percent
+                )
+
+        mw_cfg = config.get("multi_window")
+        mw_ok = True
+        short_rate: float | None = None
+        long_rate: float | None = None
+        if isinstance(mw_cfg, dict):
+            s_cut = anchor - timedelta(seconds=int(mw_cfg["short_window_seconds"]))
+            l_cut = anchor - timedelta(seconds=int(mw_cfg["long_window_seconds"]))
+            l_qs = LogEvent.objects.filter(
+                organization_id=rule.organization_id,
+                service_id=rule.service_id,
+                environment_id=log_event.environment_id,
+                occurred_at__gte=l_cut,
+                occurred_at__lte=anchor,
+            ).filter(
+                Q(monitoring_module=rule.monitoring_module)
+                | Q(raw_record__monitoring_module=rule.monitoring_module)
+                | Q(raw_record__credential__monitoring_module=rule.monitoring_module)
+            )
+            if config.get("event_type") is not None:
+                l_qs = l_qs.filter(event_type=config["event_type"])
+            if config.get("source") is not None:
+                l_qs = l_qs.filter(source=config["source"])
+            l_total = l_qs.count()
+            l_err = l_qs.filter(severity__in=numerator_severities).count()
+            s_qs = l_qs.filter(occurred_at__gte=s_cut)
+            s_total = s_qs.count()
+            s_err = s_qs.filter(severity__in=numerator_severities).count()
+            long_rate = (l_err / l_total) * 100.0 if l_total > 0 else 0.0
+            short_rate = (s_err / s_total) * 100.0 if s_total > 0 else 0.0
+            mw_ok = (
+                s_total > 0
+                and l_total >= min_events
+                and short_rate >= float(mw_cfg["short_threshold"])
+                and long_rate >= float(mw_cfg["long_threshold"])
+            )
+
+        raw_breach = condition_met and sustained_ok and mw_ok
+        needed_consecutive = int(config.get("consecutive_breaches", 1))
+        matched = raw_breach
+        prior_streak = 0
+        if raw_breach and needed_consecutive > 1:
+            prior_streak = _consecutive_prior_telemetry_breaches(
+                rule=rule,
+                scope_key=scope_key,
+                limit=needed_consecutive - 1,
+            )
+            matched = (prior_streak + 1) >= needed_consecutive
+
         return matched, {
             "rule_type": rule.rule_type,
+            "scope_key": scope_key,
             "total_count": total_count,
             "error_count": error_count,
             "min_events": min_events,
             "error_rate_percent": round(error_rate_percent, 4),
             "threshold_percent": threshold_percent,
             "window_seconds": rule.evaluation_window_seconds,
+            "sustained_seconds": sustained_seconds,
+            "multi_window_short_rate": round(short_rate, 4) if short_rate is not None else None,
+            "multi_window_long_rate": round(long_rate, 4) if long_rate is not None else None,
+            "consecutive_breaches": needed_consecutive,
+            "consecutive_streak": (prior_streak + 1) if raw_breach else 0,
+            "condition_met": raw_breach,
         }
 
-    return False, {"rule_type": rule.rule_type, "unsupported": True}
+    return False, {"rule_type": rule.rule_type, "unsupported": True, "condition_met": False}
 
 
 def compute_alert_fingerprint(*, rule: AlertRule, log_event: LogEvent) -> str:
-    """Compute deterministic correlation fingerprint pinned to rule, service, and environment."""
+    """Compute deterministic correlation fingerprint pinned to rule, service, environment, and dimensions."""
     config = rule.condition_config or {}
     basis: dict[str, Any] = {
         "v": 1,
@@ -1043,6 +1419,12 @@ def compute_alert_fingerprint(*, rule: AlertRule, log_event: LogEvent) -> str:
         "source": config.get("source") or "",
         "attribute_match": config.get("attribute_match") or {},
     }
+    dim_values = _extract_correlation_dimension_values(
+        rule=rule,
+        attributes=log_event.attributes if isinstance(log_event.attributes, dict) else {},
+    )
+    if dim_values is not None:
+        basis["dim_values"] = dim_values
     canonical = json.dumps(basis, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -1066,6 +1448,7 @@ def _record_evaluation_idempotent(
     log_event: LogEvent | None = None,
     metric_point: MetricPoint | None = None,
     alert: Alert | None,
+    suppression_rule: Any = None,
     matched: bool,
     outcome: str,
     metric_snapshot: dict[str, Any],
@@ -1079,6 +1462,8 @@ def _record_evaluation_idempotent(
                 log_event=log_event,
                 metric_point=metric_point,
                 alert=alert,
+                suppression_rule=suppression_rule,
+                evaluation_source=AlertRuleEvaluation.EvaluationSource.TELEMETRY,
                 matched=matched,
                 outcome=outcome,
                 metric_snapshot=metric_snapshot,
@@ -1097,14 +1482,48 @@ def _increment_existing_active_alert(
     log_event: LogEvent,
     now: Any,
 ) -> tuple[Alert, str, bool]:
-    """Atomically increment occurrence_count on an active Alert respecting cooldown."""
+    """Atomically increment occurrence_count on an active Alert respecting cooldown and snooze."""
+    new_last_detected = max(active_alert.last_detected_at, log_event.occurred_at)
+    effective_severity = _max_severity(active_alert.severity, rule.severity, log_event.severity)
+
+    if active_alert.status == Alert.Status.SNOOZED:
+        if active_alert.snoozed_until is not None and active_alert.snoozed_until > now:
+            upd_snooze: dict[str, Any] = {
+                "occurrence_count": F("occurrence_count") + 1,
+                "last_detected_at": new_last_detected,
+                "updated_at": now,
+            }
+            if effective_severity != active_alert.severity:
+                upd_snooze["severity"] = effective_severity
+            if log_event.occurred_at >= active_alert.last_detected_at:
+                upd_snooze["last_log_event"] = log_event
+            Alert.objects.filter(pk=active_alert.pk).update(**upd_snooze)
+            active_alert.refresh_from_db()
+            return active_alert, AlertRuleEvaluation.Outcome.SNOOZE_SUPPRESSED, True
+
+        # Snooze expired -> transition back to REOPENED and notify
+        upd_unsnooze: dict[str, Any] = {
+            "status": Alert.Status.REOPENED,
+            "reopened_at": now,
+            "snoozed_until": None,
+            "occurrence_count": F("occurrence_count") + 1,
+            "last_detected_at": new_last_detected,
+            "last_notified_at": now,
+            "updated_at": now,
+        }
+        if effective_severity != active_alert.severity:
+            upd_unsnooze["severity"] = effective_severity
+        if log_event.occurred_at >= active_alert.last_detected_at:
+            upd_unsnooze["last_log_event"] = log_event
+        Alert.objects.filter(pk=active_alert.pk).update(**upd_unsnooze)
+        active_alert.refresh_from_db()
+        return active_alert, AlertRuleEvaluation.Outcome.REOPENED_ALERT, False
+
     in_cooldown = bool(
         rule.cooldown_seconds > 0
         and active_alert.last_notified_at is not None
         and (now - active_alert.last_notified_at) < timedelta(seconds=rule.cooldown_seconds)
     )
-    new_last_detected = max(active_alert.last_detected_at, log_event.occurred_at)
-    effective_severity = _max_severity(active_alert.severity, rule.severity, log_event.severity)
     update_kwargs: dict[str, Any] = {
         "occurrence_count": F("occurrence_count") + 1,
         "last_detected_at": new_last_detected,
@@ -1182,12 +1601,12 @@ def evaluate_alerts_for_log_event(log_event: LogEvent) -> list[AlertRuleEvaluati
     for candidate in candidate_rules:
         with transaction.atomic():
             # Canonical lock order: Organization -> Service -> Environment -> AlertRule -> Alert
-            # Use FOR NO KEY UPDATE so parent FK FOR KEY SHARE checks from concurrent inserts do not deadlock.
             locked_org = Organization.objects.select_for_update(no_key=True).get(pk=organization.pk)
             locked_svc = Service.objects.select_for_update(no_key=True).get(pk=service.pk)
             locked_env = Environment.objects.select_for_update(no_key=True).get(pk=environment.pk)
             rule = (
                 AlertRule.objects.select_for_update(of=("self",), no_key=True)
+                .select_related("owner_team", "assigned_membership")
                 .filter(pk=candidate.pk)
                 .first()
             )
@@ -1213,13 +1632,18 @@ def evaluate_alerts_for_log_event(log_event: LogEvent) -> list[AlertRuleEvaluati
 
             matched, metrics = _evaluate_rule_condition(rule=rule, log_event=log_event)
             if not matched:
+                non_match_outcome = (
+                    AlertRuleEvaluation.Outcome.INSUFFICIENT_TELEMETRY
+                    if metrics.get("insufficient_telemetry")
+                    else AlertRuleEvaluation.Outcome.NOT_MATCHED
+                )
                 ev = _record_evaluation_idempotent(
                     organization=locked_org,
                     rule=rule,
                     log_event=log_event,
                     alert=None,
                     matched=False,
-                    outcome=AlertRuleEvaluation.Outcome.NOT_MATCHED,
+                    outcome=non_match_outcome,
                     metric_snapshot=metrics,
                 )
                 if ev is not None:
@@ -1227,6 +1651,50 @@ def evaluate_alerts_for_log_event(log_event: LogEvent) -> list[AlertRuleEvaluati
                 continue
 
             now = timezone.now()
+            effective_sev = _max_severity(rule.severity, log_event.severity)
+            suppression = find_active_suppression_for_signal(
+                organization=locked_org,
+                service=locked_svc,
+                environment=locked_env,
+                rule=rule,
+                monitoring_module=rule.monitoring_module,
+                severity=effective_sev,
+                now=now,
+            )
+            if suppression is not None:
+                ev = _record_evaluation_idempotent(
+                    organization=locked_org,
+                    rule=rule,
+                    log_event=log_event,
+                    alert=None,
+                    suppression_rule=suppression,
+                    matched=True,
+                    outcome=AlertRuleEvaluation.Outcome.MAINTENANCE_SUPPRESSED,
+                    metric_snapshot={
+                        **metrics,
+                        "suppression_rule_id": str(suppression.id),
+                        "suppression_rule_name": suppression.name,
+                    },
+                )
+                if ev is not None:
+                    evaluations.append(ev)
+                    record_authorization_audit(
+                        organization=locked_org,
+                        actor=None,
+                        action="alert.maintenance_suppressed",
+                        target_type="alert_rule",
+                        target_id=rule.id,
+                        metadata={
+                            "rule_id": str(rule.id),
+                            "service_id": str(locked_svc.id),
+                            "environment_id": str(locked_env.id),
+                            "suppression_rule_id": str(suppression.id),
+                            "log_event_id": str(log_event.id),
+                            "severity": effective_sev,
+                        },
+                    )
+                continue
+
             fingerprint = compute_alert_fingerprint(rule=rule, log_event=log_event)
             active_alert = (
                 Alert.objects.select_for_update(of=("self",), no_key=True)
@@ -1263,10 +1731,23 @@ def evaluate_alerts_for_log_event(log_event: LogEvent) -> list[AlertRuleEvaluati
                         triggered_at=log_event.occurred_at,
                         in_cooldown=in_cooldown,
                     )
+                    audit_act = (
+                        "alert.snooze_suppressed"
+                        if outcome == AlertRuleEvaluation.Outcome.SNOOZE_SUPPRESSED
+                        else (
+                            "alert.snooze_expired_reopened"
+                            if outcome == AlertRuleEvaluation.Outcome.REOPENED_ALERT
+                            else (
+                                "alert.cooldown_suppressed"
+                                if in_cooldown
+                                else "alert.occurrence_updated"
+                            )
+                        )
+                    )
                     record_authorization_audit(
                         organization=locked_org,
                         actor=None,
-                        action="alert.cooldown_suppressed" if in_cooldown else "alert.occurrence_updated",
+                        action=audit_act,
                         target_type="alert",
                         target_id=updated_alert.id,
                         metadata={
@@ -1386,6 +1867,16 @@ def evaluate_alerts_for_log_event(log_event: LogEvent) -> list[AlertRuleEvaluati
                 rule=rule,
                 log_event=log_event,
             )
+            assigned_team, assigned_membership = resolve_rule_initial_routing(
+                rule=rule,
+                service=locked_svc,
+            )
+            group_key = compute_alert_group_key(
+                rule=rule,
+                service=locked_svc,
+                environment=locked_env,
+                attributes=log_event.attributes if isinstance(log_event.attributes, dict) else {},
+            )
             new_alert = Alert(
                 organization=locked_org,
                 service=locked_svc,
@@ -1394,13 +1885,16 @@ def evaluate_alerts_for_log_event(log_event: LogEvent) -> list[AlertRuleEvaluati
                 monitoring_module=rule.monitoring_module,
                 title=title,
                 description=description,
-                severity=_max_severity(rule.severity, log_event.severity),
+                severity=effective_sev,
                 status=Alert.Status.OPEN,
                 first_detected_at=log_event.occurred_at,
                 last_detected_at=log_event.occurred_at,
                 last_notified_at=now,
                 occurrence_count=1,
                 fingerprint=fingerprint,
+                group_key=group_key,
+                assigned_team=assigned_team,
+                assigned_membership=assigned_membership,
                 last_log_event=log_event,
             )
             try:
@@ -1508,6 +2002,13 @@ def compute_metric_alert_fingerprint(*, rule: AlertRule, series: MetricSeries) -
         "operator": config.get("operator") or "",
         "attribute_match": config.get("attribute_match") or {},
     }
+    dim_values = _extract_correlation_dimension_values(
+        rule=rule,
+        attributes=series.attributes if isinstance(series.attributes, dict) else {},
+        resource_attributes=series.resource_attributes if isinstance(series.resource_attributes, dict) else {},
+    )
+    if dim_values is not None:
+        basis["dim_values"] = dim_values
     canonical = json.dumps(basis, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -1545,23 +2046,14 @@ def _compare_gauge_value(value: float, operator: str, threshold: float) -> bool:
     return False
 
 
-def _evaluate_metric_rule_condition(
+def _compute_counter_increase_for_window(
     *,
-    rule: AlertRule,
     series: MetricSeries,
-    latest_point: MetricPoint,
-) -> tuple[bool, dict[str, Any]]:
-    config = rule.condition_config or {}
-    if not _series_matches_rule_filters(config=config, series=series):
-        return False, {"rule_type": rule.rule_type, "series_matched": False}
-
-    anchor = latest_point.timestamp
-    window_start = anchor - timedelta(seconds=rule.evaluation_window_seconds)
-    operator = str(config.get("operator") or "")
-    threshold = float(config["threshold"])
-    min_samples = int(config.get("min_samples", 1))
-
-    window_values = list(
+    window_start: datetime,
+    anchor: datetime,
+) -> tuple[float | None, int, bool]:
+    """Compute counter increase for [window_start, anchor]; returns (increase, count, is_valid)."""
+    pts = list(
         MetricPoint.objects.filter(
             series=series,
             timestamp__gte=window_start,
@@ -1570,12 +2062,107 @@ def _evaluate_metric_rule_condition(
         .order_by("timestamp", "created_at", "id")
         .values_list("value", flat=True)
     )
+    if not pts:
+        return None, 0, True
+    vals: list[float] = []
+    for raw_v in pts:
+        f_v = float(raw_v)
+        if not math.isfinite(f_v) or (series.is_monotonic and f_v < 0.0):
+            return None, len(pts), False
+        vals.append(f_v)
+
+    if series.temporality == MetricSeries.Temporality.DELTA:
+        return float(sum(vals)), len(vals), True
+
+    prior = (
+        MetricPoint.objects.filter(series=series, timestamp__lt=window_start)
+        .order_by("-timestamp", "-created_at", "-id")
+        .values_list("value", flat=True)
+        .first()
+    )
+    increase = 0.0
+    if prior is not None:
+        prev_val = float(prior)
+        if not math.isfinite(prev_val) or (series.is_monotonic and prev_val < 0.0):
+            return None, len(vals), False
+        for cur_val in vals:
+            if series.is_monotonic:
+                increase += (cur_val - prev_val) if cur_val >= prev_val else cur_val
+            else:
+                increase += cur_val - prev_val
+            prev_val = cur_val
+    elif len(vals) >= 2:
+        prev_val = vals[0]
+        for cur_val in vals[1:]:
+            if series.is_monotonic:
+                increase += (cur_val - prev_val) if cur_val >= prev_val else cur_val
+            else:
+                increase += cur_val - prev_val
+            prev_val = cur_val
+    return increase, len(vals), True
+
+
+def _evaluate_metric_rule_condition(
+    *,
+    rule: AlertRule,
+    series: MetricSeries,
+    latest_point: MetricPoint,
+) -> tuple[bool, dict[str, Any]]:
+    config = rule.condition_config or {}
+    scope_key = f"metric:{series.id}"
+    if not _series_matches_rule_filters(config=config, series=series):
+        return False, {"rule_type": rule.rule_type, "scope_key": scope_key, "series_matched": False, "condition_met": False}
+
+    if not math.isfinite(float(latest_point.value)):
+        return False, {
+            "rule_type": rule.rule_type,
+            "scope_key": scope_key,
+            "metric_name": series.name,
+            "insufficient_telemetry": True,
+            "reason": "non_finite_metric_value",
+            "condition_met": False,
+        }
+
+    anchor = latest_point.timestamp
+    window_start = anchor - timedelta(seconds=rule.evaluation_window_seconds)
+    operator = str(config.get("operator") or "")
+    threshold = float(config["threshold"])
+    min_samples = int(config.get("min_samples", 1))
+    consecutive_breaches = int(config.get("consecutive_breaches", 1))
+    sustained_seconds = config.get("sustained_seconds")
+    mw_cfg = config.get("multi_window")
+
+    window_rows = list(
+        MetricPoint.objects.filter(
+            series=series,
+            timestamp__gte=window_start,
+            timestamp__lte=anchor,
+        )
+        .order_by("timestamp", "created_at", "id")
+        .values_list("timestamp", "value")
+    )
 
     if series.metric_type == MetricSeries.MetricType.GAUGE:
-        sample_count = len(window_values)
-        if sample_count < min_samples:
+        sample_count = len(window_rows)
+        valid_rows: list[tuple[datetime, float]] = []
+        for ts, raw_v in window_rows:
+            f_v = float(raw_v)
+            if not math.isfinite(f_v):
+                return False, {
+                    "rule_type": rule.rule_type,
+                    "scope_key": scope_key,
+                    "metric_name": series.name,
+                    "insufficient_telemetry": True,
+                    "reason": "non_finite_metric_sample",
+                    "condition_met": False,
+                }
+            valid_rows.append((ts, f_v))
+
+        required_samples = max(min_samples, consecutive_breaches)
+        if sample_count < required_samples:
             return False, {
                 "rule_type": rule.rule_type,
+                "scope_key": scope_key,
                 "metric_name": series.name,
                 "metric_type": series.metric_type,
                 "operator": operator,
@@ -1583,11 +2170,61 @@ def _evaluate_metric_rule_condition(
                 "min_samples": min_samples,
                 "sample_count": sample_count,
                 "latest_value": latest_point.value,
+                "insufficient_telemetry": True,
+                "condition_met": False,
             }
-        recent_slice = window_values[-min_samples:]
-        matched = all(_compare_gauge_value(float(v), operator, threshold) for v in recent_slice)
+
+        recent_slice = valid_rows[-required_samples:]
+        condition_met = all(_compare_gauge_value(v, operator, threshold) for _, v in recent_slice)
+
+        sustained_ok = True
+        if sustained_seconds is not None:
+            # All samples inside [anchor - sustained_seconds, anchor] must breach and oldest must cover span
+            sust_cut = anchor - timedelta(seconds=int(sustained_seconds))
+            sust_rows = [(ts, v) for ts, v in valid_rows if ts >= sust_cut]
+            span = (anchor - valid_rows[0][0]).total_seconds() if valid_rows else 0.0
+            sustained_ok = (
+                condition_met
+                and span >= float(sustained_seconds)
+                and bool(sust_rows)
+                and all(_compare_gauge_value(v, operator, threshold) for _, v in sust_rows)
+            )
+
+        mw_ok = True
+        if isinstance(mw_cfg, dict):
+            s_cut = anchor - timedelta(seconds=int(mw_cfg["short_window_seconds"]))
+            l_cut = anchor - timedelta(seconds=int(mw_cfg["long_window_seconds"]))
+            l_vals = [
+                float(v)
+                for v in MetricPoint.objects.filter(
+                    series=series,
+                    timestamp__gte=l_cut,
+                    timestamp__lte=anchor,
+                ).values_list("value", flat=True)
+                if math.isfinite(float(v))
+            ]
+            s_vals = [
+                float(v)
+                for v in MetricPoint.objects.filter(
+                    series=series,
+                    timestamp__gte=s_cut,
+                    timestamp__lte=anchor,
+                ).values_list("value", flat=True)
+                if math.isfinite(float(v))
+            ]
+            s_avg = sum(s_vals) / len(s_vals) if s_vals else None
+            l_avg = sum(l_vals) / len(l_vals) if l_vals else None
+            mw_ok = bool(
+                s_avg is not None
+                and l_avg is not None
+                and _compare_gauge_value(s_avg, operator, float(mw_cfg["short_threshold"]))
+                and _compare_gauge_value(l_avg, operator, float(mw_cfg["long_threshold"]))
+            )
+
+        matched = condition_met and sustained_ok and mw_ok
         return matched, {
             "rule_type": rule.rule_type,
+            "scope_key": scope_key,
             "metric_name": series.name,
             "metric_type": series.metric_type,
             "operator": operator,
@@ -1595,13 +2232,20 @@ def _evaluate_metric_rule_condition(
             "min_samples": min_samples,
             "sample_count": sample_count,
             "latest_value": latest_point.value,
+            "sustained_seconds": sustained_seconds,
+            "condition_met": matched,
         }
 
     # Sum / Counter evaluation
-    sample_count = len(window_values)
-    if sample_count < min_samples:
+    increase, sample_count, is_valid = _compute_counter_increase_for_window(
+        series=series,
+        window_start=window_start,
+        anchor=anchor,
+    )
+    if not is_valid or increase is None or sample_count < min_samples:
         return False, {
             "rule_type": rule.rule_type,
+            "scope_key": scope_key,
             "metric_name": series.name,
             "metric_type": series.metric_type,
             "operator": operator,
@@ -1609,46 +2253,56 @@ def _evaluate_metric_rule_condition(
             "min_samples": min_samples,
             "sample_count": sample_count,
             "increase": 0.0,
+            "insufficient_telemetry": True,
+            "condition_met": False,
         }
 
-    if series.temporality == MetricSeries.Temporality.DELTA:
-        increase = float(sum(float(v) for v in window_values))
-    else:
-        prior = (
-            MetricPoint.objects.filter(series=series, timestamp__lt=window_start)
-            .order_by("-timestamp", "-created_at", "-id")
-            .values_list("value", flat=True)
-            .first()
-        )
-        increase = 0.0
-        if prior is not None and window_values:
-            prev_val = float(prior)
-            for cur_raw in window_values:
-                cur_val = float(cur_raw)
-                if series.is_monotonic:
-                    increase += (cur_val - prev_val) if cur_val >= prev_val else cur_val
-                else:
-                    increase += cur_val - prev_val
-                prev_val = cur_val
-        elif len(window_values) >= 2:
-            prev_val = float(window_values[0])
-            for cur_raw in window_values[1:]:
-                cur_val = float(cur_raw)
-                if series.is_monotonic:
-                    increase += (cur_val - prev_val) if cur_val >= prev_val else cur_val
-                else:
-                    increase += cur_val - prev_val
-                prev_val = cur_val
-
-    matched = (
+    condition_met = (
         increase > threshold
         if operator == "increase_gt"
         else increase >= threshold
         if operator == "increase_gte"
         else False
     )
+
+    sustained_ok = True
+    if sustained_seconds is not None and window_rows:
+        span = (anchor - window_rows[0][0]).total_seconds()
+        sustained_ok = condition_met and span >= float(sustained_seconds)
+
+    mw_ok = True
+    if isinstance(mw_cfg, dict):
+        s_inc, s_cnt, s_ok = _compute_counter_increase_for_window(
+            series=series,
+            window_start=anchor - timedelta(seconds=int(mw_cfg["short_window_seconds"])),
+            anchor=anchor,
+        )
+        l_inc, l_cnt, l_ok = _compute_counter_increase_for_window(
+            series=series,
+            window_start=anchor - timedelta(seconds=int(mw_cfg["long_window_seconds"])),
+            anchor=anchor,
+        )
+        if not (s_ok and l_ok and s_inc is not None and l_inc is not None and s_cnt >= 1 and l_cnt >= min_samples):
+            mw_ok = False
+        elif operator == "increase_gt":
+            mw_ok = s_inc > float(mw_cfg["short_threshold"]) and l_inc > float(mw_cfg["long_threshold"])
+        else:
+            mw_ok = s_inc >= float(mw_cfg["short_threshold"]) and l_inc >= float(mw_cfg["long_threshold"])
+
+    raw_breach = condition_met and sustained_ok and mw_ok
+    matched = raw_breach
+    prior_streak = 0
+    if raw_breach and consecutive_breaches > 1:
+        prior_streak = _consecutive_prior_telemetry_breaches(
+            rule=rule,
+            scope_key=scope_key,
+            limit=consecutive_breaches - 1,
+        )
+        matched = (prior_streak + 1) >= consecutive_breaches
+
     return matched, {
         "rule_type": rule.rule_type,
+        "scope_key": scope_key,
         "metric_name": series.name,
         "metric_type": series.metric_type,
         "temporality": series.temporality,
@@ -1658,6 +2312,9 @@ def _evaluate_metric_rule_condition(
         "sample_count": sample_count,
         "increase": round(increase, 6),
         "latest_value": latest_point.value,
+        "consecutive_breaches": consecutive_breaches,
+        "consecutive_streak": (prior_streak + 1) if raw_breach else 0,
+        "condition_met": raw_breach,
     }
 
 
@@ -1687,12 +2344,41 @@ def _increment_existing_active_metric_alert(
     latest_point: MetricPoint,
     now: Any,
 ) -> tuple[Alert, str, bool]:
+    new_last_detected = max(active_alert.last_detected_at, latest_point.timestamp)
+
+    if active_alert.status == Alert.Status.SNOOZED:
+        if active_alert.snoozed_until is not None and active_alert.snoozed_until > now:
+            upd_snooze: dict[str, Any] = {
+                "occurrence_count": F("occurrence_count") + 1,
+                "last_detected_at": new_last_detected,
+                "updated_at": now,
+            }
+            if latest_point.timestamp >= active_alert.last_detected_at:
+                upd_snooze["last_metric_point"] = latest_point
+            Alert.objects.filter(pk=active_alert.pk).update(**upd_snooze)
+            active_alert.refresh_from_db()
+            return active_alert, AlertRuleEvaluation.Outcome.SNOOZE_SUPPRESSED, True
+
+        upd_unsnooze: dict[str, Any] = {
+            "status": Alert.Status.REOPENED,
+            "reopened_at": now,
+            "snoozed_until": None,
+            "occurrence_count": F("occurrence_count") + 1,
+            "last_detected_at": new_last_detected,
+            "last_notified_at": now,
+            "updated_at": now,
+        }
+        if latest_point.timestamp >= active_alert.last_detected_at:
+            upd_unsnooze["last_metric_point"] = latest_point
+        Alert.objects.filter(pk=active_alert.pk).update(**upd_unsnooze)
+        active_alert.refresh_from_db()
+        return active_alert, AlertRuleEvaluation.Outcome.REOPENED_ALERT, False
+
     in_cooldown = bool(
         rule.cooldown_seconds > 0
         and active_alert.last_notified_at is not None
         and (now - active_alert.last_notified_at) < timedelta(seconds=rule.cooldown_seconds)
     )
-    new_last_detected = max(active_alert.last_detected_at, latest_point.timestamp)
     update_kwargs: dict[str, Any] = {
         "occurrence_count": F("occurrence_count") + 1,
         "last_detected_at": new_last_detected,
@@ -1748,12 +2434,15 @@ def evaluate_alerts_for_metric_series(
     evaluations: list[AlertRuleEvaluation] = []
     for candidate in candidate_rules:
         with transaction.atomic():
-            # Canonical lock order: Organization -> Service -> Environment -> AlertRule -> Alert
-            # Use FOR NO KEY UPDATE so parent FK FOR KEY SHARE checks from concurrent inserts do not deadlock.
             locked_org = Organization.objects.select_for_update(no_key=True).get(pk=organization.pk)
             locked_svc = Service.objects.select_for_update(no_key=True).get(pk=service.pk)
             locked_env = Environment.objects.select_for_update(no_key=True).get(pk=environment.pk)
-            rule = AlertRule.objects.select_for_update(of=("self",), no_key=True).filter(pk=candidate.pk).first()
+            rule = (
+                AlertRule.objects.select_for_update(of=("self",), no_key=True)
+                .select_related("owner_team", "assigned_membership")
+                .filter(pk=candidate.pk)
+                .first()
+            )
             if rule is None:
                 continue
             if (
@@ -1781,13 +2470,18 @@ def evaluate_alerts_for_metric_series(
                 latest_point=latest_point,
             )
             if not matched:
+                non_match_outcome = (
+                    AlertRuleEvaluation.Outcome.INSUFFICIENT_TELEMETRY
+                    if metrics.get("insufficient_telemetry")
+                    else AlertRuleEvaluation.Outcome.NOT_MATCHED
+                )
                 ev = _record_evaluation_idempotent(
                     organization=locked_org,
                     rule=rule,
                     metric_point=latest_point,
                     alert=None,
                     matched=False,
-                    outcome=AlertRuleEvaluation.Outcome.NOT_MATCHED,
+                    outcome=non_match_outcome,
                     metric_snapshot=metrics,
                 )
                 if ev is not None:
@@ -1795,6 +2489,49 @@ def evaluate_alerts_for_metric_series(
                 continue
 
             now = timezone.now()
+            suppression = find_active_suppression_for_signal(
+                organization=locked_org,
+                service=locked_svc,
+                environment=locked_env,
+                rule=rule,
+                monitoring_module=rule.monitoring_module,
+                severity=rule.severity,
+                now=now,
+            )
+            if suppression is not None:
+                ev = _record_evaluation_idempotent(
+                    organization=locked_org,
+                    rule=rule,
+                    metric_point=latest_point,
+                    alert=None,
+                    suppression_rule=suppression,
+                    matched=True,
+                    outcome=AlertRuleEvaluation.Outcome.MAINTENANCE_SUPPRESSED,
+                    metric_snapshot={
+                        **metrics,
+                        "suppression_rule_id": str(suppression.id),
+                        "suppression_rule_name": suppression.name,
+                    },
+                )
+                if ev is not None:
+                    evaluations.append(ev)
+                    record_authorization_audit(
+                        organization=locked_org,
+                        actor=None,
+                        action="alert.maintenance_suppressed",
+                        target_type="alert_rule",
+                        target_id=rule.id,
+                        metadata={
+                            "rule_id": str(rule.id),
+                            "service_id": str(locked_svc.id),
+                            "environment_id": str(locked_env.id),
+                            "suppression_rule_id": str(suppression.id),
+                            "metric_point_id": str(latest_point.id),
+                            "severity": rule.severity,
+                        },
+                    )
+                continue
+
             fingerprint = compute_metric_alert_fingerprint(rule=rule, series=series)
             active_alert = (
                 Alert.objects.select_for_update(of=("self",), no_key=True)
@@ -1830,10 +2567,23 @@ def evaluate_alerts_for_metric_series(
                         triggered_at=latest_point.timestamp,
                         in_cooldown=in_cooldown,
                     )
+                    audit_act = (
+                        "alert.snooze_suppressed"
+                        if outcome == AlertRuleEvaluation.Outcome.SNOOZE_SUPPRESSED
+                        else (
+                            "alert.snooze_expired_reopened"
+                            if outcome == AlertRuleEvaluation.Outcome.REOPENED_ALERT
+                            else (
+                                "alert.cooldown_suppressed"
+                                if in_cooldown
+                                else "alert.occurrence_updated"
+                            )
+                        )
+                    )
                     record_authorization_audit(
                         organization=locked_org,
                         actor=None,
-                        action="alert.cooldown_suppressed" if in_cooldown else "alert.occurrence_updated",
+                        action=audit_act,
                         target_type="alert",
                         target_id=updated_alert.id,
                         metadata={
@@ -1948,6 +2698,17 @@ def evaluate_alerts_for_metric_series(
                 series=series,
                 latest_point=latest_point,
             )
+            assigned_team, assigned_membership = resolve_rule_initial_routing(
+                rule=rule,
+                service=locked_svc,
+            )
+            group_key = compute_alert_group_key(
+                rule=rule,
+                service=locked_svc,
+                environment=locked_env,
+                attributes=series.attributes if isinstance(series.attributes, dict) else {},
+                resource_attributes=series.resource_attributes if isinstance(series.resource_attributes, dict) else {},
+            )
             new_alert = Alert(
                 organization=locked_org,
                 service=locked_svc,
@@ -1963,6 +2724,9 @@ def evaluate_alerts_for_metric_series(
                 last_notified_at=now,
                 occurrence_count=1,
                 fingerprint=fingerprint,
+                group_key=group_key,
+                assigned_team=assigned_team,
+                assigned_membership=assigned_membership,
                 last_metric_point=latest_point,
             )
             try:
@@ -2066,6 +2830,8 @@ def list_alerts(
     service_id: uuid.UUID | None = None,
     environment_id: uuid.UUID | None = None,
     rule_id: uuid.UUID | None = None,
+    assigned_team_id: uuid.UUID | None = None,
+    group_key: str | None = None,
     monitoring_module: str | None = None,
     status_filter: str | None = None,
     severity: str | None = None,
@@ -2108,6 +2874,9 @@ def list_alerts(
             "service",
             "environment",
             "rule",
+            "assigned_team",
+            "assigned_membership__user",
+            "snoozed_by",
             "last_log_event",
             "last_metric_point__series",
         )
@@ -2127,6 +2896,13 @@ def list_alerts(
         if rule_obj is None:
             raise Http404("Alert rule not found.")
         qs = qs.filter(rule=rule_obj)
+    if assigned_team_id is not None:
+        team_obj = Team.objects.filter(organization=organization, pk=assigned_team_id).first()
+        if team_obj is None:
+            raise Http404("Team not found.")
+        qs = qs.filter(assigned_team=team_obj)
+    if group_key is not None and group_key.strip():
+        qs = qs.filter(group_key=group_key.strip())
     if monitoring_module:
         try:
             normalized_mod = normalize_canonical_module_code(monitoring_module)
@@ -2191,6 +2967,9 @@ def get_alert(
             "service",
             "environment",
             "rule",
+            "assigned_team",
+            "assigned_membership__user",
+            "snoozed_by",
             "last_log_event",
             "last_metric_point__series",
         )
@@ -2232,7 +3011,16 @@ def _transition_alert_status(
             Organization.objects.select_for_update(no_key=True).get(pk=organization.pk)
             alert = (
                 Alert.objects.select_for_update(of=("self",), no_key=True)
-                .select_related("service", "environment", "rule")
+                .select_related(
+                    "service",
+                    "environment",
+                    "rule",
+                    "assigned_team",
+                    "assigned_membership__user",
+                    "snoozed_by",
+                    "last_log_event",
+                    "last_metric_point__series",
+                )
                 .filter(organization=organization, pk=alert_id)
                 .first()
             )
@@ -2269,15 +3057,17 @@ def _transition_alert_status(
                 alert.acknowledged_at = now
                 alert.acknowledged_by = actor
                 alert.acknowledged_by_membership = actor_membership
+                alert.snoozed_until = None
                 update_fields.extend(
-                    ["acknowledged_at", "acknowledged_by", "acknowledged_by_membership"]
+                    ["acknowledged_at", "acknowledged_by", "acknowledged_by_membership", "snoozed_until"]
                 )
             elif target_status == Alert.Status.RESOLVED:
                 alert.resolved_at = now
                 alert.resolved_by = actor
                 alert.resolved_by_membership = actor_membership
+                alert.snoozed_until = None
                 update_fields.extend(
-                    ["resolved_at", "resolved_by", "resolved_by_membership"]
+                    ["resolved_at", "resolved_by", "resolved_by_membership", "snoozed_until"]
                 )
             elif target_status == Alert.Status.REOPENED:
                 if alert.service.is_archived:
@@ -2293,8 +3083,9 @@ def _transition_alert_status(
                 alert.reopened_at = now
                 alert.reopened_by = actor
                 alert.reopened_by_membership = actor_membership
+                alert.snoozed_until = None
                 update_fields.extend(
-                    ["reopened_at", "reopened_by", "reopened_by_membership"]
+                    ["reopened_at", "reopened_by", "reopened_by_membership", "snoozed_until"]
                 )
 
             try:
@@ -2319,6 +3110,11 @@ def _transition_alert_status(
                     "actor_membership_id": str(actor_membership.id),
                 },
             )
+            prefetch_related_objects(
+                [alert],
+                "incident_links__incident__service",
+                "incident_links__incident__environment",
+            )
             return alert
     except PermissionDenied as exc:
         _record_denied_if_active_member(
@@ -2342,7 +3138,7 @@ def acknowledge_alert(
     correlation_id: str = "",
     resource_access_policy: ResourceAccessPolicy | None = None,
 ) -> Alert:
-    """Acknowledge an OPEN or REOPENED alert."""
+    """Acknowledge an OPEN, SNOOZED, or REOPENED alert."""
     return _transition_alert_status(
         organization=organization,
         actor=actor,
@@ -2363,7 +3159,7 @@ def resolve_alert(
     correlation_id: str = "",
     resource_access_policy: ResourceAccessPolicy | None = None,
 ) -> Alert:
-    """Resolve an OPEN, REOPENED, or ACKNOWLEDGED alert."""
+    """Resolve an OPEN, REOPENED, ACKNOWLEDGED, or SNOOZED alert."""
     return _transition_alert_status(
         organization=organization,
         actor=actor,
@@ -2384,7 +3180,7 @@ def reopen_alert(
     correlation_id: str = "",
     resource_access_policy: ResourceAccessPolicy | None = None,
 ) -> Alert:
-    """Explicitly reopen a RESOLVED alert."""
+    """Explicitly reopen a RESOLVED or SNOOZED alert."""
     return _transition_alert_status(
         organization=organization,
         actor=actor,
@@ -2395,3 +3191,470 @@ def reopen_alert(
         correlation_id=correlation_id,
         resource_access_policy=resource_access_policy,
     )
+
+
+def snooze_alert(
+    *,
+    organization: Organization,
+    actor: User,
+    alert_id: uuid.UUID,
+    duration_minutes: int = 60,
+    snoozed_until: datetime | None = None,
+    reason: str = "",
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> Alert:
+    """Temporarily snooze an active Alert without dropping recurring event evidence."""
+    try:
+        with transaction.atomic():
+            Organization.objects.select_for_update(no_key=True).get(pk=organization.pk)
+            alert = (
+                Alert.objects.select_for_update(of=("self",), no_key=True)
+                .select_related(
+                    "service",
+                    "environment",
+                    "rule",
+                    "assigned_team",
+                    "assigned_membership__user",
+                    "snoozed_by",
+                    "last_log_event",
+                    "last_metric_point__series",
+                )
+                .filter(organization=organization, pk=alert_id)
+                .first()
+            )
+            if alert is None:
+                raise Http404("Alert not found.")
+
+            actor_membership = require_permission(
+                actor,
+                "alerts.manage",
+                organization,
+                resource=alert.service,
+                environment=alert.environment,
+                require_operational=True,
+                resource_access_policy=resource_access_policy,
+            )
+
+            allowed_next = ALLOWED_ALERT_TRANSITIONS.get(alert.status, frozenset())
+            if Alert.Status.SNOOZED not in allowed_next:
+                raise ValidationError(
+                    {"status": [f"Cannot snooze alert in '{alert.status}' status."]},
+                    code="invalid_alert_transition",
+                )
+
+            now = timezone.now()
+            if snoozed_until is not None:
+                target_until = snoozed_until
+            else:
+                if isinstance(duration_minutes, bool) or not isinstance(duration_minutes, int) or duration_minutes < 1 or duration_minutes > 43200:
+                    raise ValidationError(
+                        {"duration_minutes": ["duration_minutes must be between 1 and 43200."]}
+                    )
+                target_until = now + timedelta(minutes=duration_minutes)
+
+            if target_until <= now:
+                raise ValidationError(
+                    {"snoozed_until": ["snoozed_until must be in the future."]}
+                )
+            if (target_until - now) > timedelta(days=30):
+                raise ValidationError(
+                    {"snoozed_until": ["Alerts cannot be snoozed for more than 30 days."]}
+                )
+
+            previous_status = alert.status
+            alert.status = Alert.Status.SNOOZED
+            alert.snoozed_until = target_until
+            alert.snoozed_at = now
+            alert.snoozed_by = actor
+            alert.snoozed_by_membership = actor_membership
+            alert.snooze_reason = (reason or "").strip()[:500]
+            try:
+                alert.full_clean()
+            except DjangoValidationError as exc:
+                _raise_drf_validation(exc)
+            alert.save(
+                update_fields=[
+                    "status",
+                    "snoozed_until",
+                    "snoozed_at",
+                    "snoozed_by",
+                    "snoozed_by_membership",
+                    "snooze_reason",
+                    "updated_at",
+                ]
+            )
+            record_authorization_audit(
+                organization=organization,
+                actor=actor,
+                action="alert.snoozed",
+                target_type="alert",
+                target_id=alert.id,
+                correlation_id=correlation_id,
+                metadata={
+                    "previous_status": previous_status,
+                    "snoozed_until": target_until.isoformat(),
+                    "reason": alert.snooze_reason,
+                    "service_id": str(alert.service_id),
+                    "environment_id": str(alert.environment_id) if alert.environment_id else None,
+                    "actor_membership_id": str(actor_membership.id),
+                },
+            )
+            prefetch_related_objects(
+                [alert],
+                "incident_links__incident__service",
+                "incident_links__incident__environment",
+            )
+            return alert
+    except PermissionDenied as exc:
+        _record_denied_if_active_member(
+            organization=organization,
+            actor=actor,
+            action="alert.snooze_denied",
+            target_type="alert",
+            target_id=alert_id,
+            correlation_id=correlation_id,
+            exc=exc,
+        )
+        raise
+
+
+def unsnooze_alert(
+    *,
+    organization: Organization,
+    actor: User,
+    alert_id: uuid.UUID,
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> Alert:
+    """Manually unsnooze a SNOOZED alert back to REOPENED."""
+    return _transition_alert_status(
+        organization=organization,
+        actor=actor,
+        alert_id=alert_id,
+        target_status=Alert.Status.REOPENED,
+        audit_action="alert.unsnoozed",
+        denied_action="alert.unsnooze_denied",
+        correlation_id=correlation_id,
+        resource_access_policy=resource_access_policy,
+    )
+
+
+def assign_alert(
+    *,
+    organization: Organization,
+    actor: User,
+    alert_id: uuid.UUID,
+    team_id: uuid.UUID | None = None,
+    membership_id: uuid.UUID | None = None,
+    clear_team: bool = False,
+    clear_membership: bool = False,
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> Alert:
+    """Assign an Alert to a validated same-organization Team and/or active verified Member."""
+    try:
+        with transaction.atomic():
+            Organization.objects.select_for_update(no_key=True).get(pk=organization.pk)
+            alert = (
+                Alert.objects.select_for_update(of=("self",), no_key=True)
+                .select_related(
+                    "service",
+                    "environment",
+                    "rule",
+                    "assigned_team",
+                    "assigned_membership__user",
+                    "snoozed_by",
+                    "last_log_event",
+                    "last_metric_point__series",
+                )
+                .filter(organization=organization, pk=alert_id)
+                .first()
+            )
+            if alert is None:
+                raise Http404("Alert not found.")
+
+            actor_membership = require_permission(
+                actor,
+                "alerts.manage",
+                organization,
+                resource=alert.service,
+                environment=alert.environment,
+                require_operational=True,
+                resource_access_policy=resource_access_policy,
+            )
+
+            update_fields: list[str] = ["updated_at"]
+            if clear_team:
+                alert.assigned_team = None
+                update_fields.append("assigned_team")
+            elif team_id is not None:
+                team = Team.objects.filter(organization=organization, pk=team_id).first()
+                if team is None:
+                    raise Http404("Team not found.")
+                alert.assigned_team = team
+                update_fields.append("assigned_team")
+
+            if clear_membership:
+                alert.assigned_membership = None
+                update_fields.append("assigned_membership")
+            elif membership_id is not None:
+                target_mem = (
+                    OrganizationMembership.objects.select_related("user")
+                    .filter(
+                        organization=organization,
+                        pk=membership_id,
+                        status=OrganizationMembership.Status.ACTIVE,
+                    )
+                    .first()
+                )
+                if target_mem is None:
+                    raise ValidationError(
+                        {"membership_id": ["Assignee must be an active member of this organization."]}
+                    )
+                if not target_mem.user.is_eligible_account or not target_mem.user.is_email_verified:
+                    raise ValidationError(
+                        {"membership_id": ["Assignee account must be active and verified."]}
+                    )
+                if not has_permission(
+                    target_mem.user,
+                    "alerts.view",
+                    organization,
+                    resource=alert.service,
+                    environment=alert.environment,
+                    resource_access_policy=resource_access_policy,
+                ):
+                    raise ValidationError(
+                        {"membership_id": ["Assignee does not hold alerts.view permission on this scope."]}
+                    )
+                alert.assigned_membership = target_mem
+                update_fields.append("assigned_membership")
+
+            try:
+                alert.full_clean()
+            except DjangoValidationError as exc:
+                _raise_drf_validation(exc)
+            alert.save(update_fields=update_fields)
+
+            record_authorization_audit(
+                organization=organization,
+                actor=actor,
+                action="alert.assigned",
+                target_type="alert",
+                target_id=alert.id,
+                correlation_id=correlation_id,
+                metadata={
+                    "assigned_team_id": str(alert.assigned_team_id) if alert.assigned_team_id else None,
+                    "assigned_membership_id": str(alert.assigned_membership_id) if alert.assigned_membership_id else None,
+                    "actor_membership_id": str(actor_membership.id),
+                },
+            )
+            prefetch_related_objects(
+                [alert],
+                "incident_links__incident__service",
+                "incident_links__incident__environment",
+            )
+            return alert
+    except PermissionDenied as exc:
+        _record_denied_if_active_member(
+            organization=organization,
+            actor=actor,
+            action="alert.assign_denied",
+            target_type="alert",
+            target_id=alert_id,
+            correlation_id=correlation_id,
+            exc=exc,
+        )
+        raise
+
+
+def escalate_alert(
+    *,
+    organization: Organization,
+    actor: User,
+    alert_id: uuid.UUID,
+    reason: str = "",
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> Alert:
+    """Manually escalate an active Alert to the next escalation level and configured escalation target."""
+    try:
+        with transaction.atomic():
+            Organization.objects.select_for_update(no_key=True).get(pk=organization.pk)
+            alert = (
+                Alert.objects.select_for_update(of=("self",), no_key=True)
+                .select_related(
+                    "service",
+                    "environment",
+                    "rule",
+                    "assigned_team",
+                    "assigned_membership__user",
+                    "snoozed_by",
+                    "last_log_event",
+                    "last_metric_point__series",
+                )
+                .filter(organization=organization, pk=alert_id)
+                .first()
+            )
+            if alert is None:
+                raise Http404("Alert not found.")
+
+            actor_membership = require_permission(
+                actor,
+                "alerts.manage",
+                organization,
+                resource=alert.service,
+                environment=alert.environment,
+                require_operational=True,
+                resource_access_policy=resource_access_policy,
+            )
+
+            if alert.status == Alert.Status.RESOLVED:
+                raise ValidationError(
+                    {"status": ["Resolved alerts cannot be escalated."]}
+                )
+
+            routing_cfg = (
+                alert.rule.routing_config
+                if isinstance(alert.rule.routing_config, dict)
+                else {}
+            )
+            max_level = int(routing_cfg.get("max_escalation_level", 5))
+            if alert.escalation_level >= max_level:
+                raise ValidationError(
+                    {"escalation_level": [f"Alert is already at maximum escalation level ({max_level})."]}
+                )
+
+            now = timezone.now()
+            previous_level = alert.escalation_level
+            alert.escalation_level = min(alert.escalation_level + 1, max_level)
+            alert.last_escalated_at = now
+            update_fields = ["escalation_level", "last_escalated_at", "updated_at"]
+
+            esc_team_id = routing_cfg.get("escalation_team_id")
+            if esc_team_id:
+                esc_team = Team.objects.filter(organization=organization, pk=esc_team_id).first()
+                if esc_team is not None:
+                    alert.assigned_team = esc_team
+                    update_fields.append("assigned_team")
+            esc_mem_id = routing_cfg.get("escalation_membership_id")
+            if esc_mem_id:
+                esc_mem = (
+                    OrganizationMembership.objects.select_related("user")
+                    .filter(
+                        organization=organization,
+                        pk=esc_mem_id,
+                        status=OrganizationMembership.Status.ACTIVE,
+                    )
+                    .first()
+                )
+                if esc_mem is not None and has_permission(
+                    esc_mem.user,
+                    "alerts.view",
+                    organization,
+                    resource=alert.service,
+                    environment=alert.environment,
+                    resource_access_policy=resource_access_policy,
+                ):
+                    alert.assigned_membership = esc_mem
+                    update_fields.append("assigned_membership")
+
+            alert.save(update_fields=update_fields)
+            record_authorization_audit(
+                organization=organization,
+                actor=actor,
+                action="alert.escalated",
+                target_type="alert",
+                target_id=alert.id,
+                correlation_id=correlation_id,
+                metadata={
+                    "previous_level": previous_level,
+                    "new_level": alert.escalation_level,
+                    "reason": (reason or "").strip()[:300],
+                    "assigned_team_id": str(alert.assigned_team_id) if alert.assigned_team_id else None,
+                    "actor_membership_id": str(actor_membership.id),
+                },
+            )
+            prefetch_related_objects(
+                [alert],
+                "incident_links__incident__service",
+                "incident_links__incident__environment",
+            )
+            return alert
+    except PermissionDenied as exc:
+        _record_denied_if_active_member(
+            organization=organization,
+            actor=actor,
+            action="alert.escalate_denied",
+            target_type="alert",
+            target_id=alert_id,
+            correlation_id=correlation_id,
+            exc=exc,
+        )
+        raise
+
+
+def list_alert_groups(
+    *,
+    organization: Organization,
+    actor: User,
+    group_by: str = "service",
+    service_id: uuid.UUID | None = None,
+    environment_id: uuid.UUID | None = None,
+    rule_id: uuid.UUID | None = None,
+    monitoring_module: str | None = None,
+    status_filter: str | None = None,
+    severity: str | None = None,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> list[dict[str, Any]]:
+    """List RBAC-filtered alert groups without leaking hidden alerts, services, or incidents."""
+    visible_alerts = list_alerts(
+        organization=organization,
+        actor=actor,
+        service_id=service_id,
+        environment_id=environment_id,
+        rule_id=rule_id,
+        monitoring_module=monitoring_module,
+        status_filter=status_filter,
+        severity=severity,
+        resource_access_policy=resource_access_policy,
+    )
+    return build_alert_groups(
+        organization=organization,
+        actor=actor,
+        visible_alerts=visible_alerts,
+        group_by=group_by,
+        resource_access_policy=resource_access_policy,
+    )
+
+
+__all__ = [
+    "ALLOWED_ALERT_TRANSITIONS",
+    "acknowledge_alert",
+    "archive_alert_rule",
+    "assert_can_manage_alert_rule",
+    "assert_can_modify_alert_rule",
+    "assign_alert",
+    "compute_alert_fingerprint",
+    "compute_metric_alert_fingerprint",
+    "create_alert_rule",
+    "create_suppression_rule",
+    "escalate_alert",
+    "evaluate_alerts_for_log_event",
+    "evaluate_alerts_for_metric_series",
+    "evaluate_organization_alert_rules",
+    "get_alert",
+    "get_alert_rule",
+    "list_alert_evaluations",
+    "list_alert_groups",
+    "list_alert_rules",
+    "list_alerts",
+    "list_suppression_rules",
+    "reopen_alert",
+    "resolve_alert",
+    "revoke_suppression_rule",
+    "set_alert_rule_enabled",
+    "snooze_alert",
+    "unsnooze_alert",
+    "update_alert_rule",
+]

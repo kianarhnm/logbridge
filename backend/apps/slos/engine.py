@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import math
+import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from django.db.models import OuterRef, Subquery
 from django.utils import timezone
 
 from apps.services.models import Environment, Service
@@ -53,16 +55,22 @@ def _latency_to_ms(value: float, unit: str) -> float | None:
     return float(value)
 
 
+def _valid_non_negative_float(raw: Any) -> float | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return val
+
+
 def _extract_numeric_attr(attributes: dict[str, Any] | None, key: str) -> float | None:
     if not isinstance(attributes, dict) or key not in attributes:
         return None
-    raw = attributes[key]
-    if isinstance(raw, bool):
-        return None
-    if isinstance(raw, int | float):
-        val = float(raw)
-        return val if math.isfinite(val) and val >= 0.0 else None
-    return None
+    return _valid_non_negative_float(attributes[key])
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,12 +107,13 @@ def _compute_counter_contributions(
     window_points: list[MetricPoint],
     prior_point: MetricPoint | None,
     window_start: datetime,
-) -> list[tuple[datetime, float]]:
-    """Convert raw MetricPoints for one MetricSeries into non-negative delta contributions."""
+) -> tuple[list[tuple[datetime, float]], int]:
+    """Convert raw MetricPoints for one MetricSeries into non-negative finite delta contributions."""
     if not window_points:
-        return []
+        return [], 0
 
     contributions: list[tuple[datetime, float]] = []
+    skipped_invalid = 0
     is_cumulative = (
         series.temporality == MetricSeries.Temporality.CUMULATIVE
         or (
@@ -115,25 +124,36 @@ def _compute_counter_contributions(
 
     if series.metric_type == MetricSeries.MetricType.GAUGE or not is_cumulative:
         for pt in window_points:
-            contributions.append((ensure_utc_aware(pt.timestamp), max(0.0, float(pt.value))))
-        return contributions
+            val = _valid_non_negative_float(pt.value)
+            if val is None:
+                skipped_invalid += 1
+                continue
+            contributions.append((ensure_utc_aware(pt.timestamp), val))
+        return contributions, skipped_invalid
 
-    prev_val: float | None = float(prior_point.value) if prior_point is not None else None
-    for idx, pt in enumerate(window_points):
-        val = float(pt.value)
+    prev_val: float | None = (
+        _valid_non_negative_float(prior_point.value) if prior_point is not None else None
+    )
+    first_valid_seen = False
+    for pt in window_points:
+        val = _valid_non_negative_float(pt.value)
+        if val is None:
+            skipped_invalid += 1
+            continue
         ts = ensure_utc_aware(pt.timestamp)
-        if idx == 0 and prev_val is None:
-            # First observed point in a newly started series inside the window.
-            delta = max(0.0, val)
+        if not first_valid_seen and prev_val is None:
+            # First observed valid point in a newly started series inside the window.
+            delta = val
         elif prev_val is not None and val >= prev_val:
             delta = val - prev_val
         else:
             # Monotonic counter reset detected for this series.
-            delta = max(0.0, val)
+            delta = val
+        first_valid_seen = True
         prev_val = val
         if delta > 0.0:
             contributions.append((ts, delta))
-    return contributions
+    return contributions, skipped_invalid
 
 
 def _query_metric_contributions(
@@ -143,7 +163,7 @@ def _query_metric_contributions(
     window_start: datetime,
     window_end: datetime,
     attribute_match: dict[str, Any] | None,
-) -> tuple[list[tuple[datetime, float]], list[MetricSeries]]:
+) -> tuple[list[tuple[datetime, float]], list[MetricSeries], int, int]:
     series_qs = MetricSeries.objects.filter(
         organization=slo.organization,
         service=slo.service,
@@ -156,31 +176,66 @@ def _query_metric_contributions(
         s for s in series_qs if _attributes_match(s.attributes, attribute_match)
     ]
     if not matching_series:
-        return [], []
+        return [], [], 0, 0
 
-    all_contribs: list[tuple[datetime, float]] = []
-    for series in matching_series:
-        window_points = list(
-            MetricPoint.objects.filter(
-                series=series,
-                timestamp__gte=window_start,
-                timestamp__lte=window_end,
-            ).order_by("timestamp", "created_at")
+    series_ids = [s.id for s in matching_series]
+    points_by_series: dict[uuid.UUID, list[MetricPoint]] = defaultdict(list)
+    raw_point_count = 0
+    for pt in (
+        MetricPoint.objects.filter(
+            series_id__in=series_ids,
+            timestamp__gte=window_start,
+            timestamp__lte=window_end,
         )
-        prior_point = (
-            MetricPoint.objects.filter(series=series, timestamp__lt=window_start)
-            .order_by("-timestamp", "-created_at")
-            .first()
-        )
-        all_contribs.extend(
-            _compute_counter_contributions(
-                series=series,
-                window_points=window_points,
-                prior_point=prior_point,
-                window_start=window_start,
+        .order_by("series_id", "timestamp", "created_at", "id")
+    ):
+        points_by_series[pt.series_id].append(pt)
+        raw_point_count += 1
+
+    cumulative_ids = [
+        s.id
+        for s in matching_series
+        if s.metric_type != MetricSeries.MetricType.GAUGE
+        and (
+            s.temporality == MetricSeries.Temporality.CUMULATIVE
+            or (
+                s.temporality == MetricSeries.Temporality.UNSPECIFIED
+                and s.is_monotonic
             )
         )
-    return all_contribs, matching_series
+    ]
+    prior_by_series: dict[uuid.UUID, MetricPoint] = {}
+    if cumulative_ids:
+        latest_prior_subq = Subquery(
+            MetricPoint.objects.filter(
+                series_id=OuterRef("pk"),
+                timestamp__lt=window_start,
+            )
+            .order_by("-timestamp", "-created_at", "-id")
+            .values("id")[:1]
+        )
+        prior_pt_ids = list(
+            MetricSeries.objects.filter(pk__in=cumulative_ids)
+            .annotate(prior_pt_id=latest_prior_subq)
+            .values_list("prior_pt_id", flat=True)
+        )
+        valid_prior_ids = [pid for pid in prior_pt_ids if pid is not None]
+        if valid_prior_ids:
+            for pt in MetricPoint.objects.filter(pk__in=valid_prior_ids):
+                prior_by_series[pt.series_id] = pt
+
+    all_contribs: list[tuple[datetime, float]] = []
+    skipped_invalid = 0
+    for series in matching_series:
+        contribs, skipped = _compute_counter_contributions(
+            series=series,
+            window_points=points_by_series.get(series.id, []),
+            prior_point=prior_by_series.get(series.id),
+            window_start=window_start,
+        )
+        all_contribs.extend(contribs)
+        skipped_invalid += skipped
+    return all_contribs, matching_series, raw_point_count, skipped_invalid
 
 
 def _compute_window_coverage(
@@ -214,7 +269,9 @@ def _build_daily_series(
 ) -> list[dict[str, Any]]:
     allowed_budget = slo.allowed_error_budget_pct
     series: list[dict[str, Any]] = []
-    cursor_date = window_end.date() - timedelta(days=slo.window_days - 1)
+    start_date = window_start.date()
+    rolling_start = window_end.date() - timedelta(days=slo.window_days - 1)
+    cursor_date = start_date if start_date.isoformat() in day_total else rolling_start
     end_date = window_end.date()
     while cursor_date <= end_date:
         key = cursor_date.isoformat()
@@ -224,12 +281,11 @@ def _build_daily_series(
         if total_cnt > 0:
             good_cnt = min(good_cnt, total_cnt)
             bad_cnt = max(0, total_cnt - good_cnt)
+            failure_pct = (bad_cnt / total_cnt) * 100.0
             if slo.sli_type == ServiceLevelObjective.SLIType.ERROR_RATE:
-                sli_val = round((bad_cnt / total_cnt) * 100.0, 4)
-                failure_pct = sli_val
+                sli_val = round(failure_pct, 4)
             else:
                 sli_val = round((good_cnt / total_cnt) * 100.0, 4)
-                failure_pct = 100.0 - sli_val
             consumed_pct = round((failure_pct / allowed_budget) * 100.0, 4)
         else:
             sli_val = None
@@ -280,21 +336,42 @@ def compute_slo_evaluation(
     timestamps: list[datetime] = []
     source_used = "none"
     unsupported_reason: str | None = None
+    skipped_invalid_samples = 0
     metadata: dict[str, Any] = {
         "short_window_seconds": short_window_seconds,
         "min_events": min_events,
         "burn_rate_threshold": burn_threshold,
+        "skipped_invalid_samples": 0,
     }
 
-    has_paired_metrics = bool(
+    has_total_paired = bool(
         config.get("total_metric_name")
         and (config.get("good_metric_name") or config.get("bad_metric_name"))
     )
+    has_good_bad_paired = bool(
+        config.get("good_metric_name")
+        and config.get("bad_metric_name")
+        and not config.get("total_metric_name")
+    )
+    has_paired_metrics = has_total_paired or has_good_bad_paired
     has_latency_metric = slo.sli_type == ServiceLevelObjective.SLIType.LATENCY and bool(
         config.get("latency_metric_name")
     )
 
     used_metrics = False
+    if telemetry_source == "metrics" and not has_latency_metric and not has_paired_metrics:
+        source_used = "metrics"
+        if slo.sli_type == ServiceLevelObjective.SLIType.LATENCY:
+            unsupported_reason = (
+                "Metric-backed latency SLOs require 'latency_metric_name' (gauge) "
+                "or paired good/total counters."
+            )
+        else:
+            unsupported_reason = (
+                "Metric-backed SLOs require paired metric names ('total_metric_name' with "
+                "'good_metric_name' or 'bad_metric_name', or 'good_metric_name' with 'bad_metric_name')."
+            )
+
     if telemetry_source in {"auto", "metrics"} and (has_paired_metrics or has_latency_metric):
         if has_latency_metric:
             lat_metric_name = str(config["latency_metric_name"])
@@ -327,11 +404,12 @@ def compute_slo_evaluation(
                             timestamp__gte=window_start,
                             timestamp__lte=window_end,
                         )
-                        .order_by("timestamp", "created_at")
+                        .order_by("timestamp", "created_at", "id")
                     )
                     for pt in pts:
                         ms_val = _latency_to_ms(float(pt.value), pt.series.unit)
                         if ms_val is None:
+                            skipped_invalid_samples += 1
                             continue
                         ts = ensure_utc_aware(pt.timestamp)
                         timestamps.append(ts)
@@ -355,36 +433,45 @@ def compute_slo_evaluation(
                         source_used = "metrics"
                         metadata["latency_threshold_ms"] = threshold_ms
                         metadata["metric_series_count"] = len(gauge_series)
+                    elif pts and skipped_invalid_samples > 0:
+                        source_used = "metrics"
+                        unsupported_reason = (
+                            f"Found {len(pts)} sample(s) for '{lat_metric_name}', "
+                            "but all contained negative or non-finite values."
+                        )
 
-        elif has_paired_metrics:
+        elif has_total_paired:
             total_metric_name = str(config["total_metric_name"])
-            total_contribs, total_series = _query_metric_contributions(
+            total_contribs, total_series, total_raw_pts, total_skipped = _query_metric_contributions(
                 slo=slo,
                 metric_name=total_metric_name,
                 window_start=window_start,
                 window_end=window_end,
                 attribute_match=attribute_match,
             )
+            skipped_invalid_samples += total_skipped
             sub_contribs: list[tuple[datetime, float]] = []
             sub_mode = "good"
             if config.get("good_metric_name"):
                 sub_mode = "good"
-                sub_contribs, _ = _query_metric_contributions(
+                sub_contribs, _, _, sub_skipped = _query_metric_contributions(
                     slo=slo,
                     metric_name=str(config["good_metric_name"]),
                     window_start=window_start,
                     window_end=window_end,
                     attribute_match=attribute_match,
                 )
+                skipped_invalid_samples += sub_skipped
             elif config.get("bad_metric_name"):
                 sub_mode = "bad"
-                sub_contribs, _ = _query_metric_contributions(
+                sub_contribs, _, _, sub_skipped = _query_metric_contributions(
                     slo=slo,
                     metric_name=str(config["bad_metric_name"]),
                     window_start=window_start,
                     window_end=window_end,
                     attribute_match=attribute_match,
                 )
+                skipped_invalid_samples += sub_skipped
 
             if total_series and total_contribs:
                 used_metrics = True
@@ -406,6 +493,8 @@ def compute_slo_evaluation(
                         day_good[day_key] += delta
                         if ts >= short_window_start:
                             short_good += delta
+                    if good_total > total_count:
+                        metadata["good_bad_skew_adjusted"] = True
                     good_total = min(good_total, total_count)
                     bad_total = max(0.0, total_count - good_total)
                     short_good = min(short_good, short_total)
@@ -422,6 +511,8 @@ def compute_slo_evaluation(
                         day_bad[day_key] += delta
                         if ts >= short_window_start:
                             short_bad += delta
+                    if bad_total > total_count:
+                        metadata["good_bad_skew_adjusted"] = True
                     bad_total = min(bad_total, total_count)
                     good_total = max(0.0, total_count - bad_total)
                     short_bad = min(short_bad, short_total)
@@ -430,14 +521,75 @@ def compute_slo_evaluation(
                         b_v = min(day_bad.get(k, 0.0), tot_v)
                         day_bad[k] = b_v
                         day_good[k] = max(0.0, tot_v - b_v)
+            elif total_raw_pts > 0 and total_skipped == total_raw_pts:
+                source_used = "metrics"
+                unsupported_reason = (
+                    f"Found {total_raw_pts} metric point(s) for '{total_metric_name}', "
+                    "but all contained negative or non-finite values."
+                )
+
+        elif has_good_bad_paired:
+            good_contribs, good_series, good_raw, good_skipped = _query_metric_contributions(
+                slo=slo,
+                metric_name=str(config["good_metric_name"]),
+                window_start=window_start,
+                window_end=window_end,
+                attribute_match=attribute_match,
+            )
+            bad_contribs, bad_series, bad_raw, bad_skipped = _query_metric_contributions(
+                slo=slo,
+                metric_name=str(config["bad_metric_name"]),
+                window_start=window_start,
+                window_end=window_end,
+                attribute_match=attribute_match,
+            )
+            skipped_invalid_samples += good_skipped + bad_skipped
+            if (good_series or bad_series) and (good_contribs or bad_contribs):
+                used_metrics = True
+                source_used = "metrics"
+                metadata["metric_series_count"] = len(good_series) + len(bad_series)
+                for ts, delta in good_contribs:
+                    timestamps.append(ts)
+                    day_key = ts.date().isoformat()
+                    good_total += delta
+                    total_count += delta
+                    day_good[day_key] += delta
+                    day_total[day_key] += delta
+                    if ts >= short_window_start:
+                        short_good += delta
+                        short_total += delta
+                for ts, delta in bad_contribs:
+                    timestamps.append(ts)
+                    day_key = ts.date().isoformat()
+                    bad_total += delta
+                    total_count += delta
+                    day_bad[day_key] += delta
+                    day_total[day_key] += delta
+                    if ts >= short_window_start:
+                        short_bad += delta
+                        short_total += delta
+            elif (good_raw + bad_raw) > 0 and (good_skipped + bad_skipped) == (good_raw + bad_raw):
+                source_used = "metrics"
+                unsupported_reason = (
+                    "Found metric sample(s) for paired good/bad series, "
+                    "but all contained negative or non-finite values."
+                )
 
     if not used_metrics and unsupported_reason is None and telemetry_source in {"auto", "logs"}:
-        logs_qs = LogEvent.objects.filter(
-            organization=slo.organization,
-            service=slo.service,
-            occurred_at__gte=window_start,
-            occurred_at__lte=window_end,
-        ).order_by("occurred_at", "created_at")
+        needs_attributes = bool(attribute_match) or slo.sli_type == ServiceLevelObjective.SLIType.LATENCY
+        only_fields = ["id", "occurred_at", "created_at", "severity"]
+        if needs_attributes:
+            only_fields.append("attributes")
+        logs_qs = (
+            LogEvent.objects.filter(
+                organization=slo.organization,
+                service=slo.service,
+                occurred_at__gte=window_start,
+                occurred_at__lte=window_end,
+            )
+            .only(*only_fields)
+            .order_by("occurred_at", "created_at", "id")
+        )
         if slo.environment_id is not None:
             logs_qs = logs_qs.filter(environment_id=slo.environment_id)
         if config.get("event_type"):
@@ -445,9 +597,11 @@ def compute_slo_evaluation(
         if config.get("source"):
             logs_qs = logs_qs.filter(source=str(config["source"]))
 
-        matched_logs = [
-            ev for ev in logs_qs if _attributes_match(ev.attributes, attribute_match)
-        ]
+        matched_logs = (
+            [ev for ev in logs_qs if _attributes_match(ev.attributes, attribute_match)]
+            if attribute_match
+            else list(logs_qs)
+        )
 
         if matched_logs:
             source_used = "logs"
@@ -460,6 +614,8 @@ def compute_slo_evaluation(
                 for ev in matched_logs:
                     lat_val = _extract_numeric_attr(ev.attributes, lat_attr)
                     if lat_val is None:
+                        if isinstance(ev.attributes, dict) and lat_attr in ev.attributes:
+                            skipped_invalid_samples += 1
                         continue
                     numeric_count += 1
                     ts = ensure_utc_aware(ev.occurred_at)
@@ -513,6 +669,8 @@ def compute_slo_evaluation(
                             short_bad += 1.0
                     if ts >= short_window_start:
                         short_total += 1.0
+
+    metadata["skipped_invalid_samples"] = skipped_invalid_samples
 
     good_int = int(round(good_total))
     total_int = int(round(total_count))
@@ -597,13 +755,12 @@ def compute_slo_evaluation(
             evaluation_metadata=metadata,
         )
 
+    actual_failure_pct = (bad_int / total_int) * 100.0
     if slo.sli_type == ServiceLevelObjective.SLIType.ERROR_RATE:
-        sli_value = round((bad_int / total_int) * 100.0, 4)
-        actual_failure_pct = (bad_int / total_int) * 100.0
+        sli_value = round(actual_failure_pct, 4)
         is_meeting_target = sli_value <= float(slo.target_pct)
     else:
         sli_value = round((good_int / total_int) * 100.0, 4)
-        actual_failure_pct = 100.0 - ((good_int / total_int) * 100.0)
         is_meeting_target = sli_value >= float(slo.target_pct)
 
     consumed_budget_pct = round((actual_failure_pct / allowed_budget) * 100.0, 4)

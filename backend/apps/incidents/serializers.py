@@ -317,13 +317,44 @@ class PostIncidentReviewSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
     def get_affected_services(self, obj: PostIncidentReview) -> list[dict[str, str]]:
+        actor = self.context.get("actor")
+        policy = self.context.get("resource_access_policy")
+        cache = getattr(self, "_pir_affected_svc_perm_cache", None)
+        if cache is None:
+            cache = {}
+            self._pir_affected_svc_perm_cache = cache
+
+        visible_services = []
+        primary_service_id = obj.incident.service_id if obj.incident_id else None
+        for svc in obj.affected_services.all():
+            if actor is not None and svc.id != primary_service_id:
+                key = (obj.organization_id, svc.id)
+                allowed = cache.get(key)
+                if allowed is None:
+                    allowed = has_permission(
+                        actor,
+                        "service.view",
+                        obj.organization,
+                        resource=svc,
+                        resource_access_policy=policy,
+                    ) or has_permission(
+                        actor,
+                        "incident.view",
+                        obj.organization,
+                        resource=svc,
+                        resource_access_policy=policy,
+                    )
+                    cache[key] = allowed
+                if not allowed:
+                    continue
+            visible_services.append(svc)
         return [
             {
                 "id": str(svc.id),
                 "name": svc.name,
                 "slug": svc.slug,
             }
-            for svc in obj.affected_services.all()
+            for svc in visible_services
         ]
 
 
@@ -424,5 +455,3 @@ class IncidentCorrelationDecisionSerializer(serializers.Serializer):
     correlation_link_id = serializers.UUIDField(required=False, allow_null=True, default=None)
     related_incident_id = serializers.UUIDField(required=False, allow_null=True, default=None)
     reason = serializers.CharField(max_length=500, required=False, allow_blank=True, default="")
-
-

@@ -187,7 +187,11 @@ export interface UnifiedOperationsOverviewDto {
     healthy: number;
     warning: number;
     breaching: number;
+    exhausted?: number;
     no_data: number;
+    insufficient_data?: number;
+    compliance_pct?: number | null;
+    highest_burn_rate?: number | null;
   };
   dependencies: {
     total_active: number;

@@ -25,7 +25,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from django.db import IntegrityError, transaction
-from django.db.models import Max, Q
+from django.db.models import Max, OuterRef, Q, Subquery
 from django.utils import timezone
 
 from apps.accounts.models import User
@@ -1127,11 +1127,23 @@ def evaluate_incident_correlation_and_rca(
     slo_ids = [s.id for s in slos]
     latest_snaps: dict[uuid.UUID, SLOEvaluationSnapshot] = {}
     if slo_ids:
-        for snap in SLOEvaluationSnapshot.objects.filter(
-            organization=org,
-            slo_id__in=slo_ids,
-        ).order_by("slo_id", "-evaluated_at", "-created_at"):
-            if snap.slo_id not in latest_snaps:
+        latest_snap_id_subq = Subquery(
+            SLOEvaluationSnapshot.objects.filter(
+                organization=org,
+                slo_id=OuterRef("pk"),
+            )
+            .order_by("-evaluated_at", "-created_at")
+            .values("id")[:1]
+        )
+        latest_snap_ids = [
+            sid
+            for sid in ServiceLevelObjective.objects.filter(id__in=slo_ids)
+            .annotate(_latest_snap_id=latest_snap_id_subq)
+            .values_list("_latest_snap_id", flat=True)
+            if sid is not None
+        ]
+        if latest_snap_ids:
+            for snap in SLOEvaluationSnapshot.objects.filter(id__in=latest_snap_ids):
                 latest_snaps[snap.slo_id] = snap
 
     affected_slos_all: list[dict[str, Any]] = []

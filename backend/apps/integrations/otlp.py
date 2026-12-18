@@ -26,6 +26,7 @@ from typing import Any
 from rest_framework import status as drf_status
 from rest_framework.exceptions import APIException, ValidationError
 
+from apps.integrations.validators import MAX_OTEL_ATTRIBUTE_LIMIT
 from apps.telemetry.models import (
     MAX_LOG_MESSAGE_LENGTH,
     MAX_METRIC_ATTRIBUTES,
@@ -37,6 +38,7 @@ from apps.telemetry.models import (
     MAX_TIMESTAMP_PAST_AGE_DAYS,
     LogEvent,
     MetricSeries,
+    TraceSpan,
 )
 from apps.telemetry.services import _reject_nonstandard_json_constant, _sanitize_attributes
 
@@ -44,6 +46,7 @@ MAX_OTLP_JSON_DEPTH = 24
 MAX_OTLP_LOGS_PER_BATCH = 500
 MAX_OTLP_METRICS_PER_BATCH = 200
 MAX_OTLP_POINTS_PER_BATCH = 2000
+MAX_OTLP_SPANS_PER_BATCH = 500
 
 OTLP_PROTOBUF_CT = "application/x-protobuf"
 OTLP_PROTOBUF_CT_ALIASES = frozenset({"application/x-protobuf", "application/protobuf"})
@@ -114,6 +117,34 @@ class DecodedOtlpMetricsBatch:
     payload_bytes: int
     payload_hash: str
     points: list[NormalizedOtlpMetricPoint] = field(default_factory=list)
+    rejected_count: int = 0
+    rejection_reasons: list[str] = field(default_factory=list)
+    summary_payload: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class NormalizedOtlpTraceSpan:
+    trace_id: str
+    span_id: str
+    parent_span_id: str
+    name: str
+    kind: str
+    status_code: str
+    status_message: str
+    started_at: datetime
+    ended_at: datetime
+    duration_ms: float
+    attributes: dict[str, Any]
+    resource_attributes: dict[str, Any]
+    scope_info: dict[str, Any]
+
+
+@dataclass(slots=True)
+class DecodedOtlpTracesBatch:
+    content_type: str
+    payload_bytes: int
+    payload_hash: str
+    spans: list[NormalizedOtlpTraceSpan] = field(default_factory=list)
     rejected_count: int = 0
     rejection_reasons: list[str] = field(default_factory=list)
     summary_payload: dict[str, Any] = field(default_factory=dict)
@@ -219,27 +250,45 @@ def _extract_json_any_value(raw_val: Any) -> Any:
     return ""
 
 
-def _normalize_otel_hex_id(raw_id: Any, *, max_len: int) -> str:
+def _normalize_otel_hex_id(raw_id: Any, *, max_len: int, strict: bool = False) -> str:
     """Normalize Protobuf bytes or OTLP JSON hex trace/span IDs, dropping empty or all-zero IDs."""
-    if not raw_id:
+    if raw_id is None or raw_id == "" or raw_id == b"" or raw_id == bytearray():
+        return ""
+    if not strict and not raw_id:
         return ""
     if isinstance(raw_id, bytes | bytearray):
+        if strict and len(raw_id) != max_len // 2:
+            raise ValueError(
+                f"Invalid OTLP trace/span ID byte length {len(raw_id)}; expected {max_len // 2} bytes."
+            )
         if all(b == 0 for b in raw_id):
             return ""
         return bytes(raw_id).hex().lower()[:max_len]
+    if strict and not isinstance(raw_id, str):
+        raise ValueError("Invalid OTLP trace/span ID; expected hex string or bytes.")
     cleaned = str(raw_id).strip()
     if not cleaned:
         return ""
     if _HEX_RE.match(cleaned):
+        if strict and len(cleaned) > max_len:
+            raise ValueError(
+                f"Invalid OTLP trace/span ID length {len(cleaned)}; expected at most {max_len} hex characters."
+            )
         lowered = cleaned.lower()[:max_len]
         return "" if set(lowered) <= {"0"} else lowered
     # ProtoJSON emitters may occasionally send base64 for bytes fields
     try:
         decoded = base64.b64decode(cleaned.encode("ascii"), validate=True)
+        if strict and len(decoded) != max_len // 2:
+            raise ValueError(
+                f"Invalid OTLP trace/span ID base64 length; expected {max_len // 2} bytes."
+            )
         if not decoded or all(b == 0 for b in decoded):
             return ""
         return decoded.hex().lower()[:max_len]
-    except Exception:
+    except Exception as exc:
+        if strict:
+            raise ValueError("Invalid OTLP trace/span ID; expected hex or base64 bytes.") from exc
         return cleaned[:max_len]
 
 
@@ -1049,6 +1098,292 @@ def serialize_otlp_metrics_response(
     if rejected_data_points > 0:
         payload["partialSuccess"] = {
             "rejectedDataPoints": rejected_data_points,
+            "errorMessage": error_message[:500],
+        }
+    return json.dumps(payload).encode("utf-8"), OTLP_JSON_CT
+
+
+def _get_trace_protobuf_modules() -> tuple[Any, Any]:
+    """Import official OpenTelemetry Trace Protobuf classes on demand."""
+    try:
+        from google.protobuf.message import DecodeError
+        from opentelemetry.proto.collector.trace.v1 import trace_service_pb2
+    except ImportError as exc:
+        raise APIException(
+            detail=(
+                "OpenTelemetry Protobuf runtime dependencies ('opentelemetry-proto' and 'protobuf') "
+                "are not installed in this environment."
+            ),
+            code="protobuf_runtime_unavailable",
+        ) from exc
+    return DecodeError, trace_service_pb2
+
+
+def _map_otlp_span_kind(raw_kind: Any) -> str:
+    if isinstance(raw_kind, int) and not isinstance(raw_kind, bool):
+        return {
+            1: TraceSpan.SpanKind.INTERNAL,
+            2: TraceSpan.SpanKind.SERVER,
+            3: TraceSpan.SpanKind.CLIENT,
+            4: TraceSpan.SpanKind.PRODUCER,
+            5: TraceSpan.SpanKind.CONSUMER,
+        }.get(raw_kind, TraceSpan.SpanKind.UNSPECIFIED)
+    if isinstance(raw_kind, str):
+        upper = raw_kind.strip().upper()
+        for label in ("INTERNAL", "SERVER", "CLIENT", "PRODUCER", "CONSUMER"):
+            if label in upper:
+                return label.lower()
+    return TraceSpan.SpanKind.UNSPECIFIED
+
+
+def _map_otlp_span_status(raw_code: Any) -> str:
+    if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+        if raw_code == 1:
+            return TraceSpan.StatusCode.OK
+        if raw_code == 2:
+            return TraceSpan.StatusCode.ERROR
+        return TraceSpan.StatusCode.UNSET
+    if isinstance(raw_code, str):
+        upper = raw_code.strip().upper()
+        if "ERROR" in upper:
+            return TraceSpan.StatusCode.ERROR
+        if "OK" in upper:
+            return TraceSpan.StatusCode.OK
+    return TraceSpan.StatusCode.UNSET
+
+
+def decode_otlp_traces_request(
+    *,
+    content_type: str,
+    raw_body: bytes,
+    content_encoding: str = "",
+    now: datetime | None = None,
+    max_attributes: int = 32,
+) -> DecodedOtlpTracesBatch:
+    """Decode an OTLP/HTTP Traces export request (Protobuf or official OTLP JSON)."""
+    resolved_now = (now or datetime.now(tz=UTC)).astimezone(UTC)
+    normalized_ct, decoded_bytes, payload_bytes, payload_hash = _decode_request_bytes(
+        content_type=content_type,
+        raw_body=raw_body,
+        content_encoding=content_encoding,
+    )
+
+    batch = DecodedOtlpTracesBatch(
+        content_type=normalized_ct,
+        payload_bytes=payload_bytes,
+        payload_hash=payload_hash,
+    )
+    attr_cap = max(1, min(int(max_attributes), MAX_OTEL_ATTRIBUTE_LIMIT))
+    spans_seen = 0
+
+    def _append_span(
+        *,
+        raw_trace_id: Any,
+        raw_span_id: Any,
+        raw_parent_span_id: Any,
+        raw_name: Any,
+        raw_kind: Any,
+        raw_status_code: Any,
+        raw_status_msg: Any,
+        raw_start_ns: Any,
+        raw_end_ns: Any,
+        raw_attrs: dict[str, Any],
+        res_attrs: dict[str, Any],
+        scope_info: dict[str, Any],
+    ) -> None:
+        nonlocal spans_seen
+        spans_seen += 1
+        if spans_seen > MAX_OTLP_SPANS_PER_BATCH:
+            raise ValidationError(
+                {"payload": [f"OTLP traces batch exceeds limit of {MAX_OTLP_SPANS_PER_BATCH} spans."]},
+                code="batch_limit_exceeded",
+            )
+        try:
+            trace_hex = _normalize_otel_hex_id(raw_trace_id, max_len=32, strict=True)
+            span_hex = _normalize_otel_hex_id(raw_span_id, max_len=16, strict=True)
+            parent_hex = _normalize_otel_hex_id(raw_parent_span_id, max_len=16, strict=True)
+            if not trace_hex or not span_hex:
+                raise ValueError("Trace span requires non-empty trace_id and span_id.")
+            span_name = str(raw_name or "").strip()[:255]
+            if not span_name:
+                raise ValueError("Trace span name cannot be blank.")
+
+            started_at = _parse_unix_nano(raw_start_ns, now=resolved_now, fallback=None)
+            ended_at = _parse_unix_nano(raw_end_ns, now=resolved_now, fallback=started_at)
+            if ended_at < started_at:
+                raise ValueError("Span end_time_unix_nano cannot precede start_time_unix_nano.")
+            duration_ms = round(max((ended_at - started_at).total_seconds() * 1000.0, 0.0), 3)
+
+            bounded_attrs = _bound_attributes(raw_attrs, max_count=attr_cap)
+            if scope_info.get("name"):
+                bounded_attrs.setdefault("otel.scope.name", scope_info["name"])
+
+            batch.spans.append(
+                NormalizedOtlpTraceSpan(
+                    trace_id=trace_hex,
+                    span_id=span_hex,
+                    parent_span_id=parent_hex,
+                    name=span_name,
+                    kind=_map_otlp_span_kind(raw_kind),
+                    status_code=_map_otlp_span_status(raw_status_code),
+                    status_message=str(raw_status_msg or "").strip()[:512],
+                    started_at=started_at,
+                    ended_at=ended_at,
+                    duration_ms=duration_ms,
+                    attributes=bounded_attrs,
+                    resource_attributes=res_attrs,
+                    scope_info=scope_info,
+                )
+            )
+        except ValueError as exc:
+            batch.rejected_count += 1
+            if len(batch.rejection_reasons) < 5:
+                batch.rejection_reasons.append(str(exc))
+
+    if normalized_ct == OTLP_PROTOBUF_CT:
+        DecodeError, trace_service_pb2 = _get_trace_protobuf_modules()
+        pb_req = trace_service_pb2.ExportTraceServiceRequest()
+        try:
+            pb_req.ParseFromString(decoded_bytes)
+        except DecodeError as exc:
+            raise ValidationError(
+                {"payload": [f"Malformed OTLP Protobuf traces payload: {exc}"]},
+                code="invalid_otlp_protobuf",
+            ) from exc
+
+        for res_spans in pb_req.resource_spans:
+            res_attrs = _bound_attributes(
+                _extract_proto_kv_list(res_spans.resource.attributes),
+                max_count=attr_cap,
+            )
+            for scope_spans in res_spans.scope_spans:
+                scope_info = {
+                    "name": (scope_spans.scope.name or "")[:120],
+                    "version": (scope_spans.scope.version or "")[:64],
+                }
+                for sp in scope_spans.spans:
+                    _append_span(
+                        raw_trace_id=sp.trace_id,
+                        raw_span_id=sp.span_id,
+                        raw_parent_span_id=sp.parent_span_id,
+                        raw_name=sp.name,
+                        raw_kind=int(sp.kind),
+                        raw_status_code=int(sp.status.code),
+                        raw_status_msg=sp.status.message,
+                        raw_start_ns=sp.start_time_unix_nano,
+                        raw_end_ns=sp.end_time_unix_nano,
+                        raw_attrs=_extract_proto_kv_list(sp.attributes),
+                        res_attrs=res_attrs,
+                        scope_info=scope_info,
+                    )
+
+        batch.summary_payload = {
+            "protocol": "otlp_http_protobuf",
+            "signal": "traces",
+            "resource_spans_count": len(pb_req.resource_spans),
+            "accepted_spans": len(batch.spans),
+            "rejected_spans": batch.rejected_count,
+        }
+        return batch
+
+    # OTLP JSON Traces
+    try:
+        parsed = json.loads(
+            decoded_bytes.decode("utf-8"),
+            parse_constant=_reject_nonstandard_json_constant,
+        )
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValidationError(
+            {"payload": [f"Malformed OTLP JSON payload: {exc}"]},
+            code="malformed_otlp_json",
+        ) from exc
+
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("resourceSpans"), list):
+        raise ValidationError(
+            {
+                "payload": [
+                    "Invalid OTLP JSON traces schema: root object must include a 'resourceSpans' list."
+                ]
+            },
+            code="invalid_otlp_schema",
+        )
+    _validate_otlp_json_structure(parsed)
+
+    resource_spans = parsed["resourceSpans"]
+    for res_entry in resource_spans:
+        if not isinstance(res_entry, dict):
+            batch.rejected_count += 1
+            if len(batch.rejection_reasons) < 5:
+                batch.rejection_reasons.append("Malformed resourceSpans entry.")
+            continue
+        res_obj = res_entry.get("resource") if isinstance(res_entry.get("resource"), dict) else {}
+        res_attrs = _bound_attributes(
+            _extract_json_kv_list(res_obj.get("attributes", [])),
+            max_count=attr_cap,
+        )
+        scope_spans = res_entry.get("scopeSpans")
+        if not isinstance(scope_spans, list):
+            continue
+        for scope_entry in scope_spans:
+            if not isinstance(scope_entry, dict):
+                continue
+            scope_obj = scope_entry.get("scope") if isinstance(scope_entry.get("scope"), dict) else {}
+            scope_info = {
+                "name": str(scope_obj.get("name") or "")[:120],
+                "version": str(scope_obj.get("version") or "")[:64],
+            }
+            spans_list = scope_entry.get("spans")
+            if not isinstance(spans_list, list):
+                continue
+            for sp in spans_list:
+                if not isinstance(sp, dict):
+                    batch.rejected_count += 1
+                    continue
+                status_obj = sp.get("status") if isinstance(sp.get("status"), dict) else {}
+                _append_span(
+                    raw_trace_id=sp.get("traceId"),
+                    raw_span_id=sp.get("spanId"),
+                    raw_parent_span_id=sp.get("parentSpanId"),
+                    raw_name=sp.get("name"),
+                    raw_kind=sp.get("kind"),
+                    raw_status_code=status_obj.get("code"),
+                    raw_status_msg=status_obj.get("message"),
+                    raw_start_ns=sp.get("startTimeUnixNano"),
+                    raw_end_ns=sp.get("endTimeUnixNano"),
+                    raw_attrs=_extract_json_kv_list(sp.get("attributes", [])),
+                    res_attrs=res_attrs,
+                    scope_info=scope_info,
+                )
+
+    batch.summary_payload = {
+        "protocol": "otlp_http_json",
+        "signal": "traces",
+        "resource_spans_count": len(resource_spans),
+        "accepted_spans": len(batch.spans),
+        "rejected_spans": batch.rejected_count,
+    }
+    return batch
+
+
+def serialize_otlp_traces_response(
+    *,
+    content_type: str,
+    rejected_spans: int,
+    error_message: str,
+) -> tuple[bytes, str]:
+    """Serialize standard OTLP ExportTraceServiceResponse matching request wire format."""
+    if content_type in OTLP_PROTOBUF_CT_ALIASES:
+        _, trace_service_pb2 = _get_trace_protobuf_modules()
+        pb_resp = trace_service_pb2.ExportTraceServiceResponse()
+        if rejected_spans > 0:
+            pb_resp.partial_success.rejected_spans = rejected_spans
+            pb_resp.partial_success.error_message = error_message[:500]
+        return pb_resp.SerializeToString(), OTLP_PROTOBUF_CT
+
+    payload: dict[str, Any] = {}
+    if rejected_spans > 0:
+        payload["partialSuccess"] = {
+            "rejectedSpans": rejected_spans,
             "errorMessage": error_message[:500],
         }
     return json.dumps(payload).encode("utf-8"), OTLP_JSON_CT

@@ -43,6 +43,7 @@ class ServiceIntegrationSerializer(serializers.ModelSerializer):
     )
     otlp_logs_path = serializers.SerializerMethodField()
     otlp_metrics_path = serializers.SerializerMethodField()
+    otlp_traces_path = serializers.SerializerMethodField()
     health_state = serializers.SerializerMethodField()
 
     class Meta:
@@ -70,6 +71,7 @@ class ServiceIntegrationSerializer(serializers.ModelSerializer):
             "last_error_summary",
             "otlp_logs_path",
             "otlp_metrics_path",
+            "otlp_traces_path",
             "created_by",
             "updated_by",
             "created_at",
@@ -82,6 +84,9 @@ class ServiceIntegrationSerializer(serializers.ModelSerializer):
 
     def get_otlp_metrics_path(self, obj: ServiceIntegration) -> str:
         return "/api/v1/otlp/v1/metrics"
+
+    def get_otlp_traces_path(self, obj: ServiceIntegration) -> str:
+        return "/api/v1/otlp/v1/traces"
 
     def get_health_state(self, obj: ServiceIntegration) -> str:
         return obj.get_health_state()

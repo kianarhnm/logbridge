@@ -1,10 +1,16 @@
-"""DRF serializers for Phase 5.5 Alert Rules and Alerts (never exposing raw telemetry payloads)."""
+"""DRF serializers for Alert Rules, Alerts, Grouping, Suppressions, and Evaluations (never exposing raw payloads)."""
 
 from __future__ import annotations
 
+from django.utils import timezone
 from rest_framework import serializers
 
-from apps.alerts.models import Alert, AlertRule
+from apps.alerts.models import (
+    Alert,
+    AlertRule,
+    AlertRuleEvaluation,
+    AlertSuppressionRule,
+)
 from apps.alerts.validators import (
     MAX_COOLDOWN_SECONDS,
     MAX_EVALUATION_WINDOW_SECONDS,
@@ -16,7 +22,7 @@ from apps.telemetry.models import LogEvent
 
 
 class AlertRuleSerializer(serializers.ModelSerializer):
-    """Read serializer for AlertRule metadata and validated condition configuration."""
+    """Read serializer for AlertRule metadata, routing, grouping, and condition config."""
 
     service_slug = serializers.CharField(source="service.slug", read_only=True)
     environment_slug = serializers.CharField(
@@ -24,6 +30,8 @@ class AlertRuleSerializer(serializers.ModelSerializer):
         read_only=True,
         allow_null=True,
     )
+    owner_team_name = serializers.SerializerMethodField()
+    assigned_membership_email = serializers.SerializerMethodField()
 
     class Meta:
         model = AlertRule
@@ -44,6 +52,12 @@ class AlertRuleSerializer(serializers.ModelSerializer):
             "evaluation_window_seconds",
             "cooldown_seconds",
             "reopen_on_recurrence",
+            "owner_team",
+            "owner_team_name",
+            "assigned_membership",
+            "assigned_membership_email",
+            "routing_config",
+            "grouping_config",
             "is_archived",
             "archived_at",
             "archived_by",
@@ -56,6 +70,16 @@ class AlertRuleSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
         read_only_fields = fields
+
+    def get_owner_team_name(self, obj: AlertRule) -> str | None:
+        return obj.owner_team.name if obj.owner_team_id is not None else None
+
+    def get_assigned_membership_email(self, obj: AlertRule) -> str | None:
+        return (
+            obj.assigned_membership.user.email
+            if obj.assigned_membership_id is not None
+            else None
+        )
 
 
 class AlertRuleCreateSerializer(serializers.Serializer):
@@ -91,6 +115,10 @@ class AlertRuleCreateSerializer(serializers.Serializer):
         required=False,
     )
     reopen_on_recurrence = serializers.BooleanField(default=False, required=False)
+    owner_team_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    assigned_membership_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    routing_config = serializers.DictField(required=False, default=dict)
+    grouping_config = serializers.DictField(required=False, default=dict)
 
 
 class AlertRuleUpdateSerializer(serializers.Serializer):
@@ -118,6 +146,10 @@ class AlertRuleUpdateSerializer(serializers.Serializer):
         required=False,
     )
     reopen_on_recurrence = serializers.BooleanField(required=False)
+    owner_team_id = serializers.UUIDField(required=False, allow_null=True)
+    assigned_membership_id = serializers.UUIDField(required=False, allow_null=True)
+    routing_config = serializers.DictField(required=False)
+    grouping_config = serializers.DictField(required=False)
 
 
 class AlertLastEventSummarySerializer(serializers.Serializer):
@@ -156,6 +188,8 @@ class AlertSerializer(serializers.ModelSerializer):
     )
     rule_name = serializers.CharField(source="rule.name", read_only=True)
     rule_type = serializers.CharField(source="rule.rule_type", read_only=True)
+    assigned_team_name = serializers.SerializerMethodField()
+    assigned_membership_email = serializers.SerializerMethodField()
     last_log_event_summary = serializers.SerializerMethodField()
     last_metric_point_summary = serializers.SerializerMethodField()
     correlated_incidents = serializers.SerializerMethodField()
@@ -182,6 +216,18 @@ class AlertSerializer(serializers.ModelSerializer):
             "last_notified_at",
             "occurrence_count",
             "fingerprint",
+            "group_key",
+            "assigned_team",
+            "assigned_team_name",
+            "assigned_membership",
+            "assigned_membership_email",
+            "escalation_level",
+            "last_escalated_at",
+            "snoozed_until",
+            "snoozed_at",
+            "snoozed_by",
+            "snoozed_by_membership",
+            "snooze_reason",
             "acknowledged_at",
             "acknowledged_by",
             "acknowledged_by_membership",
@@ -200,6 +246,16 @@ class AlertSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
         read_only_fields = fields
+
+    def get_assigned_team_name(self, obj: Alert) -> str | None:
+        return obj.assigned_team.name if obj.assigned_team_id is not None else None
+
+    def get_assigned_membership_email(self, obj: Alert) -> str | None:
+        return (
+            obj.assigned_membership.user.email
+            if obj.assigned_membership_id is not None
+            else None
+        )
 
     def get_last_log_event_summary(self, obj: Alert) -> dict[str, object] | None:
         if obj.last_log_event_id is None:
@@ -277,3 +333,164 @@ class AlertSerializer(serializers.ModelSerializer):
                 }
             )
         return items
+
+
+class AlertSnoozeSerializer(serializers.Serializer):
+    """Validated payload for snoozing an active alert."""
+
+    duration_minutes = serializers.IntegerField(
+        min_value=1,
+        max_value=43200,
+        required=False,
+        default=60,
+    )
+    snoozed_until = serializers.DateTimeField(required=False, allow_null=True, default=None)
+    reason = serializers.CharField(max_length=500, required=False, allow_blank=True, default="")
+
+
+class AlertAssignSerializer(serializers.Serializer):
+    """Validated payload for assigning/unassigning an alert team or responder."""
+
+    team_id = serializers.UUIDField(required=False, allow_null=True)
+    membership_id = serializers.UUIDField(required=False, allow_null=True)
+
+
+class AlertEscalateSerializer(serializers.Serializer):
+    """Validated payload for manual alert escalation."""
+
+    reason = serializers.CharField(max_length=300, required=False, allow_blank=True, default="")
+
+
+class AlertEvaluateRulesSerializer(serializers.Serializer):
+    """Optional scope filters when triggering synchronous rule evaluation."""
+
+    rule_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    service_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+
+
+class AlertRuleEvaluationSerializer(serializers.ModelSerializer):
+    """Read serializer for AlertRuleEvaluation history records (never exposing raw payloads)."""
+
+    rule_name = serializers.CharField(source="rule.name", read_only=True)
+    rule_type = serializers.CharField(source="rule.rule_type", read_only=True)
+    suppression_rule_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = AlertRuleEvaluation
+        fields = [
+            "id",
+            "organization",
+            "rule",
+            "rule_name",
+            "rule_type",
+            "evaluation_source",
+            "alert",
+            "suppression_rule",
+            "suppression_rule_name",
+            "log_event",
+            "metric_point",
+            "matched",
+            "outcome",
+            "metric_snapshot",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+    def get_suppression_rule_name(self, obj: AlertRuleEvaluation) -> str | None:
+        return obj.suppression_rule.name if obj.suppression_rule_id is not None else None
+
+
+class AlertSuppressionRuleSerializer(serializers.ModelSerializer):
+    """Read serializer for AlertSuppressionRule maintenance/suppression windows."""
+
+    service_slug = serializers.SerializerMethodField()
+    environment_slug = serializers.SerializerMethodField()
+    rule_name = serializers.SerializerMethodField()
+    is_active_now = serializers.SerializerMethodField()
+
+    class Meta:
+        model = AlertSuppressionRule
+        fields = [
+            "id",
+            "organization",
+            "name",
+            "description",
+            "service",
+            "service_slug",
+            "environment",
+            "environment_slug",
+            "rule",
+            "rule_name",
+            "monitoring_module",
+            "max_severity",
+            "allow_critical_suppression",
+            "starts_at",
+            "ends_at",
+            "reason",
+            "is_revoked",
+            "revoked_at",
+            "revoked_by",
+            "revoked_by_membership",
+            "created_by",
+            "created_by_membership",
+            "is_active_now",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = fields
+
+    def get_service_slug(self, obj: AlertSuppressionRule) -> str | None:
+        return obj.service.slug if obj.service_id is not None else None
+
+    def get_environment_slug(self, obj: AlertSuppressionRule) -> str | None:
+        return obj.environment.slug if obj.environment_id is not None else None
+
+    def get_rule_name(self, obj: AlertSuppressionRule) -> str | None:
+        return obj.rule.name if obj.rule_id is not None else None
+
+    def get_is_active_now(self, obj: AlertSuppressionRule) -> bool:
+        now = timezone.now()
+        return (not obj.is_revoked) and (obj.starts_at <= now < obj.ends_at)
+
+
+class AlertSuppressionRuleCreateSerializer(serializers.Serializer):
+    """Validated request body for creating an AlertSuppressionRule."""
+
+    name = serializers.CharField(max_length=160)
+    description = serializers.CharField(required=False, allow_blank=True, default="")
+    service_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    environment_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    rule_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    monitoring_module = serializers.CharField(required=False, allow_blank=True, default="")
+    max_severity = serializers.ChoiceField(
+        choices=LogEvent.Severity.choices,
+        default=LogEvent.Severity.ERROR,
+        required=False,
+    )
+    allow_critical_suppression = serializers.BooleanField(default=False, required=False)
+    starts_at = serializers.DateTimeField()
+    ends_at = serializers.DateTimeField()
+    reason = serializers.CharField(max_length=500, required=False, allow_blank=True, default="")
+
+
+class AlertGroupSerializer(serializers.Serializer):
+    """Serializer for RBAC-filtered correlated alert clusters."""
+
+    group_key = serializers.CharField()
+    group_by = serializers.CharField()
+    title = serializers.CharField()
+    service_slugs = serializers.ListField(child=serializers.CharField())
+    total_alerts = serializers.IntegerField()
+    open_count = serializers.IntegerField()
+    acknowledged_count = serializers.IntegerField()
+    snoozed_count = serializers.IntegerField()
+    resolved_count = serializers.IntegerField()
+    total_occurrences = serializers.IntegerField()
+    highest_severity = serializers.CharField()
+    latest_detected_at = serializers.DateTimeField()
+    correlated_incidents = serializers.ListField(child=serializers.DictField())
+    alerts = serializers.SerializerMethodField()
+
+    def get_alerts(self, obj: dict[str, object]) -> list[dict[str, object]]:
+        alerts = obj.get("alerts") or []
+        return AlertSerializer(alerts, many=True, context=self.context).data

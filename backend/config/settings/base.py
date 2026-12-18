@@ -197,6 +197,7 @@ INSTALLED_APPS = [
     "apps.collaboration.apps.CollaborationConfig",
     "apps.analytics.apps.AnalyticsConfig",
     "apps.slos.apps.SlosConfig",
+    "apps.changes.apps.ChangesConfig",
     "apps.platform_admin.apps.PlatformAdminConfig",
 ]
 

@@ -1,15 +1,17 @@
-"""Phase 5.5 Alert Engine models: AlertRule, Alert, and AlertRuleEvaluation.
+"""Phase 4.5 / 5.5 Alert Engine models: AlertRule, Alert, AlertSuppressionRule, AlertRuleEvaluation.
 
 Design invariants:
-- LogEvent (normalized signal), AlertRule (policy), and Alert (detected
-  actionable signal) are distinct models. Incident management is out of scope.
+- LogEvent / MetricPoint (normalized signal), AlertRule (policy), AlertSuppressionRule
+  (maintenance window), and Alert (detected actionable signal) are distinct models.
 - Every AlertRule belongs strictly to one Organization and one Service (with
   optional Environment scope), and targets a CanonicalModule.
-- Active Alerts enforce database-level uniqueness per (organization, service,
-  fingerprint) so concurrent evaluations cannot create duplicate active alerts.
-- AlertRuleEvaluation enforces idempotency per (rule, log_event) and preserves
-  matching event evidence even during cooldown suppression.
-- Hard deletion is blocked on AlertRule, Alert, and AlertRuleEvaluation.
+- Active Alerts (open, acknowledged, snoozed, reopened) enforce database-level
+  uniqueness per (organization, service, fingerprint) so concurrent evaluations or
+  snoozed recurrence cannot create duplicate active alerts.
+- AlertRuleEvaluation enforces idempotency per (rule, log_event) and (rule, metric_point)
+  while preserving audit/evidence records for cooldown, snooze, maintenance suppression,
+  and insufficient-telemetry evaluations.
+- Hard deletion is blocked on AlertRule, Alert, AlertSuppressionRule, and AlertRuleEvaluation.
 """
 
 from __future__ import annotations
@@ -20,13 +22,16 @@ from typing import Any
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
 
 from apps.alerts.validators import (
     MAX_COOLDOWN_SECONDS,
+    MAX_ESCALATION_LEVEL,
     MAX_EVALUATION_WINDOW_SECONDS,
     MIN_EVALUATION_WINDOW_SECONDS,
+    validate_grouping_config,
+    validate_routing_config,
     validate_rule_condition_config,
 )
 from apps.core.models import UUIDTimestampedModel
@@ -46,6 +51,8 @@ class AlertRule(UUIDTimestampedModel):
         ERROR_RATE = "error_rate", "Error Rate"
         METRIC_THRESHOLD = "metric_threshold", "Metric Threshold"
         SLO_BURN_RATE = "slo_burn_rate", "SLO Burn Rate"
+        SLO_COMPLIANCE = "slo_compliance", "SLO Compliance"
+        SERVICE_HEALTH = "service_health", "Service Health"
 
     organization = models.ForeignKey(
         "organizations.Organization",
@@ -88,6 +95,23 @@ class AlertRule(UUIDTimestampedModel):
     evaluation_window_seconds = models.PositiveIntegerField(default=300)
     cooldown_seconds = models.PositiveIntegerField(default=300)
     reopen_on_recurrence = models.BooleanField(default=False)
+
+    owner_team = models.ForeignKey(
+        "organizations.Team",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="alert_rules",
+    )
+    assigned_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="assigned_alert_rules",
+    )
+    routing_config = models.JSONField(default=dict, blank=True)
+    grouping_config = models.JSONField(default=dict, blank=True)
 
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -151,6 +175,8 @@ class AlertRule(UUIDTimestampedModel):
                         "error_rate",
                         "metric_threshold",
                         "slo_burn_rate",
+                        "slo_compliance",
+                        "service_health",
                     ]
                 ),
                 name="chk_alert_rule_valid_type",
@@ -251,6 +277,8 @@ class AlertRule(UUIDTimestampedModel):
             self.rule_type,
             self.condition_config,
         )
+        self.routing_config = validate_routing_config(self.routing_config)
+        self.grouping_config = validate_grouping_config(self.grouping_config)
 
         if self.service_id is not None and self.organization_id is not None:
             if self.service.organization_id != self.organization_id:
@@ -262,6 +290,22 @@ class AlertRule(UUIDTimestampedModel):
             if self.environment.service_id != self.service_id:
                 raise ValidationError(
                     {"environment": "Alert rule environment must belong to the target service."}
+                )
+
+        if self.owner_team_id is not None and self.organization_id is not None:
+            if self.owner_team.organization_id != self.organization_id:
+                raise ValidationError(
+                    {"owner_team": "Alert rule owner_team must belong to the same organization."}
+                )
+
+        if self.assigned_membership_id is not None:
+            if self.organization_id is not None and self.assigned_membership.organization_id != self.organization_id:
+                raise ValidationError(
+                    {"assigned_membership": "Assigned membership must belong to the same organization."}
+                )
+            if not self.assigned_membership.is_active_member:
+                raise ValidationError(
+                    {"assigned_membership": "Assigned membership must be active."}
                 )
 
         self._validate_membership_field(
@@ -307,17 +351,19 @@ class AlertRule(UUIDTimestampedModel):
 
 
 class Alert(UUIDTimestampedModel):
-    """Actionable correlated alert record produced from LogEvent rule evaluation."""
+    """Actionable correlated alert record produced from rule evaluation."""
 
     class Status(models.TextChoices):
         OPEN = "open", "Open"
         ACKNOWLEDGED = "acknowledged", "Acknowledged"
+        SNOOZED = "snoozed", "Snoozed"
         RESOLVED = "resolved", "Resolved"
         REOPENED = "reopened", "Reopened"
 
     ACTIVE_STATUSES: tuple[str, ...] = (
         Status.OPEN,
         Status.ACKNOWLEDGED,
+        Status.SNOOZED,
         Status.REOPENED,
     )
 
@@ -368,6 +414,42 @@ class Alert(UUIDTimestampedModel):
     last_notified_at = models.DateTimeField(null=True, blank=True)
     occurrence_count = models.PositiveIntegerField(default=1)
     fingerprint = models.CharField(max_length=64, db_index=True)
+    group_key = models.CharField(max_length=128, blank=True, default="", db_index=True)
+
+    assigned_team = models.ForeignKey(
+        "organizations.Team",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="assigned_alerts",
+    )
+    assigned_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="assigned_alerts",
+    )
+    escalation_level = models.PositiveSmallIntegerField(default=0)
+    last_escalated_at = models.DateTimeField(null=True, blank=True)
+
+    snoozed_until = models.DateTimeField(null=True, blank=True, db_index=True)
+    snoozed_at = models.DateTimeField(null=True, blank=True)
+    snoozed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="snoozed_alerts",
+    )
+    snoozed_by_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="snoozed_alerts",
+    )
+    snooze_reason = models.TextField(blank=True, default="")
 
     acknowledged_at = models.DateTimeField(null=True, blank=True)
     acknowledged_by = models.ForeignKey(
@@ -437,12 +519,22 @@ class Alert(UUIDTimestampedModel):
         constraints = [
             models.UniqueConstraint(
                 fields=["organization", "service", "fingerprint"],
-                condition=Q(status__in=["open", "acknowledged", "reopened"]),
+                condition=Q(status__in=["open", "acknowledged", "snoozed", "reopened"]),
                 name="uniq_active_alert_correlation_fp",
             ),
             models.CheckConstraint(
-                condition=Q(status__in=["open", "acknowledged", "resolved", "reopened"]),
+                condition=Q(
+                    status__in=["open", "acknowledged", "snoozed", "resolved", "reopened"]
+                ),
                 name="chk_alert_valid_status",
+            ),
+            models.CheckConstraint(
+                condition=~Q(status="snoozed") | Q(snoozed_until__isnull=False),
+                name="chk_alert_snoozed_requires_until",
+            ),
+            models.CheckConstraint(
+                condition=Q(escalation_level__gte=0) & Q(escalation_level__lte=MAX_ESCALATION_LEVEL),
+                name="chk_alert_escalation_level_bounds",
             ),
             models.CheckConstraint(
                 condition=Q(occurrence_count__gte=1),
@@ -466,11 +558,19 @@ class Alert(UUIDTimestampedModel):
                 fields=["organization", "service", "environment", "status", "-last_detected_at"],
                 name="idx_alert_scope_status_det",
             ),
+            models.Index(
+                fields=["organization", "group_key", "status"],
+                name="idx_alert_org_group_st",
+            ),
+            models.Index(
+                fields=["organization", "assigned_team", "status"],
+                name="idx_alert_org_asgn_st",
+            ),
         ]
 
     @property
     def is_active(self) -> bool:
-        """Return True when alert is in OPEN, ACKNOWLEDGED, or REOPENED state."""
+        """Return True when alert is in OPEN, ACKNOWLEDGED, SNOOZED, or REOPENED state."""
         return self.status in self.ACTIVE_STATUSES
 
     def clean(self) -> None:
@@ -495,6 +595,14 @@ class Alert(UUIDTimestampedModel):
             raise ValidationError(
                 {"occurrence_count": "Alert occurrence_count must be >= 1."}
             )
+        if self.escalation_level < 0 or self.escalation_level > MAX_ESCALATION_LEVEL:
+            raise ValidationError(
+                {"escalation_level": f"escalation_level must be between 0 and {MAX_ESCALATION_LEVEL}."}
+            )
+        if self.status == self.Status.SNOOZED and self.snoozed_until is None:
+            raise ValidationError(
+                {"snoozed_until": "Snoozed alerts must specify snoozed_until."}
+            )
 
         if self.service_id is not None and self.organization_id is not None:
             if self.service.organization_id != self.organization_id:
@@ -506,6 +614,22 @@ class Alert(UUIDTimestampedModel):
             if self.environment.service_id != self.service_id:
                 raise ValidationError(
                     {"environment": "Alert environment must belong to the target service."}
+                )
+
+        if self.assigned_team_id is not None and self.organization_id is not None:
+            if self.assigned_team.organization_id != self.organization_id:
+                raise ValidationError(
+                    {"assigned_team": "Assigned team must belong to the same organization."}
+                )
+
+        if self.assigned_membership_id is not None and self.organization_id is not None:
+            if self.assigned_membership.organization_id != self.organization_id:
+                raise ValidationError(
+                    {"assigned_membership": "Assigned membership must belong to the same organization."}
+                )
+            if not self.assigned_membership.is_active_member:
+                raise ValidationError(
+                    {"assigned_membership": "Assigned membership must be active."}
                 )
 
         if self.rule_id is not None:
@@ -568,6 +692,7 @@ class Alert(UUIDTimestampedModel):
 
         for field_name, membership, actor_id in (
             ("acknowledged_by_membership", self.acknowledged_by_membership, self.acknowledged_by_id),
+            ("snoozed_by_membership", self.snoozed_by_membership, self.snoozed_by_id),
             ("resolved_by_membership", self.resolved_by_membership, self.resolved_by_id),
             ("reopened_by_membership", self.reopened_by_membership, self.reopened_by_id),
         ):
@@ -592,16 +717,237 @@ class Alert(UUIDTimestampedModel):
         return f"{self.organization.slug}:{self.service.slug} [{self.status}] {self.title}"
 
 
+class AlertSuppressionRule(UUIDTimestampedModel):
+    """Scheduled maintenance or suppression rule scoped strictly to Organization/Service/Env."""
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="alert_suppression_rules",
+    )
+    name = models.CharField(max_length=160)
+    description = models.TextField(blank=True, default="")
+    service = models.ForeignKey(
+        "services.Service",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="alert_suppression_rules",
+    )
+    environment = models.ForeignKey(
+        "services.Environment",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="alert_suppression_rules",
+    )
+    rule = models.ForeignKey(
+        AlertRule,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="suppression_rules",
+    )
+    monitoring_module = models.CharField(
+        max_length=32,
+        blank=True,
+        default="",
+        db_index=True,
+    )
+    max_severity = models.CharField(
+        max_length=16,
+        choices=LogEvent.Severity.choices,
+        default=LogEvent.Severity.ERROR,
+    )
+    allow_critical_suppression = models.BooleanField(default=False)
+    starts_at = models.DateTimeField(db_index=True)
+    ends_at = models.DateTimeField(db_index=True)
+    reason = models.TextField(blank=True, default="")
+
+    is_revoked = models.BooleanField(default=False, db_index=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revoked_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="revoked_alert_suppression_rules",
+    )
+    revoked_by_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="revoked_alert_suppression_rules",
+    )
+
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="created_alert_suppression_rules",
+    )
+    created_by_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="created_alert_suppression_rules",
+    )
+
+    class Meta:
+        db_table = "alerts_suppression_rule"
+        ordering = ["-starts_at", "-created_at"]
+        verbose_name = "Alert Suppression Rule"
+        verbose_name_plural = "Alert Suppression Rules"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(ends_at__gt=F("starts_at")),
+                name="chk_alert_supp_window",
+            ),
+            models.CheckConstraint(
+                condition=Q(max_severity__in=["debug", "info", "warning", "error", "critical"]),
+                name="chk_alert_supp_max_sev",
+            ),
+            models.CheckConstraint(
+                condition=Q(allow_critical_suppression=True) | ~Q(max_severity="critical"),
+                name="chk_alert_supp_crit_guard",
+            ),
+            models.CheckConstraint(
+                condition=Q(monitoring_module="") | Q(monitoring_module__in=CanonicalModule.values),
+                name="chk_alert_supp_mod_valid",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["organization", "is_revoked", "starts_at", "ends_at"],
+                name="idx_alert_supp_org_win",
+            ),
+            models.Index(
+                fields=["organization", "service", "is_revoked", "ends_at"],
+                name="idx_alert_supp_svc_win",
+            ),
+        ]
+
+    def is_currently_active(self, now: Any = None) -> bool:
+        ref = now or timezone.now()
+        return (not self.is_revoked) and (self.starts_at <= ref < self.ends_at)
+
+    def clean(self) -> None:
+        super().clean()
+        self.name = (self.name or "").strip()
+        if not self.name:
+            raise ValidationError({"name": "Suppression rule name cannot be blank."})
+
+        if self.monitoring_module:
+            self.monitoring_module = normalize_canonical_module_code(self.monitoring_module)
+
+        if self.max_severity not in LogEvent.Severity.values:
+            raise ValidationError({"max_severity": f"Unsupported max_severity '{self.max_severity}'."})
+
+        if self.starts_at is None or self.ends_at is None:
+            raise ValidationError({"ends_at": "Both starts_at and ends_at are required."})
+        if self.ends_at <= self.starts_at:
+            raise ValidationError({"ends_at": "Suppression ends_at must be strictly after starts_at."})
+
+        if self.max_severity == LogEvent.Severity.CRITICAL and not self.allow_critical_suppression:
+            raise ValidationError(
+                {
+                    "max_severity": (
+                        "Critical alerts cannot be suppressed unless allow_critical_suppression=True "
+                        "is explicitly enabled."
+                    )
+                }
+            )
+        if self.allow_critical_suppression and len((self.reason or "").strip()) < 8:
+            raise ValidationError(
+                {
+                    "reason": (
+                        "Suppressing critical alerts requires an explicit operational reason "
+                        "(minimum 8 characters)."
+                    )
+                }
+            )
+
+        if self.service_id is not None and self.organization_id is not None:
+            if self.service.organization_id != self.organization_id:
+                raise ValidationError(
+                    {"service": "Suppression service must belong to the same organization."}
+                )
+
+        if self.environment_id is not None:
+            if self.organization_id is not None and self.environment.service.organization_id != self.organization_id:
+                raise ValidationError(
+                    {"environment": "Suppression environment must belong to the same organization."}
+                )
+            if self.service_id is not None and self.environment.service_id != self.service_id:
+                raise ValidationError(
+                    {"environment": "Suppression environment must belong to the selected service."}
+                )
+            if self.service_id is None:
+                self.service = self.environment.service
+
+        if self.rule_id is not None:
+            if self.organization_id is not None and self.rule.organization_id != self.organization_id:
+                raise ValidationError(
+                    {"rule": "Suppression target rule must belong to the same organization."}
+                )
+            if self.service_id is not None and self.rule.service_id != self.service_id:
+                raise ValidationError(
+                    {"rule": "Suppression target rule must belong to the selected service."}
+                )
+            if self.service_id is None:
+                self.service = self.rule.service
+
+        for field_name, membership, actor_id in (
+            ("created_by_membership", self.created_by_membership, self.created_by_id),
+            ("revoked_by_membership", self.revoked_by_membership, self.revoked_by_id),
+        ):
+            if membership is not None:
+                if self.organization_id is not None and membership.organization_id != self.organization_id:
+                    raise ValidationError(
+                        {field_name: "Membership must belong to the same organization."}
+                    )
+                if actor_id is not None and membership.user_id != actor_id:
+                    raise ValidationError(
+                        {field_name: "Membership must match the corresponding actor user."}
+                    )
+
+        if self.is_revoked and self.revoked_at is None:
+            self.revoked_at = timezone.now()
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
+        raise ValidationError(
+            "Suppression rules cannot be hard-deleted; revoke the window instead."
+        )
+
+    def __str__(self) -> str:
+        return f"{self.organization.slug}:suppression[{self.name}]"
+
+
 class AlertRuleEvaluation(UUIDTimestampedModel):
-    """Idempotent evaluation and evidence record linking (AlertRule, LogEvent, Alert)."""
+    """Idempotent evaluation and evidence record linking (AlertRule, signal, Alert)."""
 
     class Outcome(models.TextChoices):
         NOT_MATCHED = "not_matched", "Not Matched"
         CREATED_ALERT = "created_alert", "Created Alert"
         UPDATED_ALERT = "updated_alert", "Updated Alert"
         COOLDOWN_SUPPRESSED = "cooldown_suppressed", "Cooldown Suppressed"
+        MAINTENANCE_SUPPRESSED = "maintenance_suppressed", "Maintenance Suppressed"
+        SNOOZE_SUPPRESSED = "snooze_suppressed", "Snooze Suppressed"
+        INSUFFICIENT_TELEMETRY = "insufficient_telemetry", "Insufficient Telemetry"
         REOPENED_ALERT = "reopened_alert", "Reopened Alert"
         RESOLVED_RETAINED = "resolved_retained", "Resolved Retained"
+        AUTO_RESOLVED = "auto_resolved", "Auto Resolved"
+
+    class EvaluationSource(models.TextChoices):
+        TELEMETRY = "telemetry", "Telemetry"
+        SLO_EVALUATION = "slo_evaluation", "SLO Evaluation"
+        SERVICE_HEALTH = "service_health", "Service Health"
+        MANUAL_EVALUATION = "manual_evaluation", "Manual Evaluation"
 
     organization = models.ForeignKey(
         "organizations.Organization",
@@ -634,6 +980,19 @@ class AlertRuleEvaluation(UUIDTimestampedModel):
         blank=True,
         related_name="event_links",
     )
+    suppression_rule = models.ForeignKey(
+        AlertSuppressionRule,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="suppressed_evaluations",
+    )
+    evaluation_source = models.CharField(
+        max_length=32,
+        choices=EvaluationSource.choices,
+        default=EvaluationSource.TELEMETRY,
+        db_index=True,
+    )
     matched = models.BooleanField(default=False, db_index=True)
     outcome = models.CharField(
         max_length=32,
@@ -665,11 +1024,26 @@ class AlertRuleEvaluation(UUIDTimestampedModel):
                         "created_alert",
                         "updated_alert",
                         "cooldown_suppressed",
+                        "maintenance_suppressed",
+                        "snooze_suppressed",
+                        "insufficient_telemetry",
                         "reopened_alert",
                         "resolved_retained",
+                        "auto_resolved",
                     ]
                 ),
                 name="chk_alert_eval_valid_outcome",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    evaluation_source__in=[
+                        "telemetry",
+                        "slo_evaluation",
+                        "service_health",
+                        "manual_evaluation",
+                    ]
+                ),
+                name="chk_alert_eval_valid_source",
             ),
         ]
         indexes = [
@@ -690,9 +1064,17 @@ class AlertRuleEvaluation(UUIDTimestampedModel):
                 raise ValidationError(
                     {"rule": "Evaluation rule must belong to the same organization."}
                 )
-        if self.log_event_id is None and self.metric_point_id is None:
+        if self.evaluation_source not in self.EvaluationSource.values:
             raise ValidationError(
-                {"log_event": "Evaluation requires either a LogEvent or a MetricPoint."}
+                {"evaluation_source": f"Unsupported evaluation_source '{self.evaluation_source}'."}
+            )
+        if (
+            self.evaluation_source == self.EvaluationSource.TELEMETRY
+            and self.log_event_id is None
+            and self.metric_point_id is None
+        ):
+            raise ValidationError(
+                {"log_event": "Telemetry evaluation requires either a LogEvent or a MetricPoint."}
             )
         if self.log_event_id is not None:
             if self.organization_id is not None and self.log_event.organization_id != self.organization_id:
@@ -717,6 +1099,11 @@ class AlertRuleEvaluation(UUIDTimestampedModel):
                 raise ValidationError(
                     {"alert": "Evaluation alert must belong to the same organization."}
                 )
+        if self.suppression_rule_id is not None and self.organization_id is not None:
+            if self.suppression_rule.organization_id != self.organization_id:
+                raise ValidationError(
+                    {"suppression_rule": "Suppression rule must belong to the same organization."}
+                )
 
     def save(self, *args: Any, **kwargs: Any) -> None:
         self.clean()
@@ -728,4 +1115,4 @@ class AlertRuleEvaluation(UUIDTimestampedModel):
         )
 
     def __str__(self) -> str:
-        return f"eval({self.rule_id}, {self.log_event_id}) -> {self.outcome}"
+        return f"eval({self.rule_id}, {self.evaluation_source}) -> {self.outcome}"

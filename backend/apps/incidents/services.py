@@ -1348,6 +1348,8 @@ def get_incident_evidence_and_health_context(
     dep_health_map = compute_services_health_map(
         organization=organization,
         services=visible_dep_services,
+        actor=actor,
+        resource_access_policy=resource_access_policy,
     )
     dependency_impact = analyze_service_impact(
         organization=organization,
@@ -1358,6 +1360,8 @@ def get_incident_evidence_and_health_context(
         permitted_env_ids_by_svc=dep_permitted_envs,
         incident=incident,
         max_depth=6,
+        actor=actor,
+        resource_access_policy=resource_access_policy,
     )
 
     return {
@@ -1480,6 +1484,45 @@ def _lock_incident_for_mutation(
         resource_access_policy=resource_access_policy,
     )
     return locked_org, locked_svc, locked_env, incident, actor_membership
+
+
+def assert_can_update_incident_metadata(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> None:
+    """Enforce incident.update authorization before payload validation on PATCH."""
+    incident = (
+        Incident.objects.select_related("service", "environment")
+        .filter(organization=organization, pk=incident_id)
+        .first()
+    )
+    if incident is None:
+        raise Http404("Incident not found.")
+    try:
+        require_permission(
+            actor,
+            "incident.update",
+            organization,
+            resource=incident.service,
+            environment=incident.environment,
+            require_operational=True,
+            resource_access_policy=resource_access_policy,
+        )
+    except PermissionDenied as exc:
+        _record_denied_if_active_member(
+            organization=organization,
+            actor=actor,
+            action="incident.update_denied",
+            target_type="incident",
+            target_id=incident.id,
+            correlation_id=correlation_id,
+            exc=exc,
+        )
+        raise
 
 
 def update_incident_metadata(
@@ -3047,7 +3090,13 @@ def get_post_incident_review(
         resource_access_policy=resource_access_policy,
     )
     review = (
-        PostIncidentReview.objects.select_related("created_by", "updated_by", "published_by")
+        PostIncidentReview.objects.select_related(
+            "organization",
+            "incident",
+            "created_by",
+            "updated_by",
+            "published_by",
+        )
         .prefetch_related("affected_services")
         .filter(organization=organization, incident=incident)
         .first()
@@ -3211,6 +3260,33 @@ def upsert_post_incident_review(
                             detail="Missing access to one or more specified affected services.",
                             code="permission_denied",
                         )
+                if not is_new:
+                    preserved_hidden = [
+                        existing_svc
+                        for existing_svc in review.affected_services.all()
+                        if existing_svc.id != incident.service_id
+                        and not (
+                            has_permission(
+                                actor,
+                                "service.view",
+                                locked_org,
+                                resource=existing_svc,
+                                resource_access_policy=resource_access_policy,
+                            )
+                            or has_permission(
+                                actor,
+                                "incident.view",
+                                locked_org,
+                                resource=existing_svc,
+                                resource_access_policy=resource_access_policy,
+                            )
+                        )
+                    ]
+                    seen_svc_ids = {s.id for s in services_found}
+                    for hidden_svc in preserved_hidden:
+                        if hidden_svc.id not in seen_svc_ids:
+                            services_found.append(hidden_svc)
+                            seen_svc_ids.add(hidden_svc.id)
                 resolved_affected_services = services_found
             elif default_service_ids is not None:
                 resolved_affected_services = list(
@@ -3258,7 +3334,13 @@ def upsert_post_incident_review(
                 },
             )
             return (
-                PostIncidentReview.objects.select_related("created_by", "updated_by", "published_by")
+                PostIncidentReview.objects.select_related(
+                    "organization",
+                    "incident",
+                    "created_by",
+                    "updated_by",
+                    "published_by",
+                )
                 .prefetch_related("affected_services")
                 .get(pk=review.pk)
             )
@@ -3367,7 +3449,13 @@ def publish_post_incident_review(
                 },
             )
             return (
-                PostIncidentReview.objects.select_related("created_by", "updated_by", "published_by")
+                PostIncidentReview.objects.select_related(
+                    "organization",
+                    "incident",
+                    "created_by",
+                    "updated_by",
+                    "published_by",
+                )
                 .prefetch_related("affected_services")
                 .get(pk=review.pk)
             )
@@ -4252,13 +4340,27 @@ def get_organization_correlation_overview(
     root_cause_counts: dict[str, dict[str, Any]] = {}
     confirmed_count = 0
 
-    for inc in visible_incidents:
-        latest = (
+    visible_ids = [inc.id for inc in visible_incidents]
+    latest_by_incident: dict[uuid.UUID, IncidentRootCauseAssessment] = {}
+    if visible_ids:
+        for row in (
             IncidentRootCauseAssessment.objects.select_related("top_candidate_service")
-            .filter(organization=organization, incident=inc, is_latest=True)
+            .filter(organization=organization, incident_id__in=visible_ids, is_latest=True)
             .order_by("-assessment_version")
-            .first()
-        )
+        ):
+            latest_by_incident.setdefault(row.incident_id, row)
+
+    links_by_incident: dict[uuid.UUID, list[IncidentCorrelationLink]] = {}
+    if visible_ids:
+        for lnk in (
+            IncidentCorrelationLink.objects.select_related("related_alert", "related_incident")
+            .filter(organization=organization, incident_id__in=visible_ids)
+            .exclude(status=IncidentCorrelationLink.Status.REJECTED)
+        ):
+            links_by_incident.setdefault(lnk.incident_id, []).append(lnk)
+
+    for inc in visible_incidents:
+        latest = latest_by_incident.get(inc.id)
         if latest is None:
             latest = evaluate_incident_correlation_and_rca(
                 incident=inc,
@@ -4328,11 +4430,7 @@ def get_organization_correlation_overview(
 
         visible_links_count = sum(
             1
-            for lnk in IncidentCorrelationLink.objects.select_related(
-                "related_alert", "related_incident"
-            )
-            .filter(organization=organization, incident=inc)
-            .exclude(status=IncidentCorrelationLink.Status.REJECTED)
+            for lnk in links_by_incident.get(inc.id, ())
             if (
                 (lnk.related_alert and _can_view_scope(lnk.related_alert.service_id, lnk.related_alert.environment_id))
                 or (lnk.related_incident and _can_view_scope(lnk.related_incident.service_id, lnk.related_incident.environment_id))

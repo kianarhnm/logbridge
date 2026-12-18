@@ -70,6 +70,7 @@ import { ApiServiceSummary, listOrganizationServices } from '../../services/otel
 import { PageHeader } from '../ui/PageHeader';
 import { Modal } from '../ui/Modal';
 import { LiveIncidentCollaborationTab } from '../collaboration/LiveIncidentCollaborationTab';
+import { LiveIncidentRelatedChangesPanel } from '../changes/LiveIncidentRelatedChangesPanel';
 import { LiveIncidentCorrelationPanel } from './LiveIncidentCorrelationPanel';
 import { LiveIncidentPostmortemTab } from './LiveIncidentPostmortemTab';
 
@@ -242,6 +243,7 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
   const [loadErrorStatus, setLoadErrorStatus] = useState<number | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState<boolean>(false);
+  const [changesRefreshNonce, setChangesRefreshNonce] = useState<number>(0);
 
   const initialTabParam = searchParams.get('tab');
   const [activeTab, setActiveTabState] = useState<DetailTab>(
@@ -413,6 +415,29 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
       setAuditLogsDenied(false);
     }
   }, [orgSlug, incidentId, clientOptions, correlationWindowMinutes]);
+
+  const refreshAfterPostmortemUpdate = useCallback(async () => {
+    try {
+      const inc = await getIncident(orgSlug, incidentId, clientOptions);
+      setIncident(inc);
+    } catch {
+      // Preserve active tab UI state if background incident summary refresh fails transiently
+    }
+    await refreshTimelineAndEvidence();
+  }, [orgSlug, incidentId, clientOptions, refreshTimelineAndEvidence]);
+
+  const refreshAfterChangeLink = useCallback(async () => {
+    setChangesRefreshNonce((n) => n + 1);
+    const [tlRes, auditRes] = await Promise.allSettled([
+      listIncidentTimeline(orgSlug, incidentId, clientOptions),
+      listIncidentAuditLogs(orgSlug, incidentId, clientOptions),
+    ]);
+    if (tlRes.status === 'fulfilled') setTimeline(tlRes.value);
+    if (auditRes.status === 'fulfilled') {
+      setAuditLogs(auditRes.value);
+      setAuditLogsDenied(false);
+    }
+  }, [orgSlug, incidentId, clientOptions]);
 
   const refreshCorrelation = useCallback(
     async (minutes = correlationWindowMinutes) => {
@@ -1222,6 +1247,13 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
                 </form>
               )}
             </div>
+
+            {/* Related Changes (Change Impact Analysis integration) */}
+            <LiveIncidentRelatedChangesPanel
+              orgSlug={orgSlug}
+              incidentId={incident.id}
+              onChanged={refreshAfterChangeLink}
+            />
           </div>
 
           <div className="space-y-4">
@@ -1951,7 +1983,8 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
           services={services}
           members={members}
           canEdit={canEditPostmortem}
-          onUpdated={loadAll}
+          onUpdated={refreshAfterPostmortemUpdate}
+          changesRefreshNonce={changesRefreshNonce}
         />
       )}
 

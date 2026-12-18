@@ -82,6 +82,7 @@ NON_OPERATIONAL_READ_PERMISSION_CODES: frozenset[str] = frozenset(
         "slo.view",
         "dependency.view",
         "dependency.analyze",
+        "change.view",
         "audit.view",
     }
 )
@@ -490,6 +491,47 @@ PERMISSION_CATALOG: tuple[PermissionSpec, ...] = (
         ScopeType.ENVIRONMENT,
         is_implemented=True,
     ),
+    # Change Impact Analysis
+    PermissionSpec(
+        "change.view",
+        "View Change Events",
+        "View registered operational changes, metadata, and retained impact analysis snapshots.",
+        "changes",
+        ScopeType.ENVIRONMENT,
+        is_implemented=True,
+    ),
+    PermissionSpec(
+        "change.create",
+        "Create Change Events",
+        "Register new operational change events for permitted services and environments.",
+        "changes",
+        ScopeType.ENVIRONMENT,
+        is_implemented=True,
+    ),
+    PermissionSpec(
+        "change.update",
+        "Update Change Events",
+        "Update change event metadata, lifecycle status, rollback details, and affected services.",
+        "changes",
+        ScopeType.ENVIRONMENT,
+        is_implemented=True,
+    ),
+    PermissionSpec(
+        "change.analyze",
+        "Run Change Impact Analysis",
+        "Execute and persist deterministic change impact analysis snapshots across permitted scopes.",
+        "changes",
+        ScopeType.ENVIRONMENT,
+        is_implemented=True,
+    ),
+    PermissionSpec(
+        "change.link_incident",
+        "Link Incidents to Changes",
+        "Associate or disassociate operational incidents with change events.",
+        "changes",
+        ScopeType.ENVIRONMENT,
+        is_implemented=True,
+    ),
     PermissionSpec(
         "audit.view",
         "View Organization Audit Logs",
@@ -546,6 +588,11 @@ DEFAULT_ORG_ADMIN_PERMISSIONS: tuple[str, ...] = (
     "dependency.update",
     "dependency.archive",
     "dependency.analyze",
+    "change.view",
+    "change.create",
+    "change.update",
+    "change.analyze",
+    "change.link_incident",
     "audit.view",
 )
 

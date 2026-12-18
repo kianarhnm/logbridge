@@ -44,10 +44,13 @@ from apps.integrations.models import (
 )
 from apps.integrations.otlp import (
     NormalizedOtlpMetricPoint,
+    NormalizedOtlpTraceSpan,
     decode_otlp_logs_request,
     decode_otlp_metrics_request,
+    decode_otlp_traces_request,
     serialize_otlp_logs_response,
     serialize_otlp_metrics_response,
+    serialize_otlp_traces_response,
 )
 from apps.integrations.validators import (
     DEFAULT_OTEL_ATTRIBUTE_LIMIT,
@@ -71,6 +74,7 @@ from apps.telemetry.models import (
     MetricPoint,
     MetricSeries,
     RawTelemetryRecord,
+    TraceSpan,
 )
 from apps.telemetry.services import (
     MachineIngestionDecision,
@@ -96,6 +100,9 @@ def ensure_opentelemetry_definition() -> IntegrationDefinition:
         code=OPENTELEMETRY_DEFINITION_CODE
     ).first()
     if definition is not None:
+        if isinstance(definition.supported_signals, list) and "traces" not in definition.supported_signals:
+            definition.supported_signals = list(definition.supported_signals) + ["traces"]
+            definition.save(update_fields=["supported_signals", "updated_at"])
         return definition
     try:
         with transaction.atomic():
@@ -104,11 +111,11 @@ def ensure_opentelemetry_definition() -> IntegrationDefinition:
                 name="OpenTelemetry (OTLP/HTTP)",
                 monitoring_module=CanonicalModule.SOFTWARE,
                 protocol=IntegrationDefinition.Protocol.OTLP_HTTP,
-                supported_signals=["logs", "metrics"],
+                supported_signals=["logs", "metrics", "traces"],
                 is_active=True,
                 description=(
                     "Standard OpenTelemetry Collector / SDK ingestion over OTLP/HTTP "
-                    "(application logs and metrics) scoped per Service and Environment."
+                    "(application logs, metrics, and traces) scoped per Service and Environment."
                 ),
             )
     except IntegrityError:
@@ -2447,6 +2454,224 @@ def ingest_otlp_metrics(
     resp_bytes, resp_ct = serialize_otlp_metrics_response(
         content_type=batch.content_type,
         rejected_data_points=rejected_count,
+        error_message=error_msg,
+    )
+    return resp_bytes, resp_ct, drf_status.HTTP_200_OK
+
+
+def compute_trace_span_fingerprint(
+    *,
+    organization_id: uuid.UUID,
+    service_id: uuid.UUID,
+    environment_id: uuid.UUID,
+    span: NormalizedOtlpTraceSpan,
+) -> str:
+    """Deterministic span identity fingerprint for retry-safe trace deduplication."""
+    basis = {
+        "v": 1,
+        "org": str(organization_id),
+        "svc": str(service_id),
+        "env": str(environment_id),
+        "trace_id": span.trace_id,
+        "span_id": span.span_id,
+        "started_at": span.started_at.astimezone(UTC).isoformat(),
+    }
+    canonical = json.dumps(basis, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def ingest_otlp_traces(
+    *,
+    headers: Any,
+    content_type: str,
+    raw_body: bytes,
+    content_encoding: str = "",
+    query_params: Any | None = None,
+) -> tuple[bytes, str, int]:
+    """End-to-end OTLP/HTTP Traces ingestion into TraceSpan with retry deduplication."""
+    now = timezone.now()
+    credential = authenticate_otlp_credential(headers=headers, query_params=query_params)
+    integration = credential.integration
+
+    decision = evaluate_otlp_machine_policy(credential)
+    if not decision.allowed:
+        _record_integration_failure(
+            integration=integration,
+            credential=credential,
+            code=decision.code,
+            summary=decision.reason,
+            occurred_at=now,
+        )
+        if decision.http_status == drf_status.HTTP_401_UNAUTHORIZED:
+            raise AuthenticationFailed(detail=decision.reason, code=decision.code)
+        raise PermissionDenied(detail=decision.reason, code=decision.code)
+
+    config = integration.config or {}
+    if not config.get("enable_traces", True):
+        msg = "OTLP traces signal is disabled in integration configuration."
+        _record_integration_failure(
+            integration=integration,
+            credential=credential,
+            code="signal_disabled",
+            summary=msg,
+            occurred_at=now,
+        )
+        raise PermissionDenied(detail=msg, code="signal_disabled")
+
+    max_attrs = int(config.get("max_attribute_count", DEFAULT_OTEL_ATTRIBUTE_LIMIT))
+    try:
+        batch = decode_otlp_traces_request(
+            content_type=content_type,
+            raw_body=raw_body,
+            content_encoding=content_encoding,
+            now=now,
+            max_attributes=max_attrs,
+        )
+    except Exception as exc:
+        err_code = _extract_exception_code(exc, default="invalid_otlp_payload")
+        _record_integration_failure(
+            integration=integration,
+            credential=credential,
+            code=str(err_code),
+            summary=str(exc),
+            occurred_at=now,
+        )
+        raise
+
+    raw_record = RawTelemetryRecord(
+        organization=integration.organization,
+        credential=None,
+        integration=integration,
+        integration_credential=credential,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        service=integration.service,
+        environment=integration.environment,
+        source_identifier=OPENTELEMETRY_DEFINITION_CODE,
+        received_at=now,
+        content_type=batch.content_type,
+        payload_bytes=batch.payload_bytes,
+        payload=batch.summary_payload,
+        payload_hash=batch.payload_hash,
+        processing_status=RawTelemetryRecord.ProcessingStatus.RECEIVED,
+        attempt_count=1,
+    )
+    raw_record.save()
+
+    rejected_count = batch.rejected_count
+    rejection_reasons = list(batch.rejection_reasons)
+    accepted_spans: list[TraceSpan] = []
+    deduplicated_count = 0
+
+    with transaction.atomic():
+        for sp in batch.spans:
+            res_ok, res_reason = _matches_strict_resource(config, sp.resource_attributes)
+            if not res_ok:
+                rejected_count += 1
+                if len(rejection_reasons) < 5:
+                    rejection_reasons.append(res_reason)
+                continue
+
+            fp = compute_trace_span_fingerprint(
+                organization_id=integration.organization_id,
+                service_id=integration.service_id,
+                environment_id=integration.environment_id,
+                span=sp,
+            )
+            if TraceSpan.objects.filter(
+                organization_id=integration.organization_id,
+                service_id=integration.service_id,
+                environment_id=integration.environment_id,
+                fingerprint=fp,
+            ).exists():
+                deduplicated_count += 1
+                continue
+
+            span_obj = TraceSpan(
+                organization=integration.organization,
+                service=integration.service,
+                environment=integration.environment,
+                raw_record=raw_record,
+                integration=integration,
+                monitoring_module=CanonicalModule.SOFTWARE,
+                source=OPENTELEMETRY_DEFINITION_CODE,
+                trace_id=sp.trace_id,
+                span_id=sp.span_id,
+                parent_span_id=sp.parent_span_id,
+                name=sp.name,
+                kind=sp.kind,
+                status_code=sp.status_code,
+                status_message=sp.status_message,
+                started_at=sp.started_at,
+                ended_at=sp.ended_at,
+                duration_ms=sp.duration_ms,
+                instrumentation_scope=sp.scope_info,
+                resource_attributes=sp.resource_attributes,
+                attributes=sp.attributes,
+                fingerprint=fp,
+            )
+            try:
+                span_obj.full_clean()
+                with transaction.atomic():
+                    span_obj.save()
+                accepted_spans.append(span_obj)
+            except IntegrityError:
+                deduplicated_count += 1
+            except DjangoValidationError as exc:
+                rejected_count += 1
+                if len(rejection_reasons) < 5:
+                    rejection_reasons.append(str(exc))
+
+        processed_at = timezone.now()
+        if not accepted_spans and deduplicated_count == 0 and rejected_count > 0:
+            raw_record.processing_status = RawTelemetryRecord.ProcessingStatus.FAILED
+            raw_record.failure_reason_code = "otlp_spans_rejected"
+            raw_record.failure_detail = "; ".join(rejection_reasons)[:2000]
+        elif not accepted_spans and deduplicated_count > 0 and rejected_count == 0:
+            raw_record.processing_status = RawTelemetryRecord.ProcessingStatus.DUPLICATE
+        else:
+            raw_record.processing_status = RawTelemetryRecord.ProcessingStatus.PROCESSED
+        raw_record.processed_at = processed_at
+        raw_record.save(
+            update_fields=[
+                "processing_status",
+                "failure_reason_code",
+                "failure_detail",
+                "processed_at",
+                "updated_at",
+            ]
+        )
+
+    if (accepted_spans or deduplicated_count > 0) and rejected_count == 0:
+        _record_integration_success(
+            integration=integration,
+            credential=credential,
+            occurred_at=now,
+        )
+    elif (accepted_spans or deduplicated_count > 0) and rejected_count > 0:
+        _record_integration_partial_success(
+            integration=integration,
+            credential=credential,
+            summary="; ".join(rejection_reasons) or "Some trace spans were rejected.",
+            occurred_at=now,
+        )
+    elif rejected_count > 0:
+        _record_integration_failure(
+            integration=integration,
+            credential=credential,
+            code="otlp_spans_rejected",
+            summary="; ".join(rejection_reasons)[:255] or "All trace spans rejected.",
+            occurred_at=now,
+        )
+    else:
+        _record_integration_noop(
+            credential=credential,
+            occurred_at=now,
+        )
+
+    error_msg = "; ".join(rejection_reasons)
+    resp_bytes, resp_ct = serialize_otlp_traces_response(
+        content_type=batch.content_type,
+        rejected_spans=rejected_count,
         error_message=error_msg,
     )
     return resp_bytes, resp_ct, drf_status.HTTP_200_OK

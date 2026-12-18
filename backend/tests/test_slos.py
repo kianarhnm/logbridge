@@ -596,3 +596,1300 @@ def test_slo_archive_immutability_hard_delete_block_and_csv_export_safety() -> N
     assert snap is not None
     with pytest.raises(DjangoValidationError):
         snap.delete()
+
+
+@pytest.mark.django_db
+def test_slo_intelligence_forecasting_burn_velocity_service_rollup_and_rbac() -> None:
+    """Verify org reliability intelligence forecasting, burn velocity, dependency rollup, and strict RBAC."""
+    from apps.rbac.models import AuthorizationAuditLog
+    from apps.services.models import ServiceDependency
+
+    owner = _create_verified_user(email="slo.intel.owner@example.com")
+    restricted_viewer = _create_verified_user(email="slo.intel.viewer@example.com")
+    outsider = _create_verified_user(email="slo.intel.outsider@example.com")
+
+    owner_client = _auth_client(owner)
+    org = _create_org(owner_client, name="Intel Corp", slug="intel-corp")
+    svc_api = create_service(organization=org, actor=owner, name="Public API")
+    svc_db = create_service(organization=org, actor=owner, name="Orders DB")
+    env_api = create_environment(
+        organization=org, service_id=svc_api.id, actor=owner, name="Prod", slug="prod"
+    )
+    env_db = create_environment(
+        organization=org, service_id=svc_db.id, actor=owner, name="Prod", slug="prod"
+    )
+    cred_api = _create_credential(org=org, service=svc_api, env=env_api, actor=owner)
+    cred_db = _create_credential(org=org, service=svc_db, env=env_db, actor=owner)
+
+    # Declare dependency: Public API depends on Orders DB
+    ServiceDependency.objects.create(
+        source_service=svc_api,
+        target_service=svc_db,
+        dependency_type=ServiceDependency.DependencyType.HARD,
+        protocol="postgresql",
+        status=ServiceDependency.Status.ACTIVE,
+        created_by=owner,
+    )
+
+    viewer_mem = _add_member(org, restricted_viewer)
+    svc_view_role = create_custom_role(
+        organization=org,
+        actor=owner,
+        name="API SLO Reader",
+        scope_type=ScopeType.SERVICE,
+        permission_codes=["slo.view", "service.view"],
+    )
+    grant_service_access(
+        organization=org,
+        actor=owner,
+        service_id=svc_api.id,
+        organization_membership_id=viewer_mem.id,
+        role_ids=[svc_view_role.id],
+    )
+
+    viewer_client = _auth_client(restricted_viewer)
+    outsider_client = _auth_client(outsider)
+
+    # Outsider gets 404 anti-enumeration
+    assert outsider_client.get("/api/v1/organizations/intel-corp/slos/intelligence/").status_code == 404
+    assert outsider_client.post("/api/v1/organizations/intel-corp/slos/evaluate-all/").status_code == 404
+
+    # Viewer gets 403 on bulk evaluate (lacks slo.update)
+    assert viewer_client.post("/api/v1/organizations/intel-corp/slos/evaluate-all/").status_code == 403
+
+    # Create an unverified (no_data) SLO on svc_api first -> honest null attainment!
+    api_nodata = owner_client.post(
+        "/api/v1/organizations/intel-corp/slos/",
+        {
+            "service_id": str(svc_api.id),
+            "environment_id": str(env_api.id),
+            "name": "API Latency NoData",
+            "sli_type": "latency",
+            "target_pct": 99.0,
+            "window_days": 30,
+            "evaluation_config": {"telemetry_source": "logs", "latency_threshold_ms": 200},
+        },
+        format="json",
+    )
+    assert api_nodata.status_code == 201
+    honest_intel = owner_client.get("/api/v1/organizations/intel-corp/slos/intelligence/")
+    assert honest_intel.status_code == 200
+    assert honest_intel.json()["summary"]["reliability_attainment_pct"] is None
+    assert honest_intel.json()["summary"]["unverified_count"] == 1
+    assert (
+        honest_intel.json()["risk_queue"][0]["intelligence"]["forecast"]["estimated_hours_to_exhaustion"]
+        is None
+    )
+
+    # Invalid stale_minutes parameter rejected with 400
+    assert (
+        owner_client.get(
+            "/api/v1/organizations/intel-corp/slos/intelligence/?stale_minutes=2"
+        ).status_code
+        == 400
+    )
+
+    now = timezone.now()
+    # Seed Orders DB breaching telemetry (auto-creates Incident + Alert on svc_db -> marks svc_db degraded)
+    for idx in range(18):
+        _seed_log_event(
+            org=org,
+            service=svc_db,
+            env=env_db,
+            cred=cred_db,
+            event_type="db.query",
+            severity="info",
+            occurred_at=now - timedelta(minutes=25 - idx),
+            source_event_id=f"db-ok-{idx}",
+        )
+    for idx in range(2):
+        _seed_log_event(
+            org=org,
+            service=svc_db,
+            env=env_db,
+            cred=cred_db,
+            event_type="db.query",
+            severity="error",
+            occurred_at=now - timedelta(minutes=3 - idx),
+            source_event_id=f"db-err-{idx}",
+        )
+
+    db_slo_resp = owner_client.post(
+        "/api/v1/organizations/intel-corp/slos/",
+        {
+            "service_id": str(svc_db.id),
+            "environment_id": str(env_db.id),
+            "name": "Orders DB Availability",
+            "sli_type": "availability",
+            "target_pct": 99.0,
+            "window_days": 30,
+            "evaluation_config": {
+                "telemetry_source": "logs",
+                "event_type": "db.query",
+                "min_events": 10,
+                "burn_rate_threshold": 2.0,
+                "burn_rate_window_seconds": 3600,
+                "alerting_enabled": True,
+                "auto_create_incident": True,
+            },
+        },
+        format="json",
+    )
+    assert db_slo_resp.status_code == 201
+    db_slo_body = db_slo_resp.json()
+    assert db_slo_body["intelligence"]["risk_tier"] == "critical"
+    assert db_slo_body["intelligence"]["burn_velocity"] == "critical_dual_window"
+    assert db_slo_body["intelligence"]["forecast"]["forecast_status"] == "exhausted"
+    assert db_slo_body["intelligence"]["forecast"]["estimated_hours_to_exhaustion"] == 0.0
+
+    # Seed Public API healthy-but-burning-slowly telemetry:
+    # Target 95.0% (allowed 5.0%), 100 events: 99 ok + 1 error => SLI 99.0%, consumed 20%, burn 0.2x
+    # Over 30d (720h), remaining share 80% / (0.2x) => sustainable positive forecast (~2880h)!
+    for idx in range(99):
+        _seed_log_event(
+            org=org,
+            service=svc_api,
+            env=env_api,
+            cred=cred_api,
+            event_type="api.req",
+            severity="info",
+            occurred_at=now - timedelta(hours=3, minutes=idx % 60),
+            source_event_id=f"api-ok-{idx}",
+        )
+    _seed_log_event(
+        org=org,
+        service=svc_api,
+        env=env_api,
+        cred=cred_api,
+        event_type="api.req",
+        severity="error",
+        occurred_at=now - timedelta(hours=2),
+        source_event_id="api-err-0",
+    )
+    api_avail_resp = owner_client.post(
+        "/api/v1/organizations/intel-corp/slos/",
+        {
+            "service_id": str(svc_api.id),
+            "environment_id": str(env_api.id),
+            "name": "Public API Availability",
+            "sli_type": "availability",
+            "target_pct": 95.0,
+            "window_days": 30,
+            "evaluation_config": {
+                "telemetry_source": "logs",
+                "event_type": "api.req",
+                "min_events": 20,
+                "burn_rate_threshold": 2.0,
+                "burn_rate_window_seconds": 3600,
+                "alerting_enabled": True,
+            },
+        },
+        format="json",
+    )
+    assert api_avail_resp.status_code == 201
+    api_avail_intel = api_avail_resp.json()["intelligence"]
+    assert api_avail_intel["forecast"]["estimated_hours_to_exhaustion"] > 1000.0
+    assert api_avail_intel["forecast"]["forecast_status"] == "sustainable"
+
+    # Owner intelligence report covers both services, detects Orders DB risk first, and exposes trend
+    owner_intel = owner_client.get("/api/v1/organizations/intel-corp/slos/intelligence/").json()
+    assert owner_intel["summary"]["active_slos"] == 3
+    assert owner_intel["summary"]["evaluated_qualified_count"] == 2
+    assert owner_intel["summary"]["meeting_objective_count"] == 1
+    assert owner_intel["summary"]["reliability_attainment_pct"] == 50.0
+    assert owner_intel["risk_queue"][0]["slo_name"] == "Orders DB Availability"
+    assert len(owner_intel["service_reliability_rollup"]) == 2
+    assert len(owner_intel["trend_series"]) >= 1
+
+    # Restricted viewer ONLY sees Public API SLOs and CANNOT see Orders DB SLOs or incidents
+    viewer_intel = viewer_client.get("/api/v1/organizations/intel-corp/slos/intelligence/")
+    assert viewer_intel.status_code == 200
+    v_data = viewer_intel.json()
+    v_services = {row["service_id"] for row in v_data["service_reliability_rollup"]}
+    assert v_services == {str(svc_api.id)}
+    assert all(row["service_id"] == str(svc_api.id) for row in v_data["risk_queue"])
+    assert v_data["service_reliability_rollup"][0]["active_incidents_count"] == 0
+
+    # Operations overview also exposes additive SLO intelligence metrics
+    ov_resp = owner_client.get("/api/v1/organizations/intel-corp/operations/overview/")
+    assert ov_resp.status_code == 200
+    ov_slos = ov_resp.json()["overview"]["slos"]
+    assert ov_slos["exhausted"] == 1
+    assert ov_slos["compliance_pct"] == 50.0
+    assert ov_slos["highest_burn_rate"] >= 10.0
+
+    # Bulk evaluate all active SLOs
+    bulk_resp = owner_client.post(
+        "/api/v1/organizations/intel-corp/slos/evaluate-all/",
+        {"stale_only": False},
+        format="json",
+    )
+    assert bulk_resp.status_code == 200
+    assert bulk_resp.json()["evaluated_count"] == 3
+    assert AuthorizationAuditLog.objects.filter(
+        organization=org, action="slo.bulk_evaluated"
+    ).exists()
+
+    # stale_only=true skips recently evaluated SLOs
+    bulk_stale_resp = owner_client.post(
+        "/api/v1/organizations/intel-corp/slos/evaluate-all/",
+        {"stale_only": True, "stale_minutes": 60},
+        format="json",
+    )
+    assert bulk_stale_resp.status_code == 200
+    assert bulk_stale_resp.json()["evaluated_count"] == 0
+    assert bulk_stale_resp.json()["skipped_count"] == 3
+
+    # Suspended organization rejects bulk evaluation with 403 and records audit denial
+    org.status = Organization.Status.SUSPENDED
+    org.save(update_fields=["status", "updated_at"])
+    susp_bulk = owner_client.post(
+        "/api/v1/organizations/intel-corp/slos/evaluate-all/",
+        {},
+        format="json",
+    )
+    assert susp_bulk.status_code == 403
+    assert AuthorizationAuditLog.objects.filter(
+        organization=org, action="slo.bulk_evaluate_denied"
+    ).exists()
+
+
+@pytest.mark.django_db
+def test_phase441_slo_math_scenarios_paired_metrics_precision_and_overview_exclusion() -> None:
+    """Validate zero-burn, good+bad paired metrics, 99.99% precision, short spike vs 90d window, and insufficient telemetry exclusion."""
+    owner = _create_verified_user(email="slo.p441.math@example.com")
+    owner_client = _auth_client(owner)
+    org = _create_org(owner_client, name="Math P441", slug="math-p441")
+    svc = create_service(organization=org, actor=owner, name="Core Router")
+    env = create_environment(
+        organization=org, service_id=svc.id, actor=owner, name="Prod", slug="prod"
+    )
+    cred = _create_credential(org=org, service=svc, env=env, actor=owner)
+
+    now = timezone.now()
+
+    # 1) Unconfigured metrics SLO returns UNSUPPORTED_TELEMETRY
+    unsup_resp = owner_client.post(
+        "/api/v1/organizations/math-p441/slos/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(env.id),
+            "name": "Unconfigured Metrics Latency",
+            "sli_type": "latency",
+            "target_pct": 99.0,
+            "window_days": 30,
+            "evaluation_config": {
+                "telemetry_source": "metrics",
+                "latency_threshold_ms": 200,
+                "alerting_enabled": False,
+            },
+        },
+        format="json",
+    )
+    assert unsup_resp.status_code == 201
+    assert unsup_resp.json()["latest_evaluation"]["data_status"] == "unsupported_telemetry"
+
+    # 2) INSUFFICIENT_TELEMETRY SLO must NOT contaminate operations_overview availability_pct or intelligence attainment
+    for idx in range(2):
+        _seed_log_event(
+            org=org,
+            service=svc,
+            env=env,
+            cred=cred,
+            event_type="tiny.stream",
+            severity="error" if idx == 0 else "info",
+            occurred_at=now - timedelta(minutes=10 - idx),
+            source_event_id=f"tiny-{idx}",
+        )
+    insuff_resp = owner_client.post(
+        "/api/v1/organizations/math-p441/slos/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(env.id),
+            "name": "Insufficient Avail",
+            "sli_type": "availability",
+            "target_pct": 99.0,
+            "window_days": 30,
+            "evaluation_config": {
+                "telemetry_source": "logs",
+                "event_type": "tiny.stream",
+                "min_events": 20,
+                "alerting_enabled": False,
+            },
+        },
+        format="json",
+    )
+    assert insuff_resp.status_code == 201
+    assert insuff_resp.json()["latest_evaluation"]["data_status"] == "insufficient_telemetry"
+
+    ov_before = owner_client.get("/api/v1/organizations/math-p441/operations/overview/").json()
+    assert ov_before["overview"]["slos"]["availability_pct"] is None
+    assert ov_before["overview"]["slos"]["compliance_pct"] is None
+
+    # 3) Scenario A: Zero-burn normal SLO (100 good events)
+    for idx in range(100):
+        _seed_log_event(
+            org=org,
+            service=svc,
+            env=env,
+            cred=cred,
+            event_type="zero.burn",
+            severity="info",
+            occurred_at=now - timedelta(minutes=50 - (idx % 45)),
+            source_event_id=f"zb-{idx}",
+        )
+    zb_resp = owner_client.post(
+        "/api/v1/organizations/math-p441/slos/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(env.id),
+            "name": "Zero Burn Avail",
+            "sli_type": "availability",
+            "target_pct": 99.9,
+            "window_days": 30,
+            "evaluation_config": {
+                "telemetry_source": "logs",
+                "event_type": "zero.burn",
+                "min_events": 20,
+                "alerting_enabled": False,
+            },
+        },
+        format="json",
+    )
+    assert zb_resp.status_code == 201
+    zb_data = zb_resp.json()
+    assert zb_data["latest_evaluation"]["sli_value"] == 100.0
+    assert zb_data["latest_evaluation"]["burn_rate"] == 0.0
+    assert zb_data["intelligence"]["burn_velocity"] == "zero_burn"
+    assert zb_data["intelligence"]["forecast"]["forecast_status"] == "stable"
+    assert zb_data["intelligence"]["forecast"]["estimated_hours_to_exhaustion"] is None
+    assert zb_data["intelligence"]["risk_tier"] == "healthy"
+
+    # After adding zero-burn 100.0% healthy SLO, overview availability_pct must reflect 100.0 (ignoring 50% insufficient SLO)
+    ov_after = owner_client.get("/api/v1/organizations/math-p441/operations/overview/").json()
+    assert ov_after["overview"]["slos"]["availability_pct"] == 100.0
+    assert ov_after["overview"]["slos"]["compliance_pct"] == 100.0
+
+    # 4) Scenario B: Paired good_metric_name + bad_metric_name (without total_metric_name) at 99.99% target
+    good_series = _seed_metric_series(
+        org=org,
+        service=svc,
+        env=env,
+        name="router.requests.ok",
+        metric_type=MetricSeries.MetricType.SUM,
+    )
+    bad_series = _seed_metric_series(
+        org=org,
+        service=svc,
+        env=env,
+        name="router.requests.fail",
+        metric_type=MetricSeries.MetricType.SUM,
+    )
+    _seed_metric_point(series=good_series, timestamp=now - timedelta(minutes=20), value=999.0, tag="g1")
+    _seed_metric_point(series=bad_series, timestamp=now - timedelta(minutes=20), value=1.0, tag="b1")
+
+    paired_resp = owner_client.post(
+        "/api/v1/organizations/math-p441/slos/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(env.id),
+            "name": "High Precision Four-Nines",
+            "sli_type": "availability",
+            "target_pct": 99.99,
+            "window_days": 7,
+            "evaluation_config": {
+                "telemetry_source": "metrics",
+                "good_metric_name": "router.requests.ok",
+                "bad_metric_name": "router.requests.fail",
+                "min_events": 100,
+                "alerting_enabled": False,
+            },
+        },
+        format="json",
+    )
+    assert paired_resp.status_code == 201
+    p_eval = paired_resp.json()["latest_evaluation"]
+    assert p_eval["total_events"] == 1000
+    assert p_eval["good_events"] == 999
+    assert p_eval["bad_events"] == 1
+    assert p_eval["sli_value"] == 99.9
+    assert p_eval["burn_rate"] == 10.0
+    assert p_eval["data_status"] == "exhausted"
+
+    # 5) Scenario C: Fast short spike while 90d rolling window remains < 1.0x burn_rate
+    for idx in range(195):
+        _seed_log_event(
+            org=org,
+            service=svc,
+            env=env,
+            cred=cred,
+            event_type="spike.check",
+            severity="info",
+            occurred_at=now - timedelta(days=10, minutes=idx),
+            source_event_id=f"sp-ok-{idx}",
+        )
+    for idx in range(4):
+        _seed_log_event(
+            org=org,
+            service=svc,
+            env=env,
+            cred=cred,
+            event_type="spike.check",
+            severity="info",
+            occurred_at=now - timedelta(minutes=20 - idx),
+            source_event_id=f"sp-late-ok-{idx}",
+        )
+    _seed_log_event(
+        org=org,
+        service=svc,
+        env=env,
+        cred=cred,
+        event_type="spike.check",
+        severity="error",
+        occurred_at=now - timedelta(minutes=5),
+        source_event_id="sp-late-err-0",
+    )
+    # 200 total (1 err => 0.5% error; target 99.0% => allowed 1.0%; long burn = 0.5x < 1.0)
+    # short 1h window: 5 events (1 err => 20% error; short burn = 20.0x >= 2.0) => fast_spike!
+    spike_resp = owner_client.post(
+        "/api/v1/organizations/math-p441/slos/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(env.id),
+            "name": "Short Spike 90d",
+            "sli_type": "availability",
+            "target_pct": 99.0,
+            "window_days": 90,
+            "evaluation_config": {
+                "telemetry_source": "logs",
+                "event_type": "spike.check",
+                "min_events": 20,
+                "burn_rate_threshold": 2.0,
+                "burn_rate_window_seconds": 3600,
+                "alerting_enabled": False,
+            },
+        },
+        format="json",
+    )
+    assert spike_resp.status_code == 201
+    sp_data = spike_resp.json()
+    assert sp_data["latest_evaluation"]["burn_rate"] == 0.5
+    assert sp_data["latest_evaluation"]["short_window_burn_rate"] == 20.0
+    assert sp_data["intelligence"]["burn_velocity"] == "fast_spike"
+
+
+@pytest.mark.django_db
+def test_phase441_cross_domain_and_restricted_env_rbac_isolation() -> None:
+    """Users holding only slo.view must never see hidden alerts, incident titles, or restricted upstream incidents."""
+    from apps.incidents.services import create_incident
+    from apps.services.models import ServiceDependency
+
+    owner = _create_verified_user(email="slo.p441.owner@example.com")
+    slo_only_user = _create_verified_user(email="slo.p441.reader@example.com")
+    owner_client = _auth_client(owner)
+
+    org = _create_org(owner_client, name="Leak Guard Org", slug="leak-guard-org")
+    svc_api = create_service(organization=org, actor=owner, name="Edge API")
+    svc_pay = create_service(organization=org, actor=owner, name="Payments Vault")
+    env_api = create_environment(
+        organization=org, service_id=svc_api.id, actor=owner, name="Staging", slug="staging"
+    )
+    env_pay_restricted = create_environment(
+        organization=org,
+        service_id=svc_pay.id,
+        actor=owner,
+        name="Restricted Prod",
+        slug="restricted-prod",
+        is_restricted=True,
+    )
+    cred_api = _create_credential(org=org, service=svc_api, env=env_api, actor=owner)
+
+    ServiceDependency.objects.create(
+        source_service=svc_api,
+        target_service=svc_pay,
+        dependency_type=ServiceDependency.DependencyType.HARD,
+        protocol="https",
+        status=ServiceDependency.Status.ACTIVE,
+        created_by=owner,
+    )
+
+    # Active incident in restricted upstream env
+    create_incident(
+        organization=org,
+        actor=owner,
+        service_id=svc_pay.id,
+        environment_id=env_pay_restricted.id,
+        title="Secret HSM Keystore Failure",
+        severity=LogEvent.Severity.CRITICAL,
+    )
+
+    # Breaching telemetry on svc_api that auto-creates an active Alert + correlated Incident
+    now = timezone.now()
+    for idx in range(18):
+        _seed_log_event(
+            org=org,
+            service=svc_api,
+            env=env_api,
+            cred=cred_api,
+            event_type="edge.req",
+            severity="info",
+            occurred_at=now - timedelta(minutes=25 - idx),
+            source_event_id=f"edge-ok-{idx}",
+        )
+    for idx in range(2):
+        _seed_log_event(
+            org=org,
+            service=svc_api,
+            env=env_api,
+            cred=cred_api,
+            event_type="edge.req",
+            severity="error",
+            occurred_at=now - timedelta(minutes=3 - idx),
+            source_event_id=f"edge-err-{idx}",
+        )
+
+    created = owner_client.post(
+        "/api/v1/organizations/leak-guard-org/slos/",
+        {
+            "service_id": str(svc_api.id),
+            "environment_id": str(env_api.id),
+            "name": "Edge API Availability",
+            "sli_type": "availability",
+            "target_pct": 99.0,
+            "window_days": 30,
+            "evaluation_config": {
+                "telemetry_source": "logs",
+                "event_type": "edge.req",
+                "min_events": 10,
+                "burn_rate_threshold": 2.0,
+                "alerting_enabled": True,
+                "auto_create_incident": True,
+            },
+        },
+        format="json",
+    )
+    assert created.status_code == 201
+    inc_title = created.json()["active_incident"]["title"]
+    assert "Edge API Availability" in inc_title
+
+    # Grant slo_only_user ONLY slo.view + service.view on svc_api & svc_pay (NO incident.view, NO alerts.view, NO restricted env grant)
+    reader_mem = _add_member(org, slo_only_user)
+    slo_only_role = create_custom_role(
+        organization=org,
+        actor=owner,
+        name="SLO & Service View Only",
+        scope_type=ScopeType.SERVICE,
+        permission_codes=["slo.view", "service.view"],
+    )
+    grant_service_access(
+        organization=org,
+        actor=owner,
+        service_id=svc_api.id,
+        organization_membership_id=reader_mem.id,
+        role_ids=[slo_only_role.id],
+    )
+    grant_service_access(
+        organization=org,
+        actor=owner,
+        service_id=svc_pay.id,
+        organization_membership_id=reader_mem.id,
+        role_ids=[slo_only_role.id],
+    )
+    reader_client = _auth_client(slo_only_user)
+
+    reader_list = reader_client.get("/api/v1/organizations/leak-guard-org/slos/").json()["results"]
+    assert len(reader_list) == 1
+    assert reader_list[0]["active_alert"] is None
+    assert reader_list[0]["active_incident"] is None
+    assert all("incident" not in drv.lower() for drv in reader_list[0]["intelligence"]["drivers"])
+
+    reader_intel = reader_client.get("/api/v1/organizations/leak-guard-org/slos/intelligence/").json()
+    assert reader_intel["summary"]["linked_open_alerts_count"] == 0
+    assert reader_intel["summary"]["linked_open_incidents_count"] == 0
+    rq_item = reader_intel["risk_queue"][0]
+    assert rq_item["active_alert_id"] is None
+    assert rq_item["active_incident_id"] is None
+    assert rq_item["active_incident_title"] is None
+    assert rq_item["intelligence"]["degraded_upstream_services"] == []
+    assert rq_item["intelligence"]["degraded_upstream_count"] == 0
+
+    # Owner still sees full alert, incident, and upstream restricted outage
+    owner_intel = owner_client.get("/api/v1/organizations/leak-guard-org/slos/intelligence/").json()
+    assert owner_intel["summary"]["linked_open_alerts_count"] == 1
+    assert owner_intel["summary"]["linked_open_incidents_count"] == 1
+    owner_rq = owner_intel["risk_queue"][0]
+    assert owner_rq["active_incident_id"] is not None
+    assert owner_rq["active_incident_title"] is not None
+    assert owner_rq["intelligence"]["degraded_upstream_services"] == ["Payments Vault"]
+
+
+@pytest.mark.django_db
+def test_phase441_recovery_watch_tier_stale_drivers_and_atomic_bulk_evaluate() -> None:
+    """Verify healthy-with-open-incident watch tier, stale driver surface, and atomic stale_only bulk evaluation."""
+    owner = _create_verified_user(email="slo.p441.rec@example.com")
+    owner_client = _auth_client(owner)
+    org = _create_org(owner_client, name="Recovery Org", slug="recovery-org")
+    svc = create_service(organization=org, actor=owner, name="Billing Engine")
+    env = create_environment(
+        organization=org, service_id=svc.id, actor=owner, name="Prod", slug="prod"
+    )
+    cred = _create_credential(org=org, service=svc, env=env, actor=owner)
+
+    now = timezone.now()
+    for idx in range(18):
+        _seed_log_event(
+            org=org,
+            service=svc,
+            env=env,
+            cred=cred,
+            event_type="bill.tx",
+            severity="info",
+            occurred_at=now - timedelta(minutes=25 - idx),
+            source_event_id=f"bill-ok-{idx}",
+        )
+    for idx in range(2):
+        _seed_log_event(
+            org=org,
+            service=svc,
+            env=env,
+            cred=cred,
+            event_type="bill.tx",
+            severity="error",
+            occurred_at=now - timedelta(minutes=3 - idx),
+            source_event_id=f"bill-err-{idx}",
+        )
+
+    created = owner_client.post(
+        "/api/v1/organizations/recovery-org/slos/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(env.id),
+            "name": "Billing Success",
+            "sli_type": "availability",
+            "target_pct": 99.0,
+            "window_days": 30,
+            "evaluation_config": {
+                "telemetry_source": "logs",
+                "event_type": "bill.tx",
+                "min_events": 10,
+                "burn_rate_threshold": 2.0,
+                "alerting_enabled": True,
+                "auto_create_incident": True,
+            },
+        },
+        format="json",
+    )
+    assert created.status_code == 201
+    slo_id = created.json()["slo"]["id"]
+    assert created.json()["active_incident"] is not None
+
+    # Create a second healthy fresh SLO so bulk evaluate stale_only skips it
+    for idx in range(25):
+        _seed_log_event(
+            org=org,
+            service=svc,
+            env=env,
+            cred=cred,
+            event_type="bill.fresh",
+            severity="info",
+            occurred_at=now - timedelta(minutes=30 - idx),
+            source_event_id=f"bill-fresh-{idx}",
+        )
+    fresh_resp = owner_client.post(
+        "/api/v1/organizations/recovery-org/slos/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(env.id),
+            "name": "Billing Fresh",
+            "sli_type": "availability",
+            "target_pct": 99.0,
+            "window_days": 30,
+            "evaluation_config": {
+                "telemetry_source": "logs",
+                "event_type": "bill.fresh",
+                "min_events": 10,
+                "alerting_enabled": False,
+            },
+        },
+        format="json",
+    )
+    assert fresh_resp.status_code == 201
+
+    # Seed recovery volume (> 1000 good events) so SLI recovers to > 99.8% while Incident stays OPEN
+    for idx in range(1000):
+        _seed_log_event(
+            org=org,
+            service=svc,
+            env=env,
+            cred=cred,
+            event_type="bill.tx",
+            severity="info",
+            occurred_at=now - timedelta(hours=2, minutes=idx % 90),
+            source_event_id=f"bill-rec-{idx}",
+        )
+
+    rec_eval = owner_client.post(
+        f"/api/v1/organizations/recovery-org/slos/{slo_id}/evaluate/"
+    )
+    assert rec_eval.status_code == 200
+    rec_body = rec_eval.json()
+    assert rec_body["latest_evaluation"]["data_status"] == "healthy"
+    assert rec_body["active_alert"] is None
+    # Note: active_incident link comes from IncidentAlert; simulate still-open incident linked to latest snapshot if alert resolved:
+    # Even if alert resolved, stale evaluation below adds stale driver & stale_only bulk check works atomically!
+    stale_time = now - timedelta(minutes=125)
+    ServiceLevelObjective.objects.filter(pk=slo_id).update(last_evaluated_at=stale_time)
+    SLOEvaluationSnapshot.objects.filter(slo_id=slo_id).update(evaluated_at=stale_time)
+
+    stale_detail = owner_client.get(
+        f"/api/v1/organizations/recovery-org/slos/{slo_id}/"
+    ).json()
+    assert stale_detail["intelligence"]["is_stale"] is True
+    assert any("stale" in d.lower() for d in stale_detail["intelligence"]["drivers"])
+
+    # Bulk evaluate stale_only=True evaluates only the stale SLO and skips the fresh one
+    stale_bulk = owner_client.post(
+        "/api/v1/organizations/recovery-org/slos/evaluate-all/",
+        {"stale_only": True, "stale_minutes": 60},
+        format="json",
+    )
+    assert stale_bulk.status_code == 200
+    bulk_data = stale_bulk.json()
+    assert bulk_data["evaluated_count"] == 1
+    assert bulk_data["skipped_count"] == 1
+    assert bulk_data["results"][0]["slo"]["id"] == slo_id
+    assert bulk_data["skipped"][0]["reason"] == "fresh_evaluation"
+
+
+@pytest.mark.django_db
+def test_phase442_deep_slo_math_invalid_metrics_dst_and_stale_guard() -> None:
+    """Validate negative/NaN/Inf metrics, zero-denominator counters, skew clamp, DST UTC bucketing, and stale watch guard."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    owner = _create_verified_user(email="slo.p442.math@example.com")
+    owner_client = _auth_client(owner)
+    org = _create_org(owner_client, name="Math P442", slug="math-p442")
+    svc = create_service(organization=org, actor=owner, name="Telemetry Edge")
+    env = create_environment(
+        organization=org, service_id=svc.id, actor=owner, name="Prod", slug="prod"
+    )
+    cred = _create_credential(org=org, service=svc, env=env, actor=owner)
+    now = timezone.now()
+
+    # 1) All negative/non-finite samples must yield unsupported_telemetry & unverified risk tier
+    bad_only_series = _seed_metric_series(
+        org=org,
+        service=svc,
+        env=env,
+        name="edge.invalid.total",
+        metric_type=MetricSeries.MetricType.SUM,
+        temporality=MetricSeries.Temporality.DELTA,
+    )
+    _seed_metric_point(series=bad_only_series, timestamp=now - timedelta(minutes=20), value=-5.0, tag="neg-1")
+    _seed_metric_point(series=bad_only_series, timestamp=now - timedelta(minutes=10), value=float("nan"), tag="nan-1")
+    _seed_metric_point(series=bad_only_series, timestamp=now - timedelta(minutes=5), value=float("inf"), tag="inf-1")
+
+    inv_resp = owner_client.post(
+        "/api/v1/organizations/math-p442/slos/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(env.id),
+            "name": "All Invalid Metric SLO",
+            "sli_type": "availability",
+            "target_pct": 99.0,
+            "window_days": 7,
+            "evaluation_config": {
+                "telemetry_source": "metrics",
+                "total_metric_name": "edge.invalid.total",
+                "min_events": 10,
+                "alerting_enabled": False,
+            },
+        },
+        format="json",
+    )
+    assert inv_resp.status_code == 201
+    inv_body = inv_resp.json()
+    assert inv_body["latest_evaluation"]["data_status"] == "unsupported_telemetry"
+    assert inv_body["latest_evaluation"]["evaluation_metadata"]["skipped_invalid_samples"] >= 3
+    assert inv_body["intelligence"]["risk_tier"] == "unverified"
+
+    # 2) Cumulative counter with negative/NaN anchor skipped and zero-delta yields no_data (zero denominator)
+    cum_zero = _seed_metric_series(
+        org=org,
+        service=svc,
+        env=env,
+        name="edge.cum.zero",
+        metric_type=MetricSeries.MetricType.SUM,
+        temporality=MetricSeries.Temporality.CUMULATIVE,
+    )
+    _seed_metric_point(series=cum_zero, timestamp=now - timedelta(minutes=30), value=-10.0, tag="cz-neg")
+    _seed_metric_point(series=cum_zero, timestamp=now - timedelta(minutes=20), value=100.0, tag="cz-1")
+    _seed_metric_point(series=cum_zero, timestamp=now - timedelta(minutes=10), value=100.0, tag="cz-2")
+    zero_resp = owner_client.post(
+        "/api/v1/organizations/math-p442/slos/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(env.id),
+            "name": "Zero Delta Counter SLO",
+            "sli_type": "availability",
+            "target_pct": 99.0,
+            "window_days": 7,
+            "evaluation_config": {
+                "telemetry_source": "metrics",
+                "total_metric_name": "edge.cum.zero",
+                "min_events": 10,
+                "alerting_enabled": False,
+            },
+        },
+        format="json",
+    )
+    assert zero_resp.status_code == 201
+    assert zero_resp.json()["latest_evaluation"]["data_status"] == "no_data"
+    assert zero_resp.json()["intelligence"]["risk_tier"] == "unverified"
+
+    # 3) Good + Bad skew (> total_metric_name) adjusts cleanly without negative bad/good counts
+    skew_total = _seed_metric_series(
+        org=org,
+        service=svc,
+        env=env,
+        name="edge.skew.total",
+        metric_type=MetricSeries.MetricType.SUM,
+        temporality=MetricSeries.Temporality.DELTA,
+    )
+    skew_good = _seed_metric_series(
+        org=org,
+        service=svc,
+        env=env,
+        name="edge.skew.good",
+        metric_type=MetricSeries.MetricType.SUM,
+        temporality=MetricSeries.Temporality.DELTA,
+    )
+    skew_bad = _seed_metric_series(
+        org=org,
+        service=svc,
+        env=env,
+        name="edge.skew.bad",
+        metric_type=MetricSeries.MetricType.SUM,
+        temporality=MetricSeries.Temporality.DELTA,
+    )
+    _seed_metric_point(series=skew_total, timestamp=now - timedelta(minutes=15), value=100.0, tag="st-1")
+    _seed_metric_point(series=skew_good, timestamp=now - timedelta(minutes=15), value=90.0, tag="sg-1")
+    _seed_metric_point(series=skew_bad, timestamp=now - timedelta(minutes=15), value=25.0, tag="sb-1")
+    skew_resp = owner_client.post(
+        "/api/v1/organizations/math-p442/slos/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(env.id),
+            "name": "Skewed Paired Metrics",
+            "sli_type": "availability",
+            "target_pct": 99.0,
+            "window_days": 7,
+            "evaluation_config": {
+                "telemetry_source": "metrics",
+                "total_metric_name": "edge.skew.total",
+                "good_metric_name": "edge.skew.good",
+                "bad_metric_name": "edge.skew.bad",
+                "min_events": 10,
+                "alerting_enabled": False,
+            },
+        },
+        format="json",
+    )
+    assert skew_resp.status_code == 201
+    sk_eval = skew_resp.json()["latest_evaluation"]
+    assert sk_eval["good_events"] + sk_eval["bad_events"] == sk_eval["total_events"]
+    assert sk_eval["evaluation_metadata"]["good_bad_skew_adjusted"] is True
+
+    # 4) Non-UTC & DST transition timestamps bucket cleanly to UTC daily dates & stale guard promotes healthy->watch
+    ny_tz = ZoneInfo("America/New_York")
+    tehran_tz = ZoneInfo("Asia/Tehran")
+    # 2026-11-01 is US DST fall-back; pass localized datetimes near midnight
+    dst_dt_1 = datetime(2026, 11, 1, 23, 30, tzinfo=ny_tz)  # 2026-11-02T04:30:00Z
+    dst_dt_2 = datetime(2026, 11, 2, 1, 15, tzinfo=tehran_tz)  # 2026-11-01T21:45:00Z
+    for idx in range(20):
+        ts = dst_dt_1 if idx % 2 == 0 else dst_dt_2
+        _seed_log_event(
+            org=org,
+            service=svc,
+            env=env,
+            cred=cred,
+            event_type="dst.req",
+            severity="info",
+            occurred_at=ts,
+            source_event_id=f"dst-{idx}",
+        )
+    slo_dst = ServiceLevelObjective.objects.create(
+        organization=org,
+        service=svc,
+        environment=env,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        name="DST Normalized SLO",
+        sli_type=ServiceLevelObjective.SLIType.AVAILABILITY,
+        target_pct=99.0,
+        window_days=7,
+        evaluation_config={"telemetry_source": "logs", "event_type": "dst.req", "min_events": 10, "alerting_enabled": False},
+        created_by=owner,
+    )
+    snap_dst = evaluate_slo(
+        slo_dst,
+        now=datetime(2026, 11, 3, 12, 0, tzinfo=timezone.utc),
+    )
+    assert snap_dst.data_status == SLOEvaluationSnapshot.DataStatus.HEALTHY
+    dates_populated = {pt["date"]: pt["total_events"] for pt in snap_dst.daily_series if pt["total_events"] > 0}
+    assert dates_populated == {"2026-11-01": 10, "2026-11-02": 10}
+
+    # Stale healthy SLO must NEVER stay risk_tier='healthy'
+    ServiceLevelObjective.objects.filter(pk=slo_dst.pk).update(
+        last_evaluated_at=now - timedelta(minutes=180)
+    )
+    SLOEvaluationSnapshot.objects.filter(pk=snap_dst.pk).update(
+        evaluated_at=now - timedelta(minutes=180)
+    )
+    dst_detail = owner_client.get(f"/api/v1/organizations/math-p442/slos/{slo_dst.id}/").json()
+    intel = dst_detail["intelligence"]
+    assert intel["is_stale"] is True
+    assert intel["risk_tier"] == "watch"
+    breakdown_sum = sum(f["points"] for f in intel["risk_explanation"]["score_breakdown"])
+    assert breakdown_sum == intel["risk_score"]
+
+
+@pytest.mark.django_db
+def test_phase442_active_incident_preservation_restricted_env_and_query_budget() -> None:
+    """Preserve open correlated incident after alert resolves, enforce dependency/env RBAC, prevent duplicates, and bound queries."""
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from apps.rbac.resource_grant_services import grant_environment_access
+    from apps.services.models import ServiceDependency
+
+    owner = _create_verified_user(email="slo.p442.owner@example.com")
+    env_reader = _create_verified_user(email="slo.p442.envreader@example.com")
+    owner_client = _auth_client(owner)
+
+    org = _create_org(owner_client, name="Guard P442", slug="guard-p442")
+    svc_api = create_service(organization=org, actor=owner, name="Gateway")
+    svc_down = create_service(organization=org, actor=owner, name="Mobile BFF")
+    env_restricted = create_environment(
+        organization=org,
+        service_id=svc_api.id,
+        actor=owner,
+        name="Prod PCI",
+        slug="prod-pci",
+        is_restricted=True,
+    )
+    cred = _create_credential(org=org, service=svc_api, env=env_restricted, actor=owner)
+
+    ServiceDependency.objects.create(
+        source_service=svc_down,
+        target_service=svc_api,
+        dependency_type=ServiceDependency.DependencyType.HARD,
+        protocol="https",
+        status=ServiceDependency.Status.ACTIVE,
+        created_by=owner,
+    )
+
+    now = timezone.now()
+    for idx in range(18):
+        _seed_log_event(
+            org=org,
+            service=svc_api,
+            env=env_restricted,
+            cred=cred,
+            event_type="gw.req",
+            severity="info",
+            occurred_at=now - timedelta(minutes=25 - idx),
+            source_event_id=f"gw-ok-{idx}",
+        )
+    for idx in range(2):
+        _seed_log_event(
+            org=org,
+            service=svc_api,
+            env=env_restricted,
+            cred=cred,
+            event_type="gw.req",
+            severity="error",
+            occurred_at=now - timedelta(minutes=3 - idx),
+            source_event_id=f"gw-err-{idx}",
+        )
+
+    created = owner_client.post(
+        "/api/v1/organizations/guard-p442/slos/",
+        {
+            "service_id": str(svc_api.id),
+            "environment_id": str(env_restricted.id),
+            "name": "Gateway PCI Availability",
+            "sli_type": "availability",
+            "target_pct": 99.0,
+            "window_days": 30,
+            "evaluation_config": {
+                "telemetry_source": "logs",
+                "event_type": "gw.req",
+                "min_events": 10,
+                "burn_rate_threshold": 2.0,
+                "alerting_enabled": True,
+                "auto_create_incident": True,
+            },
+        },
+        format="json",
+    )
+    assert created.status_code == 201
+    slo_id = created.json()["slo"]["id"]
+    initial_inc_id = created.json()["active_incident"]["id"]
+    initial_alert_id = created.json()["active_alert"]["id"]
+
+    # Re-evaluate while still breaching -> must NOT create duplicate Alert or Incident
+    re_eval_breach = owner_client.post(f"/api/v1/organizations/guard-p442/slos/{slo_id}/evaluate/")
+    assert re_eval_breach.status_code == 200
+    assert Alert.objects.filter(organization=org).count() == 1
+    assert Incident.objects.filter(organization=org).count() == 1
+
+    # Seed recovery volume so burn alert auto-resolves, while correlated Incident remains OPEN
+    for idx in range(1200):
+        _seed_log_event(
+            org=org,
+            service=svc_api,
+            env=env_restricted,
+            cred=cred,
+            event_type="gw.req",
+            severity="info",
+            occurred_at=now - timedelta(hours=3, minutes=idx % 120),
+            source_event_id=f"gw-rec-{idx}",
+        )
+    rec_resp = owner_client.post(f"/api/v1/organizations/guard-p442/slos/{slo_id}/evaluate/")
+    assert rec_resp.status_code == 200
+    rec_body = rec_resp.json()
+    assert rec_body["latest_evaluation"]["data_status"] == "healthy"
+    assert rec_body["active_alert"] is None
+    assert Alert.objects.get(id=initial_alert_id).status == Alert.Status.RESOLVED
+    # Active correlated incident MUST remain linked and promote SLO intelligence to 'watch'
+    assert rec_body["active_incident"]["id"] == initial_inc_id
+    assert rec_body["intelligence"]["risk_tier"] == "watch"
+
+    # Re-evaluate a second time in healthy state -> snapshot still preserves open incident & no duplicates
+    rec_resp_2 = owner_client.post(f"/api/v1/organizations/guard-p442/slos/{slo_id}/evaluate/")
+    assert rec_resp_2.status_code == 200
+    assert rec_resp_2.json()["active_incident"]["id"] == initial_inc_id
+    assert Incident.objects.filter(organization=org).count() == 1
+
+    # Grant env_reader slo.view on restricted env + service.view on svc_down (NO incident.view)
+    mem = _add_member(org, env_reader)
+    env_slo_role = create_custom_role(
+        organization=org,
+        actor=owner,
+        name="Env SLO Only",
+        scope_type=ScopeType.ENVIRONMENT,
+        permission_codes=["slo.view"],
+    )
+    grant_environment_access(
+        organization=org,
+        actor=owner,
+        environment_id=env_restricted.id,
+        organization_membership_id=mem.id,
+        role_ids=[env_slo_role.id],
+    )
+    svc_role = create_custom_role(
+        organization=org,
+        actor=owner,
+        name="Svc Read",
+        scope_type=ScopeType.SERVICE,
+        permission_codes=["service.view"],
+    )
+    grant_service_access(
+        organization=org,
+        actor=owner,
+        service_id=svc_down.id,
+        organization_membership_id=mem.id,
+        role_ids=[svc_role.id],
+    )
+    reader_client = _auth_client(env_reader)
+    reader_detail = reader_client.get(f"/api/v1/organizations/guard-p442/slos/{slo_id}/").json()
+    # Restricted env slo.view grant works and hides unauthorized incident & dependency_context incidents
+    assert reader_detail["active_incident"] is None
+    assert reader_detail["dependency_context"]["related_incidents"] == []
+    assert reader_detail["intelligence"]["dependency_impact"]["downstream_impacted_count"] == 1
+    assert reader_detail["intelligence"]["risk_tier"] == "healthy"
+
+    # Query-count regression: adding 12 more historical snapshots must NOT linearly increase list query count
+    with CaptureQueriesContext(connection) as q_before:
+        assert owner_client.get("/api/v1/organizations/guard-p442/slos/intelligence/").status_code == 200
+
+    slo_obj = ServiceLevelObjective.objects.get(id=slo_id)
+    for idx in range(12):
+        SLOEvaluationSnapshot.objects.create(
+            organization=org,
+            slo=slo_obj,
+            window_start=now - timedelta(days=30),
+            window_end=now - timedelta(days=idx + 1),
+            evaluated_at=now - timedelta(days=idx + 1),
+            data_status=SLOEvaluationSnapshot.DataStatus.HEALTHY,
+            sli_value=99.9,
+            target_pct=99.0,
+            allowed_error_budget_pct=1.0,
+            total_events=100,
+        )
+
+    with CaptureQueriesContext(connection) as q_after:
+        assert owner_client.get("/api/v1/organizations/guard-p442/slos/intelligence/").status_code == 200
+
+    assert len(q_after) <= len(q_before) + 2
+
+
+@pytest.mark.django_db
+def test_phase442_reliability_intelligence_explanations_history_actions_and_blast_radius() -> None:
+    """Verify traceable score_breakdown, observed vs projected facts, dependency_impact, reliability_history, and prioritized P1/P2 actions."""
+    from apps.services.models import ServiceDependency
+
+    owner = _create_verified_user(email="slo.p442.intel@example.com")
+    owner_client = _auth_client(owner)
+    org = _create_org(owner_client, name="Intel P442", slug="intel-p442")
+
+    svc_up = create_service(organization=org, actor=owner, name="Auth Token Vault")
+    svc_core = create_service(organization=org, actor=owner, name="Order Processor")
+    svc_down = create_service(organization=org, actor=owner, name="Storefront Web")
+
+    env_up = create_environment(organization=org, service_id=svc_up.id, actor=owner, name="Prod", slug="prod")
+    env_core = create_environment(organization=org, service_id=svc_core.id, actor=owner, name="Prod", slug="prod")
+    cred_up = _create_credential(org=org, service=svc_up, env=env_up, actor=owner)
+    cred_core = _create_credential(org=org, service=svc_core, env=env_core, actor=owner)
+
+    # Topology: Storefront Web -> Order Processor -> Auth Token Vault
+    ServiceDependency.objects.create(
+        source_service=svc_core,
+        target_service=svc_up,
+        dependency_type=ServiceDependency.DependencyType.HARD,
+        protocol="grpc",
+        status=ServiceDependency.Status.ACTIVE,
+        created_by=owner,
+    )
+    ServiceDependency.objects.create(
+        source_service=svc_down,
+        target_service=svc_core,
+        dependency_type=ServiceDependency.DependencyType.HARD,
+        protocol="https",
+        status=ServiceDependency.Status.ACTIVE,
+        created_by=owner,
+    )
+
+    now = timezone.now()
+    # Degrade upstream Auth Token Vault via breaching error rate
+    for idx in range(15):
+        _seed_log_event(
+            org=org,
+            service=svc_up,
+            env=env_up,
+            cred=cred_up,
+            event_type="auth.tok",
+            severity="error" if idx < 5 else "info",
+            occurred_at=now - timedelta(minutes=20 - idx),
+            source_event_id=f"up-{idx}",
+        )
+    owner_client.post(
+        "/api/v1/organizations/intel-p442/slos/",
+        {
+            "service_id": str(svc_up.id),
+            "environment_id": str(env_up.id),
+            "name": "Auth Vault Availability",
+            "sli_type": "availability",
+            "target_pct": 99.0,
+            "window_days": 30,
+            "evaluation_config": {"telemetry_source": "logs", "event_type": "auth.tok", "min_events": 10, "alerting_enabled": True, "auto_create_incident": False},
+        },
+        format="json",
+    )
+
+    # First evaluate Order Processor while healthy
+    for idx in range(25):
+        _seed_log_event(
+            org=org,
+            service=svc_core,
+            env=env_core,
+            cred=cred_core,
+            event_type="ord.proc",
+            severity="info",
+            occurred_at=now - timedelta(hours=3, minutes=idx),
+            source_event_id=f"ord-ok-{idx}",
+        )
+    core_resp = owner_client.post(
+        "/api/v1/organizations/intel-p442/slos/",
+        {
+            "service_id": str(svc_core.id),
+            "environment_id": str(env_core.id),
+            "name": "Order Processor Availability",
+            "sli_type": "availability",
+            "target_pct": 99.0,
+            "window_days": 30,
+            "evaluation_config": {
+                "telemetry_source": "logs",
+                "event_type": "ord.proc",
+                "min_events": 10,
+                "burn_rate_threshold": 2.0,
+                "burn_rate_window_seconds": 3600,
+                "alerting_enabled": True,
+                "auto_create_incident": True,
+            },
+        },
+        format="json",
+    )
+    assert core_resp.status_code == 201
+    core_id = core_resp.json()["slo"]["id"]
+    assert core_resp.json()["latest_evaluation"]["data_status"] == "healthy"
+    assert core_resp.json()["intelligence"]["forecast"]["is_projection"] is False
+
+    # Inject recent errors -> state transition healthy -> breaching/exhausted + linear projection / exhaustion
+    for idx in range(4):
+        _seed_log_event(
+            org=org,
+            service=svc_core,
+            env=env_core,
+            cred=cred_core,
+            event_type="ord.proc",
+            severity="error",
+            occurred_at=now - timedelta(minutes=5 - idx),
+            source_event_id=f"ord-err-{idx}",
+        )
+    eval_2 = owner_client.post(f"/api/v1/organizations/intel-p442/slos/{core_id}/evaluate/")
+    assert eval_2.status_code == 200
+    body = eval_2.json()
+    intel = body["intelligence"]
+
+    # Score breakdown must sum strictly to risk_score (capped 100)
+    exp = intel["risk_explanation"]
+    assert min(100, sum(f["points"] for f in exp["score_breakdown"])) == intel["risk_score"]
+    assert exp["is_verified_telemetry"] is True
+    assert all(item["is_projection"] is False for item in exp["observed_facts"])
+    assert all(item["is_projection"] is True for item in exp["projected_estimates"])
+
+    # Dependency impact exposes upstream cause & downstream blast radius
+    dep_imp = intel["dependency_impact"]
+    assert dep_imp["degraded_upstream_count"] == 1
+    assert dep_imp["degraded_upstream_services"][0]["service_name"] == "Auth Token Vault"
+    assert "Auth Token Vault" in dep_imp["upstream_impact_explanation"]
+    assert dep_imp["downstream_impacted_count"] == 1
+    assert dep_imp["downstream_impacted_services"][0]["service_name"] == "Storefront Web"
+    assert dep_imp["downstream_impacted_services"][0]["hop_distance"] == 1
+    assert "Storefront Web" in dep_imp["downstream_blast_explanation"]
+
+    # Reliability history tracks exact transition healthy -> exhausted/breaching and negative SLI delta
+    hist = intel["reliability_history"]
+    assert hist["status_changed"] is True
+    assert hist["previous_data_status"] == "healthy"
+    assert hist["status_transition"].startswith("healthy->")
+    assert hist["sli_delta"] < 0
+    assert hist["burn_rate_delta"] > 0
+
+    # Prioritized actions ordered P1 before P2 with rule_code and evidence
+    actions = intel["prioritized_actions"]
+    assert len(actions) >= 2
+    assert actions[0]["priority"] == "P1"
+    assert all(a["rule_code"].startswith("SLO_ACT_") and a["evidence"] for a in actions)
+    priorities = [a["priority"] for a in actions]
+    rank_map = {"P1": 0, "P2": 1, "P3": 2}
+    assert [rank_map[p] for p in priorities] == sorted(rank_map[p] for p in priorities)
+
+    # Org intelligence report surfaces summary counts accurately
+    org_intel = owner_client.get("/api/v1/organizations/intel-p442/slos/intelligence/").json()
+    assert org_intel["summary"]["status_transitions_detected"] >= 1
+    assert org_intel["summary"]["degraded_upstream_impacted_slos"] >= 1
+
+

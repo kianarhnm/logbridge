@@ -443,6 +443,7 @@ describe('Phase 4.3 Incident Intelligence & Response UI', () => {
     let savedPir: PostIncidentReviewDto | null = null;
     let putPirPayload: Record<string, unknown> | null = null;
     let publishCalled = false;
+    let pirGetCount = 0;
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -590,6 +591,7 @@ describe('Phase 4.3 Incident Intelligence & Response UI', () => {
         });
       }
       if (url.endsWith('/api/v1/organizations/acme/incidents/inc-intel-1/postmortem/') && method === 'GET') {
+        pirGetCount += 1;
         return jsonResponse({
           review: savedPir,
           incident_facts: {
@@ -764,5 +766,9 @@ describe('Phase 4.3 Incident Intelligence & Response UI', () => {
       expect(publishCalled).toBe(true);
       expect(screen.getByText(/Published by lead@acme\.io/i)).toBeTruthy();
     });
+    expect(pirGetCount).toBe(1);
+    expect(
+      (screen.getByLabelText(/Action item title/i) as HTMLInputElement).value
+    ).toBe('Increase PgBouncer pool reserve');
   });
 });

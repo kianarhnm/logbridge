@@ -8,14 +8,15 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
-from django.db.models import Q
+from django.db.models import OuterRef, Q, Subquery
 from django.utils import timezone
 
 from apps.alerts.models import Alert
 from apps.incidents.models import Incident
 from apps.integrations.models import ServiceIntegration
 from apps.organizations.models import Organization
-from apps.services.models import Service, ServiceDependency
+from apps.rbac.engine import has_permission
+from apps.services.models import Environment, Service, ServiceDependency
 from apps.slos.models import ServiceLevelObjective, SLOEvaluationSnapshot
 from apps.telemetry.models import LogEvent, MetricSeries
 
@@ -77,6 +78,8 @@ def compute_services_health_map(
     organization: Organization,
     services: list[Service],
     telemetry_lookback_days: int = 7,
+    actor: Any | None = None,
+    resource_access_policy: Any | None = None,
 ) -> dict[uuid.UUID, ServiceHealthSummary]:
     """Compute honest, non-fabricated service health summaries from live repository data."""
     if not services:
@@ -86,28 +89,88 @@ def compute_services_health_map(
     now = timezone.now()
     since = now - timedelta(days=telemetry_lookback_days)
 
+    envs_by_service: list[Environment] = (
+        list(Environment.objects.select_related("service").filter(service_id__in=service_ids))
+        if actor is not None
+        else []
+    )
+
+    def _scope_q(permission_code: str) -> Q | None:
+        if actor is None:
+            return Q()
+        allowed_svc_ids = [
+            svc.id
+            for svc in services
+            if has_permission(
+                actor,
+                permission_code,
+                organization,
+                resource=svc,
+                resource_access_policy=resource_access_policy,
+            )
+        ]
+        allowed_env_ids = [
+            env.id
+            for env in envs_by_service
+            if has_permission(
+                actor,
+                permission_code,
+                organization,
+                resource=env.service,
+                environment=env,
+                resource_access_policy=resource_access_policy,
+            )
+        ]
+        if not allowed_svc_ids and not allowed_env_ids:
+            return None
+        scope_filter = Q()
+        if allowed_svc_ids:
+            scope_filter |= Q(environment_id__isnull=True, service_id__in=allowed_svc_ids)
+        if allowed_env_ids:
+            scope_filter |= Q(environment_id__in=allowed_env_ids)
+        return scope_filter
+
     incidents_by_svc: dict[uuid.UUID, list[str]] = {}
-    for svc_id, sev in Incident.objects.filter(
-        organization=organization,
-        service_id__in=service_ids,
-        status__in=Incident.ACTIVE_STATUSES,
-    ).values_list("service_id", "severity"):
-        incidents_by_svc.setdefault(svc_id, []).append(sev)
+    inc_scope_q = _scope_q("incident.view")
+    if inc_scope_q is not None:
+        for svc_id, sev in (
+            Incident.objects.filter(
+                organization=organization,
+                service_id__in=service_ids,
+                status__in=Incident.ACTIVE_STATUSES,
+            )
+            .filter(inc_scope_q)
+            .values_list("service_id", "severity")
+        ):
+            incidents_by_svc.setdefault(svc_id, []).append(sev)
 
     alerts_by_svc: dict[uuid.UUID, list[str]] = {}
-    for svc_id, sev in Alert.objects.filter(
-        organization=organization,
-        service_id__in=service_ids,
-        status__in=Alert.ACTIVE_STATUSES,
-    ).values_list("service_id", "severity"):
-        alerts_by_svc.setdefault(svc_id, []).append(sev)
+    alt_scope_q = _scope_q("alerts.view")
+    if alt_scope_q is not None:
+        for svc_id, sev in (
+            Alert.objects.filter(
+                organization=organization,
+                service_id__in=service_ids,
+                status__in=Alert.ACTIVE_STATUSES,
+            )
+            .filter(alt_scope_q)
+            .values_list("service_id", "severity")
+        ):
+            alerts_by_svc.setdefault(svc_id, []).append(sev)
 
-    active_slos = list(
-        ServiceLevelObjective.objects.filter(
-            organization=organization,
-            service_id__in=service_ids,
-            status=ServiceLevelObjective.Status.ACTIVE,
-        ).values("id", "service_id")
+    slo_scope_q = _scope_q("slo.view")
+    active_slos = (
+        list(
+            ServiceLevelObjective.objects.filter(
+                organization=organization,
+                service_id__in=service_ids,
+                status=ServiceLevelObjective.Status.ACTIVE,
+            )
+            .filter(slo_scope_q)
+            .values("id", "service_id")
+        )
+        if slo_scope_q is not None
+        else []
     )
     slo_ids = [row["id"] for row in active_slos]
     slo_count_by_svc: dict[uuid.UUID, int] = {}
@@ -118,15 +181,25 @@ def compute_services_health_map(
 
     latest_snap_by_slo: dict[uuid.UUID, str] = {}
     if slo_ids:
-        for slo_id, data_status in (
+        latest_snap_id_subq = Subquery(
             SLOEvaluationSnapshot.objects.filter(
                 organization=organization,
-                slo_id__in=slo_ids,
+                slo_id=OuterRef("pk"),
             )
-            .order_by("slo_id", "-evaluated_at", "-created_at")
-            .values_list("slo_id", "data_status")
-        ):
-            if slo_id not in latest_snap_by_slo:
+            .order_by("-evaluated_at", "-created_at")
+            .values("id")[:1]
+        )
+        latest_snap_ids = [
+            sid
+            for sid in ServiceLevelObjective.objects.filter(id__in=slo_ids)
+            .annotate(_latest_snap_id=latest_snap_id_subq)
+            .values_list("_latest_snap_id", flat=True)
+            if sid is not None
+        ]
+        if latest_snap_ids:
+            for slo_id, data_status in SLOEvaluationSnapshot.objects.filter(
+                id__in=latest_snap_ids
+            ).values_list("slo_id", "data_status"):
                 latest_snap_by_slo[slo_id] = data_status
 
     slo_statuses_by_svc: dict[uuid.UUID, list[str]] = {}
@@ -137,37 +210,51 @@ def compute_services_health_map(
 
     healthy_ints_by_svc: dict[uuid.UUID, int] = {}
     failing_ints_by_svc: dict[uuid.UUID, int] = {}
-    for integration in ServiceIntegration.objects.filter(
-        organization=organization,
-        service_id__in=service_ids,
-    ):
-        state = integration.get_health_state()
-        if state == "healthy":
-            healthy_ints_by_svc[integration.service_id] = (
-                healthy_ints_by_svc.get(integration.service_id, 0) + 1
-            )
-        elif state == "failing":
-            failing_ints_by_svc[integration.service_id] = (
-                failing_ints_by_svc.get(integration.service_id, 0) + 1
-            )
+    int_scope_q = _scope_q("integration.view")
+    if int_scope_q is not None:
+        for integration in ServiceIntegration.objects.filter(
+            organization=organization,
+            service_id__in=service_ids,
+        ).filter(int_scope_q):
+            state = integration.get_health_state()
+            if state == "healthy":
+                healthy_ints_by_svc[integration.service_id] = (
+                    healthy_ints_by_svc.get(integration.service_id, 0) + 1
+                )
+            elif state == "failing":
+                failing_ints_by_svc[integration.service_id] = (
+                    failing_ints_by_svc.get(integration.service_id, 0) + 1
+                )
 
-    log_svc_ids = set(
-        LogEvent.objects.filter(
-            organization=organization,
-            service_id__in=service_ids,
-            occurred_at__gte=since,
+    logs_scope_q = _scope_q("telemetry.logs.view")
+    log_svc_ids = (
+        set(
+            LogEvent.objects.filter(
+                organization=organization,
+                service_id__in=service_ids,
+                occurred_at__gte=since,
+            )
+            .filter(logs_scope_q)
+            .values_list("service_id", flat=True)
+            .distinct()
         )
-        .values_list("service_id", flat=True)
-        .distinct()
+        if logs_scope_q is not None
+        else set()
     )
-    metric_svc_ids = set(
-        MetricSeries.objects.filter(
-            organization=organization,
-            service_id__in=service_ids,
+    metrics_scope_q = _scope_q("telemetry.metrics.view")
+    metric_svc_ids = (
+        set(
+            MetricSeries.objects.filter(
+                organization=organization,
+                service_id__in=service_ids,
+            )
+            .filter(metrics_scope_q)
+            .filter(Q(last_point_at__gte=since) | Q(last_point_at__isnull=False))
+            .values_list("service_id", flat=True)
+            .distinct()
         )
-        .filter(Q(last_point_at__gte=since) | Q(last_point_at__isnull=False))
-        .values_list("service_id", flat=True)
-        .distinct()
+        if metrics_scope_q is not None
+        else set()
     )
 
     health_map: dict[uuid.UUID, ServiceHealthSummary] = {}
@@ -482,6 +569,8 @@ def analyze_service_impact(
     permitted_env_ids_by_svc: dict[uuid.UUID, list[uuid.UUID]] | None = None,
     incident: Incident | None = None,
     max_depth: int = 8,
+    actor: Any | None = None,
+    resource_access_policy: Any | None = None,
 ) -> dict[str, Any]:
     """Compute honest direct vs inferred upstream/downstream impact, incidents, alerts, and SLOs."""
     bounded_depth = max(1, min(12, max_depth))
@@ -668,90 +757,159 @@ def analyze_service_impact(
         role_by_svc_id.setdefault(sid, "inferred_downstream")
 
     scope_service_ids = list(role_by_svc_id.keys())
-
-    # Related active incidents
-    inc_qs = (
-        Incident.objects.select_related("service", "environment")
-        .filter(
-            organization=organization,
-            service_id__in=scope_service_ids,
-            status__in=Incident.ACTIVE_STATUSES,
-        )
-        .order_by("-created_at")[:50]
+    scope_services = [svc_by_id[sid] for sid in scope_service_ids if sid in svc_by_id]
+    scope_envs: list[Environment] = (
+        list(Environment.objects.select_related("service").filter(service_id__in=scope_service_ids))
+        if actor is not None and scope_service_ids
+        else []
     )
+
+    def _impact_scope_q(permission_code: str, target_svc_ids: set[uuid.UUID]) -> Q | None:
+        if actor is None:
+            return Q()
+        allowed_svc_ids = [
+            svc.id
+            for svc in scope_services
+            if svc.id in target_svc_ids
+            and has_permission(
+                actor,
+                permission_code,
+                organization,
+                resource=svc,
+                resource_access_policy=resource_access_policy,
+            )
+        ]
+        allowed_env_ids = [
+            env.id
+            for env in scope_envs
+            if env.service_id in target_svc_ids
+            and has_permission(
+                actor,
+                permission_code,
+                organization,
+                resource=env.service,
+                environment=env,
+                resource_access_policy=resource_access_policy,
+            )
+        ]
+        if not allowed_svc_ids and not allowed_env_ids:
+            return None
+        scope_filter = Q()
+        if allowed_svc_ids:
+            scope_filter |= Q(environment_id__isnull=True, service_id__in=allowed_svc_ids)
+        if allowed_env_ids:
+            scope_filter |= Q(environment_id__in=allowed_env_ids)
+        return scope_filter
+
+    scope_service_id_set = set(scope_service_ids)
+
+    # Related active incidents (strictly gated by incident.view when actor provided)
+    inc_scope_q = _impact_scope_q("incident.view", scope_service_id_set)
     related_incidents: list[dict[str, Any]] = []
-    for inc in inc_qs:
-        if permitted_env_ids_by_svc is not None and inc.environment_id is not None:
-            if inc.environment_id not in permitted_env_ids_by_svc.get(inc.service_id, []):
-                continue
-        related_incidents.append(
-            {
-                "id": str(inc.id),
-                "title": inc.title,
-                "status": inc.status,
-                "severity": inc.severity,
-                "service_id": str(inc.service_id),
-                "service_name": inc.service.name,
-                "service_slug": inc.service.slug,
-                "environment_slug": inc.environment.slug if inc.environment_id else None,
-                "impact_role": role_by_svc_id.get(inc.service_id, "related"),
-                "is_context_incident": incident is not None and inc.id == incident.id,
-                "created_at": inc.created_at.isoformat(),
-            }
+    if inc_scope_q is not None and scope_service_ids:
+        inc_qs = (
+            Incident.objects.select_related("service", "environment")
+            .filter(
+                organization=organization,
+                service_id__in=scope_service_ids,
+                status__in=Incident.ACTIVE_STATUSES,
+            )
+            .filter(inc_scope_q)
+            .order_by("-created_at")[:50]
         )
+        for inc in inc_qs:
+            if actor is None and permitted_env_ids_by_svc is not None and inc.environment_id is not None:
+                if inc.environment_id not in permitted_env_ids_by_svc.get(inc.service_id, []):
+                    continue
+            related_incidents.append(
+                {
+                    "id": str(inc.id),
+                    "title": inc.title,
+                    "status": inc.status,
+                    "severity": inc.severity,
+                    "service_id": str(inc.service_id),
+                    "service_name": inc.service.name,
+                    "service_slug": inc.service.slug,
+                    "environment_slug": inc.environment.slug if inc.environment_id else None,
+                    "impact_role": role_by_svc_id.get(inc.service_id, "related"),
+                    "is_context_incident": incident is not None and inc.id == incident.id,
+                    "created_at": inc.created_at.isoformat(),
+                }
+            )
 
-    # Related active alerts
-    alt_qs = (
-        Alert.objects.select_related("service", "environment")
-        .filter(
-            organization=organization,
-            service_id__in=scope_service_ids,
-            status__in=Alert.ACTIVE_STATUSES,
-        )
-        .order_by("-last_detected_at")[:50]
-    )
+    # Related active alerts (strictly gated by alerts.view when actor provided)
+    alt_scope_q = _impact_scope_q("alerts.view", scope_service_id_set)
     related_alerts: list[dict[str, Any]] = []
-    for alt in alt_qs:
-        if permitted_env_ids_by_svc is not None and alt.environment_id is not None:
-            if alt.environment_id not in permitted_env_ids_by_svc.get(alt.service_id, []):
-                continue
-        related_alerts.append(
-            {
-                "id": str(alt.id),
-                "title": alt.title,
-                "status": alt.status,
-                "severity": alt.severity,
-                "occurrence_count": alt.occurrence_count,
-                "service_id": str(alt.service_id),
-                "service_name": alt.service.name,
-                "service_slug": alt.service.slug,
-                "environment_slug": alt.environment.slug if alt.environment_id else None,
-                "impact_role": role_by_svc_id.get(alt.service_id, "related"),
-                "last_detected_at": alt.last_detected_at.isoformat(),
-            }
+    if alt_scope_q is not None and scope_service_ids:
+        alt_qs = (
+            Alert.objects.select_related("service", "environment")
+            .filter(
+                organization=organization,
+                service_id__in=scope_service_ids,
+                status__in=Alert.ACTIVE_STATUSES,
+            )
+            .filter(alt_scope_q)
+            .order_by("-last_detected_at")[:50]
         )
+        for alt in alt_qs:
+            if actor is None and permitted_env_ids_by_svc is not None and alt.environment_id is not None:
+                if alt.environment_id not in permitted_env_ids_by_svc.get(alt.service_id, []):
+                    continue
+            related_alerts.append(
+                {
+                    "id": str(alt.id),
+                    "title": alt.title,
+                    "status": alt.status,
+                    "severity": alt.severity,
+                    "occurrence_count": alt.occurrence_count,
+                    "service_id": str(alt.service_id),
+                    "service_name": alt.service.name,
+                    "service_slug": alt.service.slug,
+                    "environment_slug": alt.environment.slug if alt.environment_id else None,
+                    "impact_role": role_by_svc_id.get(alt.service_id, "related"),
+                    "last_detected_at": alt.last_detected_at.isoformat(),
+                }
+            )
 
-    # Associated SLOs (target + downstream dependents)
+    # Associated SLOs (target + downstream dependents, strictly gated by slo.view when actor provided)
     downstream_scope_ids = [target_service.id] + [
         uuid.UUID(d["service_id"]) for d in direct_dependents + inferred_potential_downstream
     ]
-    slos = list(
-        ServiceLevelObjective.objects.select_related("service", "environment")
-        .filter(
-            organization=organization,
-            service_id__in=downstream_scope_ids,
-            status=ServiceLevelObjective.Status.ACTIVE,
+    slo_scope_q = _impact_scope_q("slo.view", set(downstream_scope_ids))
+    slos: list[ServiceLevelObjective] = (
+        list(
+            ServiceLevelObjective.objects.select_related("service", "environment")
+            .filter(
+                organization=organization,
+                service_id__in=downstream_scope_ids,
+                status=ServiceLevelObjective.Status.ACTIVE,
+            )
+            .filter(slo_scope_q)
+            .order_by("service__name", "name")
         )
-        .order_by("service__name", "name")
+        if slo_scope_q is not None and downstream_scope_ids
+        else []
     )
     slo_ids = [s.id for s in slos]
     latest_snaps: dict[uuid.UUID, SLOEvaluationSnapshot] = {}
     if slo_ids:
-        for snap in SLOEvaluationSnapshot.objects.filter(
-            organization=organization,
-            slo_id__in=slo_ids,
-        ).order_by("slo_id", "-evaluated_at", "-created_at"):
-            if snap.slo_id not in latest_snaps:
+        latest_snap_id_subq = Subquery(
+            SLOEvaluationSnapshot.objects.filter(
+                organization=organization,
+                slo_id=OuterRef("pk"),
+            )
+            .order_by("-evaluated_at", "-created_at")
+            .values("id")[:1]
+        )
+        latest_snap_ids = [
+            sid
+            for sid in ServiceLevelObjective.objects.filter(id__in=slo_ids)
+            .annotate(_latest_snap_id=latest_snap_id_subq)
+            .values_list("_latest_snap_id", flat=True)
+            if sid is not None
+        ]
+        if latest_snap_ids:
+            for snap in SLOEvaluationSnapshot.objects.filter(id__in=latest_snap_ids):
                 latest_snaps[snap.slo_id] = snap
 
     target_health = health_map.get(target_service.id)
@@ -762,7 +920,7 @@ def analyze_service_impact(
 
     associated_slos: list[dict[str, Any]] = []
     for slo in slos:
-        if permitted_env_ids_by_svc is not None and slo.environment_id is not None:
+        if actor is None and permitted_env_ids_by_svc is not None and slo.environment_id is not None:
             if slo.environment_id not in permitted_env_ids_by_svc.get(slo.service_id, []):
                 continue
         snap = latest_snaps.get(slo.id)
