@@ -15,7 +15,7 @@ from apps.alerts.models import Alert
 from apps.incidents.models import Incident
 from apps.integrations.models import ServiceIntegration
 from apps.organizations.models import Organization
-from apps.rbac.engine import has_permission
+from apps.rbac.engine import ScopedPermissionEvaluator, has_permission
 from apps.services.models import Environment, Service, ServiceDependency
 from apps.slos.models import ServiceLevelObjective, SLOEvaluationSnapshot
 from apps.telemetry.models import LogEvent, MetricSeries
@@ -81,6 +81,7 @@ def compute_services_health_map(
     actor: Any | None = None,
     resource_access_policy: Any | None = None,
     exclude_rule_ids: set[uuid.UUID] | None = None,
+    permission_evaluator: ScopedPermissionEvaluator | None = None,
 ) -> dict[uuid.UUID, ServiceHealthSummary]:
     """Compute honest, non-fabricated service health summaries from live repository data."""
     if not services:
@@ -95,33 +96,59 @@ def compute_services_health_map(
         if actor is not None
         else []
     )
+    evaluator = (
+        permission_evaluator
+        if (
+            permission_evaluator is not None
+            and actor is not None
+            and permission_evaluator.user == actor
+            and permission_evaluator.organization.pk == organization.pk
+        )
+        else (
+            ScopedPermissionEvaluator(
+                user=actor,
+                organization=organization,
+                resource_access_policy=resource_access_policy,
+            )
+            if actor is not None
+            else None
+        )
+    )
+    if evaluator is not None:
+        evaluator.prefetch_permissions(
+            (
+                "incident.view",
+                "alerts.view",
+                "slo.view",
+                "integration.view",
+                "telemetry.logs.view",
+                "telemetry.metrics.view",
+            )
+        )
+        evaluator.prefetch_resource_grants(services=services, environments=envs_by_service)
+    signal_permitted_svc_ids: set[uuid.UUID] = set()
 
     def _scope_q(permission_code: str) -> Q | None:
-        if actor is None:
+        if actor is None or evaluator is None:
             return Q()
         allowed_svc_ids = [
             svc.id
             for svc in services
-            if has_permission(
-                actor,
+            if evaluator.has_permission(
                 permission_code,
-                organization,
                 resource=svc,
-                resource_access_policy=resource_access_policy,
             )
         ]
-        allowed_env_ids = [
-            env.id
-            for env in envs_by_service
-            if has_permission(
-                actor,
+        allowed_env_ids: list[uuid.UUID] = []
+        for env in envs_by_service:
+            if evaluator.has_permission(
                 permission_code,
-                organization,
                 resource=env.service,
                 environment=env,
-                resource_access_policy=resource_access_policy,
-            )
-        ]
+            ):
+                allowed_env_ids.append(env.id)
+                signal_permitted_svc_ids.add(env.service_id)
+        signal_permitted_svc_ids.update(allowed_svc_ids)
         if not allowed_svc_ids and not allowed_env_ids:
             return None
         scope_filter = Q()
@@ -337,9 +364,10 @@ def compute_services_health_map(
                 reasons.append("Recent telemetry ingested with zero active incidents/alerts")
         else:
             health_status = "unknown"
-            reasons.append(
-                "No recent telemetry, evaluated SLOs, or active monitoring integrations available"
-            )
+            if actor is None or svc.id in signal_permitted_svc_ids:
+                reasons.append(
+                    "No recent telemetry, evaluated SLOs, or active monitoring integrations available"
+                )
 
         health_map[svc.id] = ServiceHealthSummary(
             service_id=svc.id,

@@ -21,7 +21,7 @@ from apps.incidents.models import (
 )
 from apps.organizations.models import Organization
 from apps.rbac.catalog import CanonicalModule
-from apps.rbac.engine import has_permission
+from apps.rbac.engine import ScopedPermissionEvaluator
 from apps.rbac.resource_access import (
     ResourceAccessPolicy,
     default_module_active_checker,
@@ -140,30 +140,36 @@ def get_unified_operations_overview(
         svc for svc in all_services if svc.lifecycle_status != Service.LifecycleStatus.ARCHIVED
     ]
 
-    perm_cache: dict[tuple[str, uuid.UUID | None, uuid.UUID | None], bool] = {}
+    evaluator = ScopedPermissionEvaluator(
+        user=actor,
+        organization=organization,
+        resource_access_policy=resource_access_policy,
+    )
+    evaluator.prefetch_permissions(
+        (
+            "service.view",
+            "alerts.view",
+            "incident.view",
+            "telemetry.logs.view",
+            "telemetry.metrics.view",
+            "slo.view",
+            "dependency.view",
+            "dependency.analyze",
+            "integration.view",
+        )
+    )
+    evaluator.prefetch_resource_grants(services=active_services_pool)
 
     def _can(
         code: str,
         service: Service | None = None,
         environment: Environment | None = None,
     ) -> bool:
-        key = (
+        return evaluator.has_permission(
             code,
-            service.id if service is not None else None,
-            environment.id if environment is not None else None,
+            resource=service,
+            environment=environment,
         )
-        cached = perm_cache.get(key)
-        if cached is None:
-            cached = has_permission(
-                actor,
-                code,
-                organization,
-                resource=service,
-                environment=environment,
-                resource_access_policy=resource_access_policy,
-            )
-            perm_cache[key] = cached
-        return cached
 
     visible_services = [svc for svc in active_services_pool if _can("service.view", svc, None)]
     visible_service_ids = [svc.id for svc in visible_services]
@@ -180,6 +186,8 @@ def get_unified_operations_overview(
         if visible_service_ids
         else []
     )
+    if visible_envs:
+        evaluator.prefetch_resource_grants(environments=visible_envs)
 
     def _permitted_scope_ids(code: str) -> tuple[set[uuid.UUID], set[uuid.UUID]]:
         svc_ids = {svc.id for svc in visible_services if _can(code, svc, None)}
@@ -218,6 +226,7 @@ def get_unified_operations_overview(
         telemetry_lookback_days=7,
         actor=actor,
         resource_access_policy=resource_access_policy,
+        permission_evaluator=evaluator,
     )
 
     # Per-service window log counts & error rate (only for logs-permitted environments)
@@ -413,7 +422,7 @@ def get_unified_operations_overview(
 
     bucket_specs: dict[str, tuple[int, timedelta, str]] = {
         "1h": (6, timedelta(minutes=10), "%H:%M"),
-        "24h": (8, timedelta(hours=3), "%H:%M"),
+        "24h": (12, timedelta(hours=2), "%H:%M"),
         "7d": (7, timedelta(days=1), "%m-%d"),
         "30d": (6, timedelta(days=5), "%m-%d"),
     }

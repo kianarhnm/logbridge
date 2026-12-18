@@ -1305,6 +1305,10 @@ def test_unified_operations_overview_metrics_ranges_and_rbac_isolation() -> None
     assert len(svc_masked["services"]) == 2
     assert all(s["health_status"] == "unknown" for s in svc_masked["services"])
     assert all(s["health_reasons"] == [] for s in svc_masked["services"])
+    assert all(s["active_incidents_count"] == 0 for s in svc_masked["services"])
+    assert all(s["active_alerts_count"] == 0 for s in svc_masked["services"])
+    assert all(s["slo_count"] == 0 for s in svc_masked["services"])
+    assert all(s["breaching_slo_count"] == 0 for s in svc_masked["services"])
     assert svc_masked["overall_health"]["degraded_services"] == 0
 
 
@@ -1449,3 +1453,45 @@ def test_operations_overview_phase43_mtta_mttr_trends_affected_services_and_link
     alert_item = next(a for a in alerts_data["recent_active"] if a["id"] == str(alert.id))
     assert alert_item["linked_incident_id"] == str(active_inc.id)
     assert alert_item["linked_incident_title"] == "Payments Outage"
+
+
+@pytest.mark.django_db
+def test_operations_overview_trend_buckets_all_ranges_and_boundaries() -> None:
+    """Verify exact bucket count, interval spacing, and contiguous boundaries for 1h, 24h, 7d, 30d."""
+    from datetime import datetime
+
+    sync_permission_catalog()
+    owner = _create_verified_user(email="buckets.owner@logbridge.dev")
+    client = _auth_client(owner)
+    assert (
+        client.post(
+            "/api/v1/organizations/",
+            {"name": "Buckets Org", "slug": "buckets-org"},
+            format="json",
+        ).status_code
+        == 201
+    )
+
+    expected = {
+        "1h": (6, timedelta(minutes=10)),
+        "24h": (12, timedelta(hours=2)),
+        "7d": (7, timedelta(days=1)),
+        "30d": (6, timedelta(days=5)),
+    }
+    for range_key, (expected_count, expected_step) in expected.items():
+        resp = client.get(f"/api/v1/organizations/buckets-org/operations/overview/?range={range_key}")
+        assert resp.status_code == 200
+        overview = resp.json()["overview"]
+        trends = overview["incidents"]["trends"]
+        assert len(trends) == expected_count
+        window_start = datetime.fromisoformat(overview["window_start"])
+        window_end = datetime.fromisoformat(overview["window_end"])
+        assert datetime.fromisoformat(trends[0]["bucket_start"]) == window_start
+        assert datetime.fromisoformat(trends[-1]["bucket_end"]) == window_end
+        for idx in range(expected_count - 1):
+            cur_start = datetime.fromisoformat(trends[idx]["bucket_start"])
+            cur_end = datetime.fromisoformat(trends[idx]["bucket_end"])
+            next_start = datetime.fromisoformat(trends[idx + 1]["bucket_start"])
+            assert cur_end == next_start
+            assert (cur_end - cur_start) == expected_step
+

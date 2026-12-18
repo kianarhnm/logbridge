@@ -1587,40 +1587,59 @@ def _resolve_allowed_telemetry_environment_ids(
     filter_service: Service | None,
     filter_env: Environment | None,
     resource_access_policy: ResourceAccessPolicy | None,
+    permission_evaluator: Any | None = None,
 ) -> list[uuid.UUID]:
     """Resolve permitted Environment IDs for DB-level filtering before pagination/slicing."""
-    if filter_env is not None:
-        require_permission(
+    use_eval = (
+        permission_evaluator is not None
+        and permission_evaluator.user == actor
+        and permission_evaluator.organization.pk == organization.pk
+    )
+
+    def _has_perm(*, resource: Service | None = None, environment: Environment | None = None) -> bool:
+        if use_eval:
+            return bool(
+                permission_evaluator.has_permission(
+                    permission_code,
+                    resource=resource,
+                    environment=environment,
+                )
+            )
+        return has_permission(
             actor,
             permission_code,
             organization,
-            resource=filter_env.service,
-            environment=filter_env,
+            resource=resource,
+            environment=environment,
             resource_access_policy=resource_access_policy,
         )
-        return [filter_env.id]
 
-    if filter_service is not None:
-        service_envs = list(Environment.objects.filter(service=filter_service))
-        allowed_env_ids = [
-            env.id
-            for env in service_envs
-            if has_permission(
+    if filter_env is not None:
+        if use_eval:
+            permission_evaluator.require_permission(
+                permission_code,
+                resource=filter_env.service,
+                environment=filter_env,
+            )
+        else:
+            require_permission(
                 actor,
                 permission_code,
                 organization,
-                resource=filter_service,
-                environment=env,
+                resource=filter_env.service,
+                environment=filter_env,
                 resource_access_policy=resource_access_policy,
             )
+        return [filter_env.id]
+
+    if filter_service is not None:
+        service_envs = list(Environment.objects.select_related("service").filter(service=filter_service))
+        allowed_env_ids = [
+            env.id
+            for env in service_envs
+            if _has_perm(resource=filter_service, environment=env)
         ]
-        if not allowed_env_ids and not has_permission(
-            actor,
-            permission_code,
-            organization,
-            resource=filter_service,
-            resource_access_policy=resource_access_policy,
-        ):
+        if not allowed_env_ids and not _has_perm(resource=filter_service):
             raise PermissionDenied(
                 detail=f"Missing required permission '{permission_code}'.",
                 code="permission_denied",
@@ -1633,24 +1652,20 @@ def _resolve_allowed_telemetry_environment_ids(
     allowed_env_ids = [
         env.id
         for env in org_envs
-        if has_permission(
-            actor,
-            permission_code,
-            organization,
-            resource=env.service,
-            environment=env,
-            resource_access_policy=resource_access_policy,
-        )
+        if _has_perm(resource=env.service, environment=env)
     ]
     if not allowed_env_ids:
-        _assert_telemetry_view_permission(
-            actor=actor,
-            organization=organization,
-            permission_code=permission_code,
-            filter_service=None,
-            filter_env=None,
-            resource_access_policy=resource_access_policy,
-        )
+        if use_eval:
+            permission_evaluator.require_permission(permission_code)
+        else:
+            _assert_telemetry_view_permission(
+                actor=actor,
+                organization=organization,
+                permission_code=permission_code,
+                filter_service=None,
+                filter_env=None,
+                resource_access_policy=resource_access_policy,
+            )
     return allowed_env_ids
 
 

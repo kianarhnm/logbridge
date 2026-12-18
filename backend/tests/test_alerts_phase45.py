@@ -794,7 +794,7 @@ def test_slo_compliance_and_service_health_rules_fail_closed_and_recover() -> No
         sli_type="availability",
         target_pct=99.0,
         window_days=7,
-        evaluation_config={"alerting_enabled": False},
+        evaluation_config={"alerting_enabled": False, "min_events": 2},
     )
     slo_id = slo_bundle["slo"].id
 
@@ -992,7 +992,9 @@ def test_rbac_filtered_alert_grouping_and_n_plus_one_query_bounds() -> None:
     assert len(owner_groups) == 1
     assert owner_groups[0]["total_alerts"] == 3
     assert sorted(owner_groups[0]["service_slugs"]) == sorted([svc_a.slug, svc_b.slug])
-    assert len(owner_groups[0]["correlated_incidents"]) == 1
+    # Each of the 3 distinct critical alerts (svc_a/stg_a, svc_a/prod_a, svc_b/stg_b)
+    # auto-correlates into its own incident keyed by (org, service, env, rule, fingerprint).
+    assert len(owner_groups[0]["correlated_incidents"]) == 3
 
     # N+1 query bounds check
     with CaptureQueriesContext(connection) as ctx_list:
@@ -1040,3 +1042,401 @@ def test_rbac_filtered_alert_grouping_and_n_plus_one_query_bounds() -> None:
 
     # Unused warning prevention
     assert Role.objects.filter(organization=org).exists()
+
+
+@pytest.mark.django_db
+def test_alert_routing_and_assignment_enforce_account_eligibility_and_verification() -> None:
+    """Alert rule routing and alert assignment use is_account_eligible_for_auth consistently."""
+    import uuid
+    from rest_framework.exceptions import ValidationError as DRFValidationError
+    from apps.alerts.services import assign_alert
+
+    sync_permission_catalog()
+    owner = _create_verified_user(email="route.owner@example.com")
+    eligible_user = _create_verified_user(email="route.eligible@example.com")
+    unverified_user = _create_verified_user(email="route.unverified@example.com")
+    unverified_user.is_email_verified = False
+    unverified_user.email_verified_at = None
+    unverified_user.save(update_fields=["is_email_verified", "email_verified_at"])
+    disabled_user = _create_verified_user(email="route.disabled@example.com")
+    disabled_user.is_active = False
+    disabled_user.save(update_fields=["is_active"])
+
+    owner_client = _auth_client(owner)
+    org = _create_org_via_api(owner_client, name="Route Ops", slug="route-ops")
+    service, staging, _, _, _, _, _ = _setup_service_with_envs(owner=owner, org=org)
+
+    role = create_custom_role(
+        organization=org,
+        actor=owner,
+        name="Alert Responder",
+        scope_type=ScopeType.SERVICE,
+        permission_codes=["alerts.view"],
+    )
+    memberships = {}
+    for key, u in (
+        ("eligible", eligible_user),
+        ("unverified", unverified_user),
+        ("disabled", disabled_user),
+    ):
+        m = _add_member(org, u)
+        g = grant_service_access(
+            organization=org,
+            actor=owner,
+            service_id=service.id,
+            organization_membership_id=m.id,
+        )
+        assign_role_to_service_grant(
+            organization=org,
+            actor=owner,
+            service_id=service.id,
+            grant_id=g.id,
+            role_id=role.id,
+        )
+        memberships[key] = m
+
+    # Eligible & verified assignee + escalation target succeed
+    rule = create_alert_rule(
+        organization=org,
+        actor=owner,
+        service_id=service.id,
+        environment_id=staging.id,
+        name="Eligible Routing Rule",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={"event_type": "route_err"},
+        severity=LogEvent.Severity.ERROR,
+        assigned_membership_id=memberships["eligible"].id,
+        routing_config={"escalation_membership_id": str(memberships["eligible"].id)},
+    )
+    assert rule.assigned_membership_id == memberships["eligible"].id
+
+    # Ineligible (disabled) assignee rejected
+    with pytest.raises(DRFValidationError):
+        create_alert_rule(
+            organization=org,
+            actor=owner,
+            service_id=service.id,
+            environment_id=staging.id,
+            name="Disabled Assignee Rule",
+            rule_type=AlertRule.RuleType.EVENT_MATCH,
+            condition_config={"event_type": "route_err_2"},
+            severity=LogEvent.Severity.ERROR,
+            assigned_membership_id=memberships["disabled"].id,
+        )
+
+    # Unverified assignee rejected
+    with pytest.raises(DRFValidationError):
+        create_alert_rule(
+            organization=org,
+            actor=owner,
+            service_id=service.id,
+            environment_id=staging.id,
+            name="Unverified Assignee Rule",
+            rule_type=AlertRule.RuleType.EVENT_MATCH,
+            condition_config={"event_type": "route_err_3"},
+            severity=LogEvent.Severity.ERROR,
+            assigned_membership_id=memberships["unverified"].id,
+        )
+
+    # Missing, disabled, or unverified escalation membership rejected
+    for bad_esc_id in (
+        uuid.uuid4(),
+        memberships["disabled"].id,
+        memberships["unverified"].id,
+    ):
+        with pytest.raises(DRFValidationError):
+            create_alert_rule(
+                organization=org,
+                actor=owner,
+                service_id=service.id,
+                environment_id=staging.id,
+                name=f"Bad Escalation {bad_esc_id}",
+                rule_type=AlertRule.RuleType.EVENT_MATCH,
+                condition_config={"event_type": f"route_esc_{bad_esc_id}"},
+                severity=LogEvent.Severity.ERROR,
+                routing_config={"escalation_membership_id": str(bad_esc_id)},
+            )
+
+    # Direct alert assignment accepts eligible verified target and rejects disabled/unverified
+    alert = Alert.objects.create(
+        organization=org,
+        service=service,
+        environment=staging,
+        rule=rule,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Routing Test Alert",
+        severity=LogEvent.Severity.ERROR,
+        status=Alert.Status.OPEN,
+        first_detected_at=timezone.now(),
+        last_detected_at=timezone.now(),
+        fingerprint=hashlib.sha256(b"routing-eligibility-alert").hexdigest(),
+    )
+    assigned = assign_alert(
+        organization=org,
+        actor=owner,
+        alert_id=alert.id,
+        membership_id=memberships["eligible"].id,
+    )
+    assert assigned.assigned_membership_id == memberships["eligible"].id
+    with pytest.raises(DRFValidationError):
+        assign_alert(
+            organization=org,
+            actor=owner,
+            alert_id=alert.id,
+            membership_id=memberships["disabled"].id,
+        )
+    with pytest.raises(DRFValidationError):
+        assign_alert(
+            organization=org,
+            actor=owner,
+            alert_id=alert.id,
+            membership_id=memberships["unverified"].id,
+        )
+    # Clearing assignment leaves zero targets cleanly
+    cleared = assign_alert(
+        organization=org,
+        actor=owner,
+        alert_id=alert.id,
+        clear_membership=True,
+    )
+    assert cleared.assigned_membership_id is None
+
+    # Escalation skips membership that later becomes ineligible while still advancing team/level
+    from apps.alerts.services import escalate_alert
+
+    esc_team = create_team(organization=org, name="SRE Escalation")
+    esc_target = _create_verified_user(email="route.esctarget@example.com")
+    esc_target_mem = _add_member(org, esc_target)
+    esc_grant = grant_service_access(
+        organization=org,
+        actor=owner,
+        service_id=service.id,
+        organization_membership_id=esc_target_mem.id,
+    )
+    assign_role_to_service_grant(
+        organization=org,
+        actor=owner,
+        service_id=service.id,
+        grant_id=esc_grant.id,
+        role_id=role.id,
+    )
+    multi_target_rule = create_alert_rule(
+        organization=org,
+        actor=owner,
+        service_id=service.id,
+        environment_id=staging.id,
+        name="Multi Target Escalation Rule",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={"event_type": "route_multi_esc"},
+        severity=LogEvent.Severity.ERROR,
+        routing_config={
+            "escalation_team_id": str(esc_team.id),
+            "escalation_membership_id": str(esc_target_mem.id),
+        },
+    )
+    esc_target.is_active = False
+    esc_target.save(update_fields=["is_active"])
+    esc_alert = Alert.objects.create(
+        organization=org,
+        service=service,
+        environment=staging,
+        rule=multi_target_rule,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Escalation Ineligible Target Alert",
+        severity=LogEvent.Severity.ERROR,
+        status=Alert.Status.OPEN,
+        first_detected_at=timezone.now(),
+        last_detected_at=timezone.now(),
+        fingerprint=hashlib.sha256(b"routing-esc-ineligible-alert").hexdigest(),
+    )
+    escalated = escalate_alert(
+        organization=org,
+        actor=owner,
+        alert_id=esc_alert.id,
+        reason="Test ineligible escalation member",
+    )
+    assert escalated.escalation_level == 1
+    assert escalated.assigned_team_id == esc_team.id
+    assert escalated.assigned_membership_id is None
+
+
+@pytest.mark.django_db
+def test_alert_to_incident_correlation_identity_and_isolation() -> None:
+    """correlate_alert_to_incident groups by (org, service, env, rule, alert_fp) and isolates scopes/tenants."""
+    sync_permission_catalog()
+    owner_a = _create_verified_user(email="corr.owner.a@example.com")
+    owner_b = _create_verified_user(email="corr.owner.b@example.com")
+    client_a = _auth_client(owner_a)
+    client_b = _auth_client(owner_b)
+
+    org_a = _create_org_via_api(client_a, name="Corr Org A", slug="corr-org-a")
+    org_b = _create_org_via_api(client_b, name="Corr Org B", slug="corr-org-b")
+
+    svc_a1, stg_a1, prod_a1, _, _, _, _ = _setup_service_with_envs(
+        owner=owner_a,
+        org=org_a,
+        service_name="Shared API",
+    )
+    svc_a2, stg_a2, _, _, _, _, _ = _setup_service_with_envs(
+        owner=owner_a,
+        org=org_a,
+        service_name="Worker API",
+    )
+    svc_b1, stg_b1, _, _, _, _, _ = _setup_service_with_envs(
+        owner=owner_b,
+        org=org_b,
+        service_name="Shared API",
+    )
+
+    rule_a1 = create_alert_rule(
+        organization=org_a,
+        actor=owner_a,
+        service_id=svc_a1.id,
+        name="Rule One",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={"event_type": "corr_evt_1"},
+        severity=LogEvent.Severity.ERROR,
+    )
+    rule_a2 = create_alert_rule(
+        organization=org_a,
+        actor=owner_a,
+        service_id=svc_a1.id,
+        name="Rule Two",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={"event_type": "corr_evt_2"},
+        severity=LogEvent.Severity.ERROR,
+    )
+    rule_svc2 = create_alert_rule(
+        organization=org_a,
+        actor=owner_a,
+        service_id=svc_a2.id,
+        name="Rule Worker",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={"event_type": "corr_evt_1"},
+        severity=LogEvent.Severity.ERROR,
+    )
+    rule_b1 = create_alert_rule(
+        organization=org_b,
+        actor=owner_b,
+        service_id=svc_b1.id,
+        name="Rule One",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={"event_type": "corr_evt_1"},
+        severity=LogEvent.Severity.ERROR,
+    )
+
+    now = timezone.now()
+    fp_shared = hashlib.sha256(b"shared-fp").hexdigest()
+
+    def _mk_alert(org, svc, env, rule, fp, occurrences=1):
+        return Alert.objects.create(
+            organization=org,
+            service=svc,
+            environment=env,
+            rule=rule,
+            monitoring_module=CanonicalModule.SOFTWARE,
+            title=f"Alert {rule.name}",
+            severity=LogEvent.Severity.ERROR,
+            status=Alert.Status.OPEN,
+            occurrence_count=occurrences,
+            first_detected_at=now,
+            last_detected_at=now,
+            fingerprint=fp,
+        )
+
+    # 1) Same correlation key + repeated occurrence -> single Incident, incremented occurrence_count
+    alert_same = _mk_alert(org_a, svc_a1, stg_a1, rule_a1, fp_shared, occurrences=1)
+    inc1 = correlate_alert_to_incident(alert=alert_same, rule=rule_a1, triggered_at=now)
+    assert inc1 is not None
+    alert_same.occurrence_count = 2
+    alert_same.save(update_fields=["occurrence_count"])
+    inc1_repeat = correlate_alert_to_incident(alert=alert_same, rule=rule_a1, triggered_at=now)
+    assert inc1_repeat is not None and inc1_repeat.id == inc1.id
+    assert inc1_repeat.occurrence_count == 2
+
+    # 2) Different environment -> distinct Incident
+    alert_diff_env = _mk_alert(org_a, svc_a1, prod_a1, rule_a1, fp_shared)
+    inc_env = correlate_alert_to_incident(alert=alert_diff_env, rule=rule_a1, triggered_at=now)
+    assert inc_env is not None and inc_env.id != inc1.id
+
+    # 3) Different rule / correlation key -> distinct Incident
+    alert_diff_rule = _mk_alert(org_a, svc_a1, stg_a1, rule_a2, fp_shared)
+    inc_rule = correlate_alert_to_incident(alert=alert_diff_rule, rule=rule_a2, triggered_at=now)
+    assert inc_rule is not None and inc_rule.id not in {inc1.id, inc_env.id}
+
+    # 4) Different service -> distinct Incident
+    alert_diff_svc = _mk_alert(org_a, svc_a2, stg_a2, rule_svc2, fp_shared)
+    inc_svc = correlate_alert_to_incident(alert=alert_diff_svc, rule=rule_svc2, triggered_at=now)
+    assert inc_svc is not None and inc_svc.id not in {inc1.id, inc_env.id, inc_rule.id}
+
+    # 5) Different tenant (same service name, rule name, fingerprint) -> isolated Incident
+    alert_org_b = _mk_alert(org_b, svc_b1, stg_b1, rule_b1, fp_shared)
+    inc_b = correlate_alert_to_incident(alert=alert_org_b, rule=rule_b1, triggered_at=now)
+    assert inc_b is not None and inc_b.organization_id == org_b.id
+    assert Incident.objects.filter(organization=org_a).count() == 4
+    assert Incident.objects.filter(organization=org_b).count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_alert_to_incident_correlation_concurrent_creation() -> None:
+    """Concurrent correlation calls for the same correlation key yield exactly one active Incident."""
+    from concurrent.futures import ThreadPoolExecutor
+    from django.db import connections, transaction
+
+    sync_permission_catalog()
+    owner = _create_verified_user(email="corr.conc@example.com")
+    client = _auth_client(owner)
+    org = _create_org_via_api(client, name="Corr Concurrent Org", slug="corr-conc-org")
+    svc, stg, _, _, _, _, _ = _setup_service_with_envs(
+        owner=owner,
+        org=org,
+        service_name="Concurrent API",
+    )
+    rule = create_alert_rule(
+        organization=org,
+        actor=owner,
+        service_id=svc.id,
+        environment_id=stg.id,
+        name="Concurrent Corr Rule",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={"event_type": "corr_conc_evt"},
+        severity=LogEvent.Severity.ERROR,
+    )
+    now = timezone.now()
+    fp = hashlib.sha256(b"concurrent-corr-fp").hexdigest()
+    alert = Alert.objects.create(
+        organization=org,
+        service=svc,
+        environment=stg,
+        rule=rule,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Concurrent Correlation Alert",
+        severity=LogEvent.Severity.ERROR,
+        status=Alert.Status.OPEN,
+        occurrence_count=1,
+        first_detected_at=now,
+        last_detected_at=now,
+        fingerprint=fp,
+    )
+
+    def _run_corr(_: int) -> str:
+        connections.close_all()
+        try:
+            with transaction.atomic():
+                locked_alert = Alert.objects.select_for_update(of=("self",), no_key=True).get(pk=alert.id)
+                locked_rule = AlertRule.objects.select_for_update(of=("self",), no_key=True).get(pk=rule.id)
+                inc = correlate_alert_to_incident(
+                    alert=locked_alert,
+                    rule=locked_rule,
+                    triggered_at=now,
+                )
+            return str(inc.id) if inc is not None else ""
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        incident_ids = list(pool.map(_run_corr, range(4)))
+
+    non_empty = {iid for iid in incident_ids if iid}
+    assert len(non_empty) == 1
+    assert Incident.objects.filter(organization=org, service=svc, status__in=Incident.ACTIVE_STATUSES).count() == 1

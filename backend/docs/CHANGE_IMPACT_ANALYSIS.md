@@ -273,29 +273,33 @@ Phase 4.8 adds a provider-neutral, authenticated webhook ingestion path feeding 
 - Migration: `backend/apps/changes/migrations/0002_phase4_8_change_ingestion.py` (registered in `backend/scripts/verify_postgres_schema.py`: `69` tables, `174` constraints, `70` indexes).
 - **`ChangeIngestionCredential`** (`changes_ingestion_credential`): Dedicated, hard-delete-blocked, revocable, rotatable webhook credential scoped to an `Organization` and optionally pinned to `service`, `environment`, and/or `provider`. Kept separate from telemetry `IngestionCredential` for least privilege. Stores only a per-credential random 32-byte `secret_salt` and SHA-256 `secret_hash`; no plaintext signing secret is persisted.
 - **`ChangeEvent` additive columns**: `ingestion_source` (`manual` | `webhook`), `provider`, `external_event_id`, `commit_sha`, `deployment_url` (validated strictly as `http://` or `https://` without embedded credentials), `event_timestamp`, `ingested_at`, and optional `ingestion_credential`.
-- **Database-enforced idempotency**: Partial `UniqueConstraint` `uniq_chg_event_webhook_ext_id` on `(organization, provider, external_event_id)` where `ingestion_source="webhook"` and `external_event_id != ""`. Concurrent deliveries resolve safely via nested savepoint `IntegrityError` handling and return `200 OK` with `"idempotent_replay": true`.
+- **Database-enforced idempotency**: Partial `UniqueConstraint` `uniq_chg_event_webhook_ext_id` on `(organization, provider, external_event_id)` where `ingestion_source="webhook"` and `external_event_id != ""`. Concurrent identical deliveries resolve safely via nested savepoint `IntegrityError` handling and return `200 OK` with `"idempotent_replay": true`; reusing an `external_event_id` with conflicting targets or attributes is rejected with `409 Conflict` and logged as `change.ingestion_denied` (`idempotency_conflict`).
 - **Pure-Python core**: `backend/apps/changes/ingestion_core.py` (zero Django imports) handles RFC 5869 HKDF-SHA256 secret derivation, HMAC-SHA256 verification, replay-window validation, strict URL validation, bounded UTF-8 JSON parsing (max `65,536` bytes, max depth `16`, rejecting `NaN`/`Infinity`), recursive metadata scrubbing (stripping secret-like/reserved keys), and provider/type/status alias normalization.
 
 ### API Endpoints
 
 | Method | Path | Auth / RBAC | Status |
 | --- | --- | --- | --- |
-| `POST` | `/api/v1/changes/webhooks/ingest/` | `X-LogBridge-Key-Id`, `X-LogBridge-Timestamp`, `X-LogBridge-Signature: sha256=<hex>` (query-param credentials rejected with `401`) | `201` created, `200` duplicate replay |
+| `POST` | `/api/v1/changes/webhooks/ingest/` | `X-LogBridge-Key-Id`, `X-LogBridge-Timestamp`, `X-LogBridge-Signature: sha256=<hex>` (query-param credentials rejected with `401`) | `201` created, `200` identical replay, `409` conflict |
 | `GET` | `/api/v1/organizations/<slug>/changes/ingestion-credentials/` | JWT + `change.view` + (`integration.view` or `integration.secret.manage`); metadata only (never returns secret, salt, or hash) | `200` |
 | `POST` | `/api/v1/organizations/<slug>/changes/ingestion-credentials/` | JWT + operational org + `change.create` + `integration.secret.manage`; returns one-time `signing_secret` | `201` |
 | `POST` | `/api/v1/organizations/<slug>/changes/ingestion-credentials/<uuid:credential_id>/rotate/` | JWT + operational org + `change.create` + `integration.secret.manage`; marks previous credential `rotated` and returns new one-time `signing_secret` | `201` |
 | `POST` | `/api/v1/organizations/<slug>/changes/ingestion-credentials/<uuid:credential_id>/revoke/` | JWT + operational org + `change.create` + `integration.secret.manage`; immediately disables credential | `200` |
 
-### Signing Formula & Replay Protection
+### Signing Formula, Replay Protection & Key Lifecycle
 
 ```text
 signature = "sha256=" + hex(HMAC-SHA256(signing_secret, f"{timestamp}.{raw_body}"))
 ```
 
 - `X-LogBridge-Timestamp` accepts Unix epoch seconds or timezone-aware ISO-8601 UTC/offset timestamps and must fall within `±300` seconds (configurable via `CHANGE_WEBHOOK_MAX_SKEW_SECONDS`).
-- Signing secrets are derived from `CHANGE_WEBHOOK_SIGNING_KEY` (optional; falls back to domain-separated HKDF-SHA256 from `DJANGO_SECRET_KEY`). Verification checks `secret_hash` before HMAC comparison so an unexpected master-key change fails closed with `401`.
-- Rate limiting uses DRF throttle scope `change_webhook` (`CHANGE_WEBHOOK_THROTTLE_RATE`, default `120/minute`, keyed by `key_id:ip`).
-- When `auto_analyze` is `true` (default), a `ChangeImpactAnalysis` snapshot runs only if the credential issuer still holds an active membership and `change.analyze` on all affected targets (no privilege escalation).
+- Signing secrets are derived from `CHANGE_WEBHOOK_SIGNING_KEY` (optional; falls back to domain-separated HKDF-SHA256 from `DJANGO_SECRET_KEY`). Verification checks `secret_hash` before HMAC comparison so an unexpected master-key change fails closed with `401` (`signing_key_mismatch`).
+- Rate limiting uses DRF throttle scope `change_webhook` (`CHANGE_WEBHOOK_THROTTLE_RATE`, default `120/minute`), keyed by `key_id:ip` only for active `ChangeIngestionCredential` records and falling back to a shared `unverified:ip` bucket so unknown/revoked `key_id` rotation cannot bypass IP limits.
+- When `auto_analyze` is `true` (default), a `ChangeImpactAnalysis` snapshot runs only if the credential issuer still holds an active account, active membership, and `change.analyze` on all affected targets. If the credential creator's membership is later removed or suspended, org-scoped webhooks continue recording `ChangeEvent` rows (`created_by_membership=None`) while `auto_analyze` is safely skipped (`analysis_id=None`) until an active admin rotates or revokes the credential.
+- **Recoverable Master Signing Key Rotation Procedure**: Because `ChangeIngestionCredential` stores only `secret_salt` and SHA-256 `secret_hash` (never plaintext secrets) and derives secrets via HKDF-SHA256 from `CHANGE_WEBHOOK_SIGNING_KEY` (or `DJANGO_SECRET_KEY` fallback):
+  1. Schedule a maintenance window and deploy the new `CHANGE_WEBHOOK_SIGNING_KEY` value across all backend API workers (existing credentials intentionally fail closed with `401 signing_key_mismatch` until rotated).
+  2. For each active `ChangeIngestionCredential`, an authorized org admin (`change.create` + `integration.secret.manage`) calls `POST /api/v1/organizations/<slug>/changes/ingestion-credentials/<credential_id>/rotate/` to atomically mark the old credential `rotated` and derive a fresh `key_id` + one-time `signing_secret` under the new master key.
+  3. Distribute the new `X-LogBridge-Key-Id` and `signing_secret` to each CI/CD runner secret store and verify delivery returns `201` (or `200` on replay).
 
 ### Example `curl` Delivery
 

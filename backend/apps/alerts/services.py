@@ -31,6 +31,7 @@ from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
 from apps.accounts.models import User
+from apps.accounts.tokens import is_account_eligible_for_auth
 from apps.alerts.advanced_services import (
     ALERT_SEVERITY_RANK,
     build_alert_groups,
@@ -116,7 +117,7 @@ def _resolve_validated_rule_routing_actors(
             raise ValidationError(
                 {"assigned_membership_id": ["Assignee must be an active member of this organization."]}
             )
-        if not assigned_membership.user.is_eligible_account or not assigned_membership.user.is_email_verified:
+        if not is_account_eligible_for_auth(assigned_membership.user) or not assigned_membership.user.is_email_verified:
             raise ValidationError(
                 {"assigned_membership_id": ["Assignee account must be active and verified."]}
             )
@@ -150,7 +151,7 @@ def _resolve_validated_rule_routing_actors(
                 )
                 .first()
             )
-            if esc_mem is None or not esc_mem.user.is_eligible_account or not esc_mem.user.is_email_verified:
+            if esc_mem is None or not is_account_eligible_for_auth(esc_mem.user) or not esc_mem.user.is_email_verified:
                 raise ValidationError(
                     {"routing_config": ["escalation_membership_id must reference an active verified member."]}
                 )
@@ -3414,7 +3415,7 @@ def assign_alert(
                     raise ValidationError(
                         {"membership_id": ["Assignee must be an active member of this organization."]}
                     )
-                if not target_mem.user.is_eligible_account or not target_mem.user.is_email_verified:
+                if not is_account_eligible_for_auth(target_mem.user) or not target_mem.user.is_email_verified:
                     raise ValidationError(
                         {"membership_id": ["Assignee account must be active and verified."]}
                     )
@@ -3550,13 +3551,18 @@ def escalate_alert(
                     )
                     .first()
                 )
-                if esc_mem is not None and has_permission(
-                    esc_mem.user,
-                    "alerts.view",
-                    organization,
-                    resource=alert.service,
-                    environment=alert.environment,
-                    resource_access_policy=resource_access_policy,
+                if (
+                    esc_mem is not None
+                    and is_account_eligible_for_auth(esc_mem.user)
+                    and esc_mem.user.is_email_verified
+                    and has_permission(
+                        esc_mem.user,
+                        "alerts.view",
+                        organization,
+                        resource=alert.service,
+                        environment=alert.environment,
+                        resource_access_policy=resource_access_policy,
+                    )
                 ):
                     alert.assigned_membership = esc_mem
                     update_fields.append("assigned_membership")

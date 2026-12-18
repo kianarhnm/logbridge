@@ -30,7 +30,7 @@ from apps.alerts.models import Alert
 from apps.incidents.models import Incident
 from apps.integrations.models import ServiceIntegration
 from apps.organizations.models import Organization, OrganizationMembership
-from apps.rbac.engine import has_permission
+from apps.rbac.engine import ScopedPermissionEvaluator, has_permission
 from apps.rbac.resource_access import ResourceAccessPolicy
 from apps.services.dependency_engine import compute_services_health_map
 from apps.services.models import (
@@ -245,6 +245,7 @@ def _permitted_signal_env_ids(
     filter_service: Service | None,
     filter_env: Environment | None,
     resource_access_policy: ResourceAccessPolicy | None,
+    permission_evaluator: ScopedPermissionEvaluator | None = None,
 ) -> tuple[bool, list[uuid.UUID]]:
     """Return `(is_authorized_for_signal, env_ids)` without raising when another signal may succeed."""
     try:
@@ -255,6 +256,7 @@ def _permitted_signal_env_ids(
             filter_service=filter_service,
             filter_env=filter_env,
             resource_access_policy=resource_access_policy,
+            permission_evaluator=permission_evaluator,
         )
         return True, env_ids
     except PermissionDenied:
@@ -269,42 +271,60 @@ def _build_permitted_scope_q(
     service_ids: set[uuid.UUID],
     filter_env: Environment | None,
     resource_access_policy: ResourceAccessPolicy | None,
+    permission_evaluator: ScopedPermissionEvaluator | None = None,
+    preloaded_services: list[Service] | None = None,
+    preloaded_envs: list[Environment] | None = None,
 ) -> Q | None:
     """Build a SQL Q predicate restricting (service, environment) rows to permitted scopes."""
     if not service_ids:
         return None
-    services = list(Service.objects.filter(organization=organization, pk__in=service_ids))
+    if preloaded_services is not None:
+        services = [svc for svc in preloaded_services if svc.id in service_ids]
+    else:
+        services = list(Service.objects.filter(organization=organization, pk__in=service_ids))
     if not services:
         return None
-    svc_allowed_ids = [
-        svc.id
-        for svc in services
-        if has_permission(
-            actor,
-            permission_code,
-            organization,
-            resource=svc,
-            environment=None,
-            resource_access_policy=resource_access_policy,
-        )
-    ]
-    env_qs = Environment.objects.select_related("service").filter(
-        service_id__in=[svc.id for svc in services]
+
+    use_eval = (
+        permission_evaluator is not None
+        and permission_evaluator.user == actor
+        and permission_evaluator.organization.pk == organization.pk
     )
-    if filter_env is not None:
-        env_qs = env_qs.filter(pk=filter_env.id)
-    env_allowed_ids = [
-        env.id
-        for env in env_qs
-        if has_permission(
+
+    def _can(resource: Service, environment: Environment | None = None) -> bool:
+        if use_eval:
+            assert permission_evaluator is not None
+            return permission_evaluator.has_permission(
+                permission_code,
+                resource=resource,
+                environment=environment,
+            )
+        return has_permission(
             actor,
             permission_code,
             organization,
-            resource=env.service,
-            environment=env,
+            resource=resource,
+            environment=environment,
             resource_access_policy=resource_access_policy,
         )
-    ]
+
+    svc_allowed_ids = [svc.id for svc in services if _can(svc, None)]
+    target_service_ids = {svc.id for svc in services}
+    if preloaded_envs is not None:
+        env_candidates = [
+            env
+            for env in preloaded_envs
+            if env.service_id in target_service_ids
+            and (filter_env is None or env.id == filter_env.id)
+        ]
+    else:
+        env_qs = Environment.objects.select_related("service").filter(
+            service_id__in=target_service_ids
+        )
+        if filter_env is not None:
+            env_qs = env_qs.filter(pk=filter_env.id)
+        env_candidates = list(env_qs)
+    env_allowed_ids = [env.id for env in env_candidates if _can(env.service, env)]
     scoped_svc_ids = (
         [sid for sid in svc_allowed_ids if sid == filter_env.service_id]
         if filter_env is not None
@@ -2133,35 +2153,53 @@ def detect_observability_anomalies(
     until: datetime | None = None,
     resource_access_policy: ResourceAccessPolicy | None = None,
     precomputed_golden: dict[str, Any] | None = None,
+    permission_evaluator: ScopedPermissionEvaluator | None = None,
+    precomputed_service: Service | None = None,
+    precomputed_env: Environment | None = None,
+    precomputed_metrics_scope: tuple[bool, list[uuid.UUID]] | None = None,
+    precomputed_logs_scope: tuple[bool, list[uuid.UUID]] | None = None,
+    precomputed_envs: list[Environment] | None = None,
 ) -> dict[str, Any]:
     """Deterministic statistical anomaly detection over real time-bucketed telemetry."""
-    _, filter_service, filter_env = _resolve_active_membership_and_scope(
-        organization=organization,
-        actor=actor,
-        service_id=service_id,
-        environment_id=environment_id,
-    )
+    if precomputed_service is not None:
+        filter_service: Service | None = precomputed_service
+        filter_env: Environment | None = precomputed_env
+    else:
+        _, filter_service, filter_env = _resolve_active_membership_and_scope(
+            organization=organization,
+            actor=actor,
+            service_id=service_id,
+            environment_id=environment_id,
+        )
     resolved_range, window_start, window_end, bucket_count, label_fmt = parse_observability_window(
         range_key=range_key or "24h",
         since=since,
         until=until,
     )
-    metrics_allowed, metrics_env_ids = _permitted_signal_env_ids(
-        organization=organization,
-        actor=actor,
-        permission_code="telemetry.metrics.view",
-        filter_service=filter_service,
-        filter_env=filter_env,
-        resource_access_policy=resource_access_policy,
-    )
-    logs_allowed, logs_env_ids = _permitted_signal_env_ids(
-        organization=organization,
-        actor=actor,
-        permission_code="telemetry.logs.view",
-        filter_service=filter_service,
-        filter_env=filter_env,
-        resource_access_policy=resource_access_policy,
-    )
+    if precomputed_metrics_scope is not None:
+        metrics_allowed, metrics_env_ids = precomputed_metrics_scope
+    else:
+        metrics_allowed, metrics_env_ids = _permitted_signal_env_ids(
+            organization=organization,
+            actor=actor,
+            permission_code="telemetry.metrics.view",
+            filter_service=filter_service,
+            filter_env=filter_env,
+            resource_access_policy=resource_access_policy,
+            permission_evaluator=permission_evaluator,
+        )
+    if precomputed_logs_scope is not None:
+        logs_allowed, logs_env_ids = precomputed_logs_scope
+    else:
+        logs_allowed, logs_env_ids = _permitted_signal_env_ids(
+            organization=organization,
+            actor=actor,
+            permission_code="telemetry.logs.view",
+            filter_service=filter_service,
+            filter_env=filter_env,
+            resource_access_policy=resource_access_policy,
+            permission_evaluator=permission_evaluator,
+        )
     if not metrics_allowed and not logs_allowed:
         raise PermissionDenied(
             detail="Missing required telemetry view permission.",
@@ -2318,6 +2356,9 @@ def detect_observability_anomalies(
             service_ids=svc_ids_for_inc,
             filter_env=filter_env,
             resource_access_policy=resource_access_policy,
+            permission_evaluator=permission_evaluator,
+            preloaded_services=[filter_service] if filter_service is not None and svc_ids_for_inc == {filter_service.id} else None,
+            preloaded_envs=precomputed_envs if filter_service is not None and svc_ids_for_inc == {filter_service.id} else None,
         )
         if incidents_scope_q is not None:
             correlated_incident_ids = [
@@ -2374,22 +2415,40 @@ def get_service_observability_workspace(
     )
     assert service is not None
 
+    evaluator = ScopedPermissionEvaluator(
+        user=actor,
+        organization=organization,
+        resource_access_policy=resource_access_policy,
+    )
+    evaluator.prefetch_permissions(
+        (
+            "service.view",
+            "environment.view",
+            "telemetry.logs.view",
+            "telemetry.metrics.view",
+            "incident.view",
+            "alerts.view",
+            "slo.view",
+            "integration.view",
+            "dependency.view",
+            "dependency.analyze",
+        )
+    )
+
     service_envs = list(
         Environment.objects.select_related("service")
         .filter(service=service)
         .exclude(lifecycle_status=Environment.LifecycleStatus.ARCHIVED)
         .order_by("name", "-created_at")
     )
+    evaluator.prefetch_resource_grants(services=[service], environments=service_envs)
 
     def _can_view_env(env: Environment) -> bool:
         return any(
-            has_permission(
-                actor,
+            evaluator.has_permission(
                 perm,
-                organization,
                 resource=service,
                 environment=env,
-                resource_access_policy=resource_access_policy,
             )
             for perm in (
                 "service.view",
@@ -2401,18 +2460,16 @@ def get_service_observability_workspace(
 
     visible_envs = [env for env in service_envs if _can_view_env(env)]
 
-    if filter_env is not None and not _can_view_env(filter_env):
-        raise PermissionDenied(
-            detail="Missing required permission to inspect the requested environment.",
-            code="permission_denied",
-        )
+    if filter_env is not None and not any(env.id == filter_env.id for env in visible_envs):
+        if not _can_view_env(filter_env):
+            raise PermissionDenied(
+                detail="Missing required permission to inspect the requested environment.",
+                code="permission_denied",
+            )
 
-    if not visible_envs and not has_permission(
-        actor,
+    if not visible_envs and not evaluator.has_permission(
         "service.view",
-        organization,
         resource=service,
-        resource_access_policy=resource_access_policy,
     ):
         raise PermissionDenied(
             detail="Missing required permission to inspect this service's observability workspace.",
@@ -2432,6 +2489,7 @@ def get_service_observability_workspace(
         filter_service=service,
         filter_env=filter_env,
         resource_access_policy=resource_access_policy,
+        permission_evaluator=evaluator,
     )
     logs_allowed, logs_env_ids = _permitted_signal_env_ids(
         organization=organization,
@@ -2440,6 +2498,7 @@ def get_service_observability_workspace(
         filter_service=service,
         filter_env=filter_env,
         resource_access_policy=resource_access_policy,
+        permission_evaluator=evaluator,
     )
 
     health_map = compute_services_health_map(
@@ -2448,6 +2507,7 @@ def get_service_observability_workspace(
         telemetry_lookback_days=7,
         actor=actor,
         resource_access_policy=resource_access_policy,
+        permission_evaluator=evaluator,
     )
     svc_health = health_map[service.id]
 
@@ -2474,6 +2534,12 @@ def get_service_observability_workspace(
             until=window_end if resolved_range == "custom" else None,
             resource_access_policy=resource_access_policy,
             precomputed_golden=golden,
+            permission_evaluator=evaluator,
+            precomputed_service=service,
+            precomputed_env=filter_env,
+            precomputed_metrics_scope=(metrics_allowed, metrics_env_ids),
+            precomputed_logs_scope=(logs_allowed, logs_env_ids),
+            precomputed_envs=service_envs,
         )
         if (metrics_allowed or logs_allowed)
         else {
@@ -2497,6 +2563,9 @@ def get_service_observability_workspace(
         service_ids={service.id},
         filter_env=filter_env,
         resource_access_policy=resource_access_policy,
+        permission_evaluator=evaluator,
+        preloaded_services=[service],
+        preloaded_envs=service_envs,
     )
     if alerts_scope_q is not None:
         for al in (
@@ -2557,6 +2626,9 @@ def get_service_observability_workspace(
         service_ids={service.id},
         filter_env=filter_env,
         resource_access_policy=resource_access_policy,
+        permission_evaluator=evaluator,
+        preloaded_services=[service],
+        preloaded_envs=service_envs,
     )
     if incidents_scope_q is not None:
         for inc in (
@@ -2617,13 +2689,10 @@ def get_service_observability_workspace(
     permitted_slos = [
         slo
         for slo in slo_qs
-        if has_permission(
-            actor,
+        if evaluator.has_permission(
             "slo.view",
-            organization,
             resource=service,
             environment=slo.environment,
-            resource_access_policy=resource_access_policy,
         )
     ]
     if permitted_slos:
@@ -2722,18 +2791,12 @@ def get_service_observability_workspace(
         "downstream": [],
         "recent_changes": [],
     }
-    if has_permission(
-        actor,
+    if evaluator.has_permission(
         "dependency.view",
-        organization,
         resource=service,
-        resource_access_policy=resource_access_policy,
-    ) or has_permission(
-        actor,
+    ) or evaluator.has_permission(
         "dependency.analyze",
-        organization,
         resource=service,
-        resource_access_policy=resource_access_policy,
     ):
         dependencies_payload["visible"] = True
         edges = list(
@@ -2748,26 +2811,17 @@ def get_service_observability_workspace(
         peer_services = []
         for e in edges:
             peer = e.target_service if e.source_service_id == service.id else e.source_service
-            if has_permission(
-                actor,
+            if evaluator.has_permission(
                 "service.view",
-                organization,
                 resource=peer,
-                resource_access_policy=resource_access_policy,
             ) and (
-                has_permission(
-                    actor,
+                evaluator.has_permission(
                     "dependency.view",
-                    organization,
                     resource=peer,
-                    resource_access_policy=resource_access_policy,
                 )
-                or has_permission(
-                    actor,
+                or evaluator.has_permission(
                     "dependency.analyze",
-                    organization,
                     resource=peer,
-                    resource_access_policy=resource_access_policy,
                 )
             ):
                 peer_services.append(peer)
@@ -2780,6 +2834,7 @@ def get_service_observability_workspace(
                 telemetry_lookback_days=7,
                 actor=actor,
                 resource_access_policy=resource_access_policy,
+                permission_evaluator=evaluator,
             )
             if peer_services
             else {}
@@ -2866,13 +2921,10 @@ def get_service_observability_workspace(
     ):
         if filter_env is not None and it.environment_id != filter_env.id:
             continue
-        if has_permission(
-            actor,
+        if evaluator.has_permission(
             "integration.view",
-            organization,
             resource=service,
             environment=it.environment,
-            resource_access_policy=resource_access_policy,
         ):
             integrations_out.append(
                 {

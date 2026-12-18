@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import connections
 from django.test import override_settings
@@ -46,7 +47,9 @@ from apps.organizations.models import Organization, OrganizationMembership
 from apps.rbac.catalog import CanonicalModule, ScopeType
 from apps.rbac.models import AuthorizationAuditLog
 from apps.rbac.resource_grant_services import (
+    assign_role_to_environment_grant,
     assign_role_to_service_grant,
+    grant_environment_access,
     grant_service_access,
 )
 from apps.rbac.services import (
@@ -404,6 +407,33 @@ def test_change_ingestion_credential_lifecycle_rbac_and_isolation() -> None:
         service_id=svc_a.id,
         grant_id=grant.id,
         role_id=svc_role.id,
+    )
+    # Restricted Production credential stays concealed from a service-only viewer (no env grant).
+    member_list_ungranted = client_m.get(base_url)
+    assert member_list_ungranted.status_code == 200
+    assert member_list_ungranted.data["results"] == []
+
+    # After granting an explicit Environment-scoped role on restricted Production, viewer sees it.
+    env_role = create_custom_role(
+        organization=org_a,
+        actor=owner_a,
+        actor_membership=owner_a_mem,
+        name="Env Cred Viewer",
+        scope_type=ScopeType.ENVIRONMENT,
+        permission_codes=["change.view", "integration.view"],
+    )
+    env_grant = grant_environment_access(
+        organization=org_a,
+        actor=owner_a,
+        environment_id=prod_a.id,
+        organization_membership_id=member_a_mem.id,
+    )
+    assign_role_to_environment_grant(
+        organization=org_a,
+        actor=owner_a,
+        environment_id=prod_a.id,
+        grant_id=env_grant.id,
+        role_id=env_role.id,
     )
     member_list = client_m.get(base_url)
     assert member_list.status_code == 200
@@ -824,3 +854,572 @@ def test_webhook_concurrent_idempotent_delivery() -> None:
     assert statuses == [200, 200, 200, 201]
     assert len(ids) == 1
     assert ChangeEvent.objects.filter(organization=org, external_event_id=event_id).count() == 1
+
+
+@pytest.mark.django_db
+def test_webhook_audit_hardening_missing_event_id_conflict_rotation_creator_removal_and_compat() -> None:
+    """Verify audit gaps: missing event_id, idempotency conflict, rotation, creator removal, manual compat, throttle, and audits."""
+    cache.clear()
+    sync_permission_catalog()
+    owner = _create_verified_user(email="audit-owner@example.com")
+    issuer = _create_verified_user(email="audit-issuer@example.com")
+    scoped_viewer = _create_verified_user(email="audit-scoped-viewer@example.com")
+    other_owner = _create_verified_user(email="audit-other-owner@example.com")
+
+    owner_client = _auth_client(owner)
+    issuer_client = _auth_client(issuer)
+    viewer_client = _auth_client(scoped_viewer)
+    other_client = _auth_client(other_owner)
+    anon = APIClient()
+
+    org = _create_org(owner_client, name="Audit Hardening Org", slug="audit-hardening-org")
+    other_org = _create_org(other_client, name="Audit Other Org", slug="audit-other-org")
+    svc_a, stg_a, prod_a = _setup_service(owner=owner, org=org, name="Ledger API")
+    svc_b, _, _ = _setup_service(owner=owner, org=org, name="Notify API")
+    _, _, other_prod = _setup_service(owner=other_owner, org=other_org, name="Foreign Service")
+
+    owner_mem = OrganizationMembership.objects.get(organization=org, user=owner)
+    issuer_mem = _add_member(org, issuer)
+    viewer_mem = _add_member(org, scoped_viewer)
+
+    # Grant issuer org-wide change + secret permissions
+    issuer_role = create_custom_role(
+        organization=org,
+        actor=owner,
+        actor_membership=owner_mem,
+        name="CI Issuer Role",
+        scope_type=ScopeType.ORGANIZATION,
+        permission_codes=[
+            "change.view",
+            "change.create",
+            "change.analyze",
+            "integration.view",
+            "integration.secret.manage",
+        ],
+    )
+    assign_role_to_membership(
+        organization=org,
+        actor=owner,
+        actor_membership=owner_mem,
+        membership_id=issuer_mem.id,
+        role_id=issuer_role.id,
+    )
+
+    # Grant scoped_viewer service-level view permissions (no creds exist yet -> still 200 [])
+    svc_view_role = create_custom_role(
+        organization=org,
+        actor=owner,
+        actor_membership=owner_mem,
+        name="Scoped Cred Viewer",
+        scope_type=ScopeType.SERVICE,
+        permission_codes=["change.view", "integration.view"],
+    )
+    viewer_grant = grant_service_access(
+        organization=org,
+        actor=owner,
+        service_id=svc_a.id,
+        organization_membership_id=viewer_mem.id,
+    )
+    assign_role_to_service_grant(
+        organization=org,
+        actor=owner,
+        service_id=svc_a.id,
+        grant_id=viewer_grant.id,
+        role_id=svc_view_role.id,
+    )
+    cred_base_url = f"/api/v1/organizations/{org.slug}/changes/ingestion-credentials/"
+    empty_scoped_list = viewer_client.get(cred_base_url)
+    assert empty_scoped_list.status_code == 200
+    assert empty_scoped_list.data["results"] == []
+
+    # Scoped viewer denied credential creation -> 403 + denied audit
+    assert (
+        viewer_client.post(
+            cred_base_url,
+            {"name": "Unauthorized Cred", "service_id": str(svc_a.id)},
+            format="json",
+        ).status_code
+        == 403
+    )
+    assert AuthorizationAuditLog.objects.filter(
+        organization=org,
+        action="change.ingestion_credential_create_denied",
+        outcome=AuthorizationAuditLog.Outcome.DENIED,
+    ).exists()
+
+    # Cross-org environment UUID rejected on credential creation -> 404
+    assert (
+        owner_client.post(
+            cred_base_url,
+            {
+                "name": "Cross Env Cred",
+                "service_id": str(svc_a.id),
+                "environment_id": str(other_prod.id),
+            },
+            format="json",
+        ).status_code
+        == 404
+    )
+
+    # Issuer creates an org-wide credential
+    cred_resp = issuer_client.post(
+        cred_base_url,
+        {"name": "Issuer CI Cred", "provider": "github_actions"},
+        format="json",
+    )
+    assert cred_resp.status_code == 201
+    cred_1_id = cred_resp.data["credential"]["id"]
+    key_1 = cred_resp.data["credential"]["key_id"]
+    sec_1 = cred_resp.data["signing_secret"]
+
+    # Missing external_event_id via webhook endpoint -> 400 and zero ChangeEvents created
+    now = timezone.now().replace(microsecond=0)
+    missing_id_resp = _sign_and_post(
+        anon,
+        key_id=key_1,
+        signing_secret=sec_1,
+        payload={
+            "provider": "github_actions",
+            "service": svc_a.slug,
+            "environment": prod_a.slug,
+            "started_at": now.isoformat(),
+        },
+    )
+    assert missing_id_resp.status_code == 400
+    assert ChangeEvent.objects.filter(organization=org).count() == 0
+
+    # Cross-org environment UUID on webhook rejected -> 404
+    assert (
+        _sign_and_post(
+            anon,
+            key_id=key_1,
+            signing_secret=sec_1,
+            payload={
+                "provider": "github_actions",
+                "event_id": "cross-env-1",
+                "service": svc_a.slug,
+                "environment": str(other_prod.id),
+                "started_at": now.isoformat(),
+            },
+        ).status_code
+        == 404
+    )
+
+    # Rotate credential -> old key_id rejected (401), new key_id accepted (201)
+    rot_resp = owner_client.post(f"{cred_base_url}{cred_1_id}/rotate/")
+    assert rot_resp.status_code == 201
+    key_2 = rot_resp.data["credential"]["key_id"]
+    sec_2 = rot_resp.data["signing_secret"]
+
+    assert (
+        _sign_and_post(
+            anon,
+            key_id=key_1,
+            signing_secret=sec_1,
+            payload={
+                "provider": "github_actions",
+                "event_id": "after-rot-old",
+                "service": svc_a.slug,
+                "environment": prod_a.slug,
+                "started_at": now.isoformat(),
+            },
+        ).status_code
+        == 401
+    )
+
+    fixed_ts = str(int(now.timestamp()))
+    valid_payload = {
+        "provider": "github_actions",
+        "event_id": "gha-audit-100",
+        "change_type": "deployment",
+        "status": "completed",
+        "service": svc_a.slug,
+        "environment": prod_a.slug,
+        "commit_sha": "deadbeef1234",
+        "release_identifier": "v1.0.0",
+        "deployment_url": "https://github.com/acme/ledger/actions/runs/100",
+        "started_at": (now - timedelta(minutes=3)).isoformat(),
+        "auto_analyze": False,
+    }
+    first_ok = _sign_and_post(
+        anon,
+        key_id=key_2,
+        signing_secret=sec_2,
+        payload=valid_payload,
+        timestamp=fixed_ts,
+    )
+    assert first_ok.status_code == 201
+    chg_id = first_ok.data["change_event_id"]
+
+    # Exact identical replay (same timestamp + signature + body) -> 200 duplicate + audit
+    exact_replay = _sign_and_post(
+        anon,
+        key_id=key_2,
+        signing_secret=sec_2,
+        payload=valid_payload,
+        timestamp=fixed_ts,
+    )
+    assert exact_replay.status_code == 200
+    assert exact_replay.data["idempotent_replay"] is True
+    assert exact_replay.data["change_event_id"] == chg_id
+    assert AuthorizationAuditLog.objects.filter(
+        organization=org,
+        action="change.ingestion_duplicate",
+        target_id=str(chg_id),
+    ).exists()
+
+    # Conflicting payload with same external_event_id -> 409 Conflict + denied audit
+    conflict_resp = _sign_and_post(
+        anon,
+        key_id=key_2,
+        signing_secret=sec_2,
+        payload={**valid_payload, "service": svc_b.slug, "environment": ""},
+    )
+    assert conflict_resp.status_code == 409
+    assert AuthorizationAuditLog.objects.filter(
+        organization=org,
+        action="change.ingestion_denied",
+        outcome=AuthorizationAuditLog.Outcome.DENIED,
+        metadata__reason="idempotency_conflict",
+    ).exists()
+
+    # Manual PATCH on webhook change preserves webhook provenance read-only while scrubbing metadata
+    patch_resp = owner_client.patch(
+        f"/api/v1/organizations/{org.slug}/changes/{chg_id}/",
+        {
+            "title": "Annotated webhook deployment",
+            "ingestion_source": "manual",
+            "provider": "forged-provider",
+            "external_event_id": "forged-id",
+            "metadata": {"note": "verified", "secret_token": "must-strip"},
+        },
+        format="json",
+    )
+    assert patch_resp.status_code == 200
+    patched_change = ChangeEvent.objects.get(pk=chg_id)
+    assert patched_change.title == "Annotated webhook deployment"
+    assert patched_change.ingestion_source == ChangeEvent.IngestionSource.WEBHOOK
+    assert patched_change.provider == "github_actions"
+    assert patched_change.external_event_id == "gha-audit-100"
+    assert patched_change.metadata == {"note": "verified"}
+
+    # Manual POST /changes/ keeps backward-compatible manual defaults
+    manual_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/changes/",
+        {
+            "title": "Manual DB change",
+            "change_type": "database_migration",
+            "status": "completed",
+            "started_at": now.isoformat(),
+            "affected_services": [{"service_id": str(svc_a.id), "environment_id": str(stg_a.id)}],
+            "auto_analyze": False,
+        },
+        format="json",
+    )
+    assert manual_resp.status_code == 201
+    assert manual_resp.data["ingestion_source"] == "manual"
+    assert manual_resp.data["verification_status"] == "manual"
+
+    # Credential creator membership removal: org-scoped credential still ingests (created_by_membership=None),
+    # while auto_analyze=True is safely skipped (zero privilege escalation).
+    issuer_cred_resp = issuer_client.post(
+        cred_base_url,
+        {"name": "Issuer Offboarded Runner", "provider": "github_actions"},
+        format="json",
+    )
+    assert issuer_cred_resp.status_code == 201
+    key_off = issuer_cred_resp.data["credential"]["key_id"]
+    sec_off = issuer_cred_resp.data["signing_secret"]
+
+    issuer_mem.status = OrganizationMembership.Status.REMOVED
+    issuer_mem.save(update_fields=["status", "updated_at"])
+
+    offboard_resp = _sign_and_post(
+        anon,
+        key_id=key_off,
+        signing_secret=sec_off,
+        payload={
+            "provider": "github_actions",
+            "event_id": "gha-after-offboard-1",
+            "service": svc_a.slug,
+            "environment": prod_a.slug,
+            "started_at": now.isoformat(),
+            "auto_analyze": True,
+        },
+    )
+    assert offboard_resp.status_code == 201
+    assert offboard_resp.data["analysis_id"] is None
+    offboard_change = ChangeEvent.objects.get(pk=offboard_resp.data["change_event_id"])
+    assert offboard_change.created_by_id == issuer.id
+    assert offboard_change.created_by_membership is None
+    assert ChangeImpactAnalysis.objects.filter(change_event=offboard_change).count() == 0
+
+    # Unverified/random key_id headers share one IP throttle bucket (cannot bypass rate limit)
+    from apps.changes.views import ChangeWebhookThrottle
+
+    original_rate = ChangeWebhookThrottle.rate
+    try:
+        cache.clear()
+        ChangeWebhookThrottle.rate = "2/minute"
+        for idx in range(2):
+            r = anon.post(
+                WEBHOOK_URL,
+                data=b"{}",
+                content_type="application/json",
+                HTTP_X_LOGBRIDGE_KEY_ID=f"forged-random-{idx}",
+            )
+            assert r.status_code == 401
+        throttled = anon.post(
+            WEBHOOK_URL,
+            data=b"{}",
+            content_type="application/json",
+            HTTP_X_LOGBRIDGE_KEY_ID="forged-random-rotated-99",
+        )
+        assert throttled.status_code == 429
+    finally:
+        ChangeWebhookThrottle.rate = original_rate
+        cache.clear()
+
+    # Verify required audit trail actions were recorded without any secret material
+    audit_actions = set(
+        AuthorizationAuditLog.objects.filter(organization=org).values_list("action", flat=True)
+    )
+    for expected_action in (
+        "change.ingested",
+        "change.ingestion_duplicate",
+        "change.ingestion_denied",
+        "change.ingestion_credential_created",
+        "change.ingestion_credential_rotated",
+        "change.ingestion_credential_create_denied",
+    ):
+        assert expected_action in audit_actions
+    for log_row in AuthorizationAuditLog.objects.filter(organization=org):
+        dumped = json.dumps(log_row.metadata)
+        assert sec_1 not in dumped
+        assert sec_2 not in dumped
+        assert sec_off not in dumped
+
+
+@pytest.mark.django_db(transaction=True)
+def test_change_ingestion_credential_revoke_and_rotate_locking_safety() -> None:
+    """Revoke and rotate lock only ChangeIngestionCredential row (no nullable FOR UPDATE outer join)."""
+    from apps.changes.ingestion_services import (
+        revoke_change_ingestion_credential,
+        rotate_change_ingestion_credential,
+    )
+
+    sync_permission_catalog()
+    owner = _create_verified_user(email="lock-owner@example.com")
+    viewer = _create_verified_user(email="lock-viewer@example.com")
+    client = _auth_client(owner)
+    viewer_client = _auth_client(viewer)
+    anon = APIClient()
+    org = _create_org(client, name="Lock Test Org", slug="lock-test-org")
+    _add_member(org, viewer)
+    svc, _, prod = _setup_service(owner=owner, org=org, name="Payments API")
+    base_url = f"/api/v1/organizations/{org.slug}/changes/ingestion-credentials/"
+
+    # Unauthorized revoke returns 403 and leaves credential active
+    c1 = client.post(
+        base_url,
+        {"name": "Org Scope Hook", "provider": "github_actions"},
+        format="json",
+    )
+    assert c1.status_code == 201
+    c1_id = uuid.UUID(c1.data["credential"]["id"])
+    c1_key = c1.data["credential"]["key_id"]
+    c1_sec = c1.data["signing_secret"]
+    assert viewer_client.post(f"{base_url}{c1_id}/revoke/").status_code == 403
+    assert ChangeIngestionCredential.objects.get(pk=c1_id).is_active is True
+
+    # Repeated revoke: exactly one succeeds, second returns 400
+    r1 = client.post(f"{base_url}{c1_id}/revoke/")
+    assert r1.status_code == 200
+    assert r1.data["status"] == "revoked"
+    r2 = client.post(f"{base_url}{c1_id}/revoke/")
+    assert r2.status_code == 400
+
+    # Revoked credential is rejected immediately with 401
+    rejected = _sign_and_post(
+        anon,
+        key_id=c1_key,
+        signing_secret=c1_sec,
+        payload={
+            "provider": "github_actions",
+            "event_id": "after-revoke-1",
+            "service": svc.slug,
+            "environment": prod.slug,
+            "started_at": timezone.now().isoformat(),
+        },
+    )
+    assert rejected.status_code == 401
+
+    # Concurrent revoke vs revoke on nullable service/environment credential (PostgreSQL FOR UPDATE)
+    c2 = client.post(
+        base_url,
+        {"name": "Concurrent Revoke Hook", "provider": "github_actions"},
+        format="json",
+    )
+    assert c2.status_code == 201
+    c2_id = uuid.UUID(c2.data["credential"]["id"])
+
+    def _do_revoke() -> str:
+        connections.close_all()
+        try:
+            revoke_change_ingestion_credential(
+                organization=org,
+                actor=owner,
+                credential_id=c2_id,
+            )
+            return "ok"
+        except Exception as exc:  # noqa: BLE001
+            return type(exc).__name__
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(lambda _: _do_revoke(), range(2)))
+    assert outcomes.count("ok") == 1
+    assert ChangeIngestionCredential.objects.get(pk=c2_id).status == ChangeIngestionCredential.Status.REVOKED
+
+    # Concurrent revoke vs rotate on nullable service/environment credential
+    c3 = client.post(
+        base_url,
+        {"name": "Revoke Vs Rotate Hook", "provider": "github_actions"},
+        format="json",
+    )
+    assert c3.status_code == 201
+    c3_id = uuid.UUID(c3.data["credential"]["id"])
+
+    def _do_op(kind: str) -> str:
+        connections.close_all()
+        try:
+            if kind == "revoke":
+                revoke_change_ingestion_credential(
+                    organization=org,
+                    actor=owner,
+                    credential_id=c3_id,
+                )
+            else:
+                rotate_change_ingestion_credential(
+                    organization=org,
+                    actor=owner,
+                    credential_id=c3_id,
+                )
+            return f"{kind}:ok"
+        except Exception as exc:  # noqa: BLE001
+            return f"{kind}:{type(exc).__name__}"
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        race_outcomes = list(pool.map(_do_op, ["revoke", "rotate"]))
+    ok_results = [item for item in race_outcomes if item.endswith(":ok")]
+    assert len(ok_results) == 1
+    c3_refreshed = ChangeIngestionCredential.objects.get(pk=c3_id)
+    if ok_results[0] == "revoke:ok":
+        assert c3_refreshed.status == ChangeIngestionCredential.Status.REVOKED
+        assert not ChangeIngestionCredential.objects.filter(rotated_from_id=c3_id).exists()
+    else:
+        assert c3_refreshed.status == ChangeIngestionCredential.Status.ROTATED
+        assert ChangeIngestionCredential.objects.filter(
+            rotated_from_id=c3_id,
+            status=ChangeIngestionCredential.Status.ACTIVE,
+        ).count() == 1
+
+
+@pytest.mark.django_db
+def test_webhook_auto_analysis_skips_when_creator_account_ineligible_or_missing_analyze() -> None:
+    """auto_analyze=true still ingests the change but skips analysis if creator is ineligible or lacks change.analyze."""
+    sync_permission_catalog()
+    owner = _create_verified_user(email="aa-owner@example.com")
+    issuer = _create_verified_user(email="aa-issuer@example.com")
+    owner_client = _auth_client(owner)
+    issuer_client = _auth_client(issuer)
+    anon = APIClient()
+
+    org = _create_org(owner_client, name="AutoAnalyze Sec Org", slug="aa-sec-org")
+    owner_mem = OrganizationMembership.objects.get(organization=org, user=owner)
+    issuer_mem = _add_member(org, issuer)
+    svc, _, prod = _setup_service(owner=owner, org=org, name="Ledger API")
+
+    # Role allows change.create + integration.secret.manage + change.view (NO change.analyze)
+    no_analyze_role = create_custom_role(
+        organization=org,
+        actor=owner,
+        actor_membership=owner_mem,
+        name="CI Hook No Analyze",
+        scope_type=ScopeType.ORGANIZATION,
+        permission_codes=["change.view", "change.create", "integration.secret.manage"],
+    )
+    assign_role_to_membership(
+        organization=org,
+        actor=owner,
+        actor_membership=owner_mem,
+        membership_id=issuer_mem.id,
+        role_id=no_analyze_role.id,
+    )
+    base_url = f"/api/v1/organizations/{org.slug}/changes/ingestion-credentials/"
+    cred_no_an = issuer_client.post(base_url, {"name": "No Analyze Hook"}, format="json")
+    assert cred_no_an.status_code == 201
+
+    resp_no_an = _sign_and_post(
+        anon,
+        key_id=cred_no_an.data["credential"]["key_id"],
+        signing_secret=cred_no_an.data["signing_secret"],
+        payload={
+            "provider": "github_actions",
+            "event_id": "aa-no-analyze-1",
+            "service": svc.slug,
+            "environment": prod.slug,
+            "started_at": timezone.now().isoformat(),
+            "auto_analyze": True,
+        },
+    )
+    assert resp_no_an.status_code == 201
+    assert resp_no_an.data["analysis_id"] is None
+
+    # Now create credential with owner, then mark owner account inactive -> auto_analyze must skip
+    issuer_with_an = _create_verified_user(email="aa-disabled@example.com")
+    issuer_an_mem = _add_member(org, issuer_with_an)
+    with_an_role = create_custom_role(
+        organization=org,
+        actor=owner,
+        actor_membership=owner_mem,
+        name="CI Hook With Analyze",
+        scope_type=ScopeType.ORGANIZATION,
+        permission_codes=[
+            "change.view",
+            "change.create",
+            "change.analyze",
+            "integration.secret.manage",
+        ],
+    )
+    assign_role_to_membership(
+        organization=org,
+        actor=owner,
+        actor_membership=owner_mem,
+        membership_id=issuer_an_mem.id,
+        role_id=with_an_role.id,
+    )
+    cred_dis = _auth_client(issuer_with_an).post(base_url, {"name": "Disabled Hook"}, format="json")
+    assert cred_dis.status_code == 201
+    issuer_with_an.is_active = False
+    issuer_with_an.save(update_fields=["is_active"])
+
+    resp_dis = _sign_and_post(
+        anon,
+        key_id=cred_dis.data["credential"]["key_id"],
+        signing_secret=cred_dis.data["signing_secret"],
+        payload={
+            "provider": "github_actions",
+            "event_id": "aa-disabled-1",
+            "service": svc.slug,
+            "environment": prod.slug,
+            "started_at": timezone.now().isoformat(),
+            "auto_analyze": True,
+        },
+    )
+    assert resp_dis.status_code == 201
+    assert resp_dis.data["analysis_id"] is None
+

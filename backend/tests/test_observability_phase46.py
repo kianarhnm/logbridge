@@ -1515,3 +1515,115 @@ def test_normalize_error_signature_collapses_unit_suffixed_numbers() -> None:
         "HTTP 5xx from TLS v4 http_500"
     )
     assert _normalize_error_signature("Payload 12.5MB took 0.45s") == "Payload <n>MB took <n>s"
+
+
+@pytest.mark.django_db
+def test_scoped_permission_evaluator_isolation_and_query_reduction() -> None:
+    """ScopedPermissionEvaluator preserves strict RBAC/tenant isolation and avoids repeated SQL."""
+    from apps.rbac.engine import ScopedPermissionEvaluator, evaluate_permission
+
+    sync_permission_catalog()
+    owner_a = _create_verified_user(email="scope.owner.a@example.com")
+    owner_b = _create_verified_user(email="scope.owner.b@example.com")
+    metrics_user = _create_verified_user(email="scope.metrics@example.com")
+    logs_user = _create_verified_user(email="scope.logs@example.com")
+    outsider = _create_verified_user(email="scope.outsider@example.com")
+
+    org_a = _create_org_via_api(_auth_client(owner_a), name="Scope Org A", slug="scope-org-a")
+    org_b = _create_org_via_api(_auth_client(owner_b), name="Scope Org B", slug="scope-org-b")
+    fx_a = _setup_service_with_otel(owner=owner_a, org=org_a, service_name="Orders API")
+    fx_b = _setup_service_with_otel(owner=owner_b, org=org_b, service_name="Billing API")
+
+    m_mem = _add_member(org_a, metrics_user)
+    l_mem = _add_member(org_a, logs_user)
+    m_role = create_custom_role(
+        organization=org_a,
+        actor=owner_a,
+        name="Metrics Only Role",
+        scope_type=ScopeType.SERVICE,
+        permission_codes=["telemetry.metrics.view"],
+    )
+    l_role = create_custom_role(
+        organization=org_a,
+        actor=owner_a,
+        name="Logs Only Role",
+        scope_type=ScopeType.SERVICE,
+        permission_codes=["telemetry.logs.view"],
+    )
+    m_grant = grant_service_access(
+        organization=org_a,
+        actor=owner_a,
+        service_id=fx_a.service.id,
+        organization_membership_id=m_mem.id,
+    )
+    assign_role_to_service_grant(
+        organization=org_a,
+        actor=owner_a,
+        service_id=fx_a.service.id,
+        grant_id=m_grant.id,
+        role_id=m_role.id,
+    )
+    l_grant = grant_service_access(
+        organization=org_a,
+        actor=owner_a,
+        service_id=fx_a.service.id,
+        organization_membership_id=l_mem.id,
+    )
+    assign_role_to_service_grant(
+        organization=org_a,
+        actor=owner_a,
+        service_id=fx_a.service.id,
+        grant_id=l_grant.id,
+        role_id=l_role.id,
+    )
+
+    ev_m = ScopedPermissionEvaluator(user=metrics_user, organization=org_a)
+    ev_l = ScopedPermissionEvaluator(user=logs_user, organization=org_a)
+    ev_out = ScopedPermissionEvaluator(user=outsider, organization=org_a)
+    ev_owner_a_in_b = ScopedPermissionEvaluator(user=owner_a, organization=org_b)
+
+    # Metrics-only vs logs-only stay strictly isolated
+    assert ev_m.has_permission("telemetry.metrics.view", resource=fx_a.service, environment=fx_a.staging) is True
+    assert ev_m.has_permission("telemetry.logs.view", resource=fx_a.service, environment=fx_a.staging) is False
+    assert ev_l.has_permission("telemetry.logs.view", resource=fx_a.service, environment=fx_a.staging) is True
+    assert ev_l.has_permission("telemetry.metrics.view", resource=fx_a.service, environment=fx_a.staging) is False
+
+    # Restricted Production requires explicit environment grant
+    assert ev_m.has_permission("telemetry.metrics.view", resource=fx_a.service, environment=fx_a.prod) is False
+    assert ev_l.has_permission("telemetry.logs.view", resource=fx_a.service, environment=fx_a.prod) is False
+
+    # Cross-org & non-member always fail closed identically to evaluate_permission
+    assert ev_out.evaluate("service.view", resource=fx_a.service).code == "not_active_member"
+    assert ev_owner_a_in_b.evaluate("service.view", resource=fx_b.service).code == "not_active_member"
+    assert (
+        ev_m.evaluate("telemetry.metrics.view", resource=fx_b.service).allowed
+        == evaluate_permission(metrics_user, "telemetry.metrics.view", org_a, resource=fx_b.service).allowed
+        is False
+    )
+
+    # Repeated identical checks execute zero additional SQL queries
+    with CaptureQueriesContext(connection) as ctx_repeat:
+        assert ev_m.has_permission("telemetry.metrics.view", resource=fx_a.service, environment=fx_a.staging) is True
+        assert ev_m.has_permission("telemetry.logs.view", resource=fx_a.service, environment=fx_a.staging) is False
+        assert ev_m.has_permission("telemetry.metrics.view", resource=fx_a.service, environment=fx_a.prod) is False
+    assert len(ctx_repeat) == 0
+
+    # Batch grant prefetch keeps query count flat as environment count grows
+    for idx in range(4):
+        create_environment(
+            organization=org_a,
+            actor=owner_a,
+            service_id=fx_a.service.id,
+            name=f"Preview {idx}",
+            environment_type=Environment.EnvironmentType.DEVELOPMENT,
+        )
+    all_envs = list(Environment.objects.select_related("service").filter(service=fx_a.service))
+    ev_m_bulk = ScopedPermissionEvaluator(user=metrics_user, organization=org_a)
+    with CaptureQueriesContext(connection) as ctx_bulk:
+        ev_m_bulk.prefetch_permissions(("telemetry.metrics.view", "telemetry.logs.view", "service.view"))
+        ev_m_bulk.prefetch_resource_grants(services=[fx_a.service], environments=all_envs)
+        for env_obj in all_envs:
+            ev_m_bulk.has_permission("telemetry.metrics.view", resource=fx_a.service, environment=env_obj)
+            ev_m_bulk.has_permission("telemetry.logs.view", resource=fx_a.service, environment=env_obj)
+    assert len(ctx_bulk) <= 10
+

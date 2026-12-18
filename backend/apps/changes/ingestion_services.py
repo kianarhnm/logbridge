@@ -92,6 +92,17 @@ class ChangeWebhookUnsupportedMediaTypeError(APIException):
     default_code = "unsupported_media_type"
 
 
+class ChangeWebhookConflictError(APIException):
+    """409 Conflict response when an external_event_id is reused with conflicting attributes."""
+
+    status_code = drf_status.HTTP_409_CONFLICT
+    default_detail = (
+        "An ingested change event with this provider and external_event_id already exists "
+        "with different targets or attributes."
+    )
+    default_code = "idempotency_conflict"
+
+
 @dataclass(frozen=True)
 class ChangeWebhookIngestionResult:
     """Result envelope returned by ``ingest_change_webhook``."""
@@ -278,32 +289,55 @@ def list_change_ingestion_credentials(
     ]
 
     if not visible:
-        scope_service = filter_env.service if filter_env is not None else filter_service
-        scope_env = filter_env
-        can_view_changes = has_permission(
-            actor,
-            "change.view",
-            organization,
-            resource=scope_service,
-            environment=scope_env,
-            resource_access_policy=resource_access_policy,
-        )
-        can_view_integrations = has_permission(
-            actor,
-            "integration.view",
-            organization,
-            resource=scope_service,
-            environment=scope_env,
-            resource_access_policy=resource_access_policy,
-        ) or has_permission(
-            actor,
-            "integration.secret.manage",
-            organization,
-            resource=scope_service,
-            environment=scope_env,
-            resource_access_policy=resource_access_policy,
-        )
-        if not (can_view_changes and can_view_integrations):
+        def _has_cred_view_on(*, resource: Service | None, environment: Environment | None) -> bool:
+            return has_permission(
+                actor,
+                "change.view",
+                organization,
+                resource=resource,
+                environment=environment,
+                resource_access_policy=resource_access_policy,
+            ) and (
+                has_permission(
+                    actor,
+                    "integration.view",
+                    organization,
+                    resource=resource,
+                    environment=environment,
+                    resource_access_policy=resource_access_policy,
+                )
+                or has_permission(
+                    actor,
+                    "integration.secret.manage",
+                    organization,
+                    resource=resource,
+                    environment=environment,
+                    resource_access_policy=resource_access_policy,
+                )
+            )
+
+        if filter_env is not None:
+            allowed_empty = _has_cred_view_on(resource=filter_env.service, environment=filter_env)
+        elif filter_service is not None:
+            allowed_empty = _has_cred_view_on(resource=filter_service, environment=None) or any(
+                _has_cred_view_on(resource=filter_service, environment=env)
+                for env in Environment.objects.filter(service=filter_service)
+            )
+        else:
+            allowed_empty = (
+                _has_cred_view_on(resource=None, environment=None)
+                or any(
+                    _has_cred_view_on(resource=svc, environment=None)
+                    for svc in Service.objects.filter(organization=organization)
+                )
+                or any(
+                    _has_cred_view_on(resource=env.service, environment=env)
+                    for env in Environment.objects.select_related("service").filter(
+                        service__organization=organization
+                    )
+                )
+            )
+        if not allowed_empty:
             raise PermissionDenied(
                 "Missing required permissions ('change.view' and 'integration.view') "
                 "to inspect change ingestion credentials."
@@ -469,7 +503,7 @@ def rotate_change_ingestion_credential(
         with transaction.atomic():
             Organization.objects.select_for_update().get(pk=organization.pk)
             existing = (
-                ChangeIngestionCredential.objects.select_for_update()
+                ChangeIngestionCredential.objects.select_for_update(of=("self",))
                 .select_related("service", "environment")
                 .filter(organization=organization, pk=credential_id)
                 .first()
@@ -594,7 +628,7 @@ def revoke_change_ingestion_credential(
         with transaction.atomic():
             Organization.objects.select_for_update().get(pk=organization.pk)
             credential = (
-                ChangeIngestionCredential.objects.select_for_update()
+                ChangeIngestionCredential.objects.select_for_update(of=("self",))
                 .select_related("service", "environment", "created_by", "revoked_by")
                 .filter(organization=organization, pk=credential_id)
                 .first()
@@ -1008,6 +1042,40 @@ def ingest_change_webhook(
     )
 
     def _build_duplicate_result(existing_change: ChangeEvent) -> ChangeWebhookIngestionResult:
+        existing_targets = set(
+            ChangeEventService.objects.filter(change_event=existing_change).values_list(
+                "service_id",
+                "environment_id",
+            )
+        )
+        incoming_targets = {
+            (svc.id, env.id if env is not None else None) for svc, env in targets
+        }
+        existing_identity = (
+            existing_change.change_type,
+            existing_change.status,
+            existing_change.commit_sha,
+            existing_change.release_identifier,
+        )
+        incoming_identity = (
+            event.change_type,
+            event.status,
+            event.commit_sha,
+            event.release_identifier,
+        )
+        if existing_targets != incoming_targets or existing_identity != incoming_identity:
+            _record_webhook_denied(
+                credential=credential,
+                reason="idempotency_conflict",
+                correlation_id=correlation_id,
+                extra={
+                    "existing_change_event_id": str(existing_change.id),
+                    "provider": event.provider,
+                    "external_event_id": event.external_event_id,
+                },
+            )
+            raise ChangeWebhookConflictError()
+
         ChangeIngestionCredential.objects.filter(pk=credential.pk).update(last_used_at=now)
         latest_analysis = (
             ChangeImpactAnalysis.objects.filter(change_event=existing_change)

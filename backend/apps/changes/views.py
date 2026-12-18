@@ -24,6 +24,7 @@ from apps.changes.ingestion_services import (
     revoke_change_ingestion_credential,
     rotate_change_ingestion_credential,
 )
+from apps.changes.models import ChangeIngestionCredential
 from apps.changes.serializers import (
     ChangeEventCreateSerializer,
     ChangeEventUpdateSerializer,
@@ -541,7 +542,13 @@ class ChangeWebhookThrottle(SimpleRateThrottle):
     def get_cache_key(self, request: Request, view: APIView) -> str:
         ident = self.get_ident(request)
         key_id = (request.headers.get("X-LogBridge-Key-Id") or "").strip()[:64]
-        bucket = f"{key_id}:{ident}" if key_id else ident
+        if key_id.startswith("lbc_") and ChangeIngestionCredential.objects.filter(
+            key_id=key_id,
+            status=ChangeIngestionCredential.Status.ACTIVE,
+        ).exists():
+            bucket = f"{key_id}:{ident}"
+        else:
+            bucket = f"unverified:{ident}"
         return self.cache_format % {"scope": self.scope, "ident": bucket}
 
 
@@ -565,6 +572,7 @@ class ChangeWebhookIngestView(APIView):
             401: OpenApiResponse(description="Missing, invalid, expired, or revoked credential"),
             403: OpenApiResponse(description="Credential scope mismatch or inactive organization"),
             404: OpenApiResponse(description="Referenced service or environment not found"),
+            409: OpenApiResponse(description="Idempotency conflict: event_id already exists with different targets or attributes"),
             413: OpenApiResponse(description="Payload exceeds 65536 bytes"),
             415: OpenApiResponse(description="Content-Type must be application/json"),
             429: OpenApiResponse(description="Webhook rate limit exceeded"),

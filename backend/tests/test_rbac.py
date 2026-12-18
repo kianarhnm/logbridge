@@ -1039,7 +1039,11 @@ def test_has_permission_and_evaluate_permission_enforce_require_operational() ->
     org = Organization.objects.get(slug="reqop-org")
 
     assert has_permission(owner, "organization.view", org, require_operational=True) is True
-    assert has_permission(owner, "role.manage", org, require_operational=True) is True
+    assert has_permission(owner, "organization.roles.create", org, require_operational=True) is True
+    # Unknown permission code must always fail closed.
+    unknown_decision = evaluate_permission(owner, "role.manage", org, require_operational=True)
+    assert unknown_decision.allowed is False
+    assert unknown_decision.code == "inactive_or_unknown_permission"
 
     org.status = Organization.Status.SUSPENDED
     org.save(update_fields=["status"])
@@ -1053,8 +1057,10 @@ def test_has_permission_and_evaluate_permission_enforce_require_operational() ->
     assert decision.code == "organization_not_operational"
 
     # Non-exempt write permission is denied on suspended orgs regardless of flag.
-    assert has_permission(owner, "role.manage", org, require_operational=False) is False
-    assert has_permission(owner, "role.manage", org, require_operational=True) is False
+    assert has_permission(owner, "organization.roles.create", org, require_operational=False) is False
+    assert has_permission(owner, "organization.roles.create", org, require_operational=True) is False
+    assert has_permission(owner, "organization.roles.assign", org, require_operational=False) is False
+    assert has_permission(owner, "organization.roles.assign", org, require_operational=True) is False
 
     # Non-member check runs before operational status check (404 concealment preserved).
     with pytest.raises(Http404):
