@@ -99,6 +99,9 @@ const PricingPage = lazyWithRetry(() =>
 const PublicDocsPage = lazyWithRetry(() =>
   import('../pages/public/PublicDocsPage').then((m) => ({ default: m.PublicDocsPage }))
 );
+const BusinessDossierPage = lazyWithRetry(() =>
+  import('../pages/public/BusinessDossierPage').then((m) => ({ default: m.BusinessDossierPage }))
+);
 const LoginPage = lazyWithRetry(() =>
   import('../pages/public/AuthPages').then((m) => ({ default: m.LoginPage }))
 );
@@ -330,6 +333,8 @@ export const AppRoutes: React.FC = () => (
         <Route path="/experts" element={<ExpertNetworkPage />} />
         <Route path="/docs" element={<PublicDocsPage />} />
         <Route path="/docs/:docId" element={<PublicDocsPage />} />
+        <Route path="/dossier" element={<BusinessDossierPage />} />
+        <Route path="/dossier/:phaseSlug" element={<BusinessDossierPage />} />
         <Route path="/pricing" element={<PricingPage />} />
         <Route path="/login" element={<LoginPage />} />
         <Route path="/signup" element={<SignupChoicePage />} />

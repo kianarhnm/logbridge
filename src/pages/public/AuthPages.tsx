@@ -4,7 +4,7 @@
  */
 
 import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { z } from 'zod';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
 import { useAuthSession } from '../../context/AuthSessionContext';
@@ -33,11 +33,42 @@ import {
   UserCheck,
 } from 'lucide-react';
 
+function resolveSafeRedirectTarget(
+  candidate: unknown,
+  fallback: string,
+  opts: { isPlatformAdmin: boolean; allowedOrgSlugs: string[]; allowExpert: boolean }
+): string {
+  if (typeof candidate !== 'string') return fallback;
+  const trimmed = candidate.trim();
+  // Block absolute URLs, protocol-relative URLs, backslashes, and auth loops.
+  if (
+    !trimmed.startsWith('/') ||
+    trimmed.startsWith('//') ||
+    trimmed.includes('\\') ||
+    trimmed.startsWith('/login')
+  ) {
+    return fallback;
+  }
+  if (trimmed.startsWith('/admin')) {
+    return opts.isPlatformAdmin ? trimmed : fallback;
+  }
+  if (trimmed.startsWith('/expert')) {
+    return opts.allowExpert ? trimmed : fallback;
+  }
+  const orgMatch = trimmed.match(/^\/org\/([^/?#]+)/);
+  if (orgMatch) {
+    return opts.allowedOrgSlugs.includes(orgMatch[1]) ? trimmed : fallback;
+  }
+  return trimmed;
+}
+
 export const LoginPage: React.FC = () => {
   const { lang, t, pushToast } = useUiPreferences();
   const { demoAccounts } = usePlatformStore();
   const { loginWithEmail, loginBackend, switchDemoAccount } = useAuthSession();
   const navigate = useNavigate();
+  const location = useLocation();
+  const requestedFrom = (location.state as { from?: unknown } | null)?.from;
 
   const [authTab, setAuthTab] = useState<'backend' | 'demo'>('backend');
 
@@ -77,7 +108,12 @@ export const LoginPage: React.FC = () => {
         t(`ورود بکند برای ${outcome.user.email} انجام شد.`, `Signed in to backend as ${outcome.user.email}.`),
         'success'
       );
-      navigate(outcome.defaultRoute);
+      const targetRoute = resolveSafeRedirectTarget(requestedFrom, outcome.defaultRoute, {
+        isPlatformAdmin: Boolean(outcome.user.is_platform_admin),
+        allowedOrgSlugs: outcome.organizations.map((entry) => entry.organization.slug),
+        allowExpert: true,
+      });
+      navigate(targetRoute, { replace: true });
     } catch (err) {
       setBackendError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -180,16 +216,32 @@ export const LoginPage: React.FC = () => {
       return;
     }
     pushToast(t(`خوش آمدید، ${res.account?.name}`, `Signed in as ${res.account?.name}`), 'success');
-    navigate(res.defaultRoute || '/');
+    const fallback = res.defaultRoute || '/';
+    const targetRoute = resolveSafeRedirectTarget(requestedFrom, fallback, {
+      isPlatformAdmin: Boolean(res.account?.isPlatformAdmin),
+      allowedOrgSlugs: (res.account?.orgMemberships || []).map((m) => m.organizationSlug),
+      allowExpert: Boolean(res.account?.environments.includes('expert') && res.account?.expertProfileId),
+    });
+    navigate(targetRoute, { replace: true });
   };
 
   const handleQuickLogin = (accountId: string) => {
     const acc = switchDemoAccount(accountId);
     if (!acc) return;
     pushToast(t(`ورود سریع به حساب ${acc.name}`, `Signed in as ${acc.name}`), 'success');
-    if (acc.isPlatformAdmin) navigate('/admin');
-    else if (acc.orgMemberships.length > 0) navigate(`/org/${acc.orgMemberships[0].organizationSlug}/overview`);
-    else if (acc.expertProfileId) navigate('/expert');
+    const fallback = acc.isPlatformAdmin
+      ? '/admin'
+      : acc.orgMemberships.length > 0
+      ? `/org/${acc.orgMemberships[0].organizationSlug}/overview`
+      : acc.expertProfileId
+      ? '/expert'
+      : '/';
+    const targetRoute = resolveSafeRedirectTarget(requestedFrom, fallback, {
+      isPlatformAdmin: Boolean(acc.isPlatformAdmin),
+      allowedOrgSlugs: acc.orgMemberships.map((m) => m.organizationSlug),
+      allowExpert: Boolean(acc.environments.includes('expert') && acc.expertProfileId),
+    });
+    navigate(targetRoute, { replace: true });
   };
 
   return (

@@ -5,28 +5,50 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Radar, RefreshCw, Terminal } from 'lucide-react';
+import { ArrowDownCircle, Radar, Terminal } from 'lucide-react';
 import { useAuthSession } from '../../context/AuthSessionContext';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
+import {
+  MAX_VISIBLE_LOG_EVENTS,
+  useAdaptiveLogTail,
+  type AdaptiveLogTailFilters,
+} from '../../hooks/useAdaptiveLogTail';
 import {
   getObservabilityLogIntelligence,
   type LogIntelligenceResponseDto,
 } from '../../services/observabilityApiService';
 import {
-  ApiServiceSummary,
   listOrganizationServices,
-  listTelemetryLogs,
-  LogEventDto,
-  OtelApiError,
+  listServiceEnvironments,
+  type ApiEnvironmentSummary,
+  type ApiServiceSummary,
+  type LogEventDto,
 } from '../../services/otelApiService';
+import { LiveBackendErrorGate } from '../common/LiveBackendControls';
 import { EmptyState } from '../ui/EmptyState';
 import { FilterBar } from '../ui/FilterBar';
 import { Modal } from '../ui/Modal';
-import { LiveBackendErrorGate } from '../common/LiveBackendControls';
+import { TelemetryStreamStatusBar } from './TelemetryStreamStatusBar';
+
+export type LogTimeRangeKey = '15m' | '1h' | '6h' | '24h' | '7d' | 'all';
+
+const TIME_RANGE_MS: Record<Exclude<LogTimeRangeKey, 'all'>, number> = {
+  '15m': 15 * 60 * 1000,
+  '1h': 60 * 60 * 1000,
+  '6h': 6 * 60 * 60 * 1000,
+  '24h': 24 * 60 * 60 * 1000,
+  '7d': 7 * 24 * 60 * 60 * 1000,
+};
 
 interface LiveOrgLogsPanelProps {
   orgSlug: string;
   onSwitchToDemo?: () => void;
+  enabled?: boolean;
+  paused?: boolean;
+  onPausedChange?: (paused: boolean) => void;
+  initialServiceId?: string;
+  initialEnvironmentId?: string;
+  hideIntelligenceLink?: boolean;
 }
 
 function extractTraceId(attributes: Record<string, unknown> | undefined): string | null {
@@ -40,9 +62,28 @@ function extractTraceId(attributes: Record<string, unknown> | undefined): string
   return null;
 }
 
+function extractCorrelationOrRequestId(
+  attributes: Record<string, unknown> | undefined
+): string | null {
+  if (!attributes) return null;
+  for (const key of ['request_id', 'http.request_id', 'x_request_id', 'correlation_id']) {
+    const val = attributes[key];
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
 export const LiveOrgLogsPanel: React.FC<LiveOrgLogsPanelProps> = ({
   orgSlug,
   onSwitchToDemo,
+  enabled = true,
+  paused,
+  onPausedChange,
+  initialServiceId = '',
+  initialEnvironmentId = '',
+  hideIntelligenceLink = false,
 }) => {
   const { t } = useUiPreferences();
   const { apiBearerToken } = useAuthSession();
@@ -52,77 +93,175 @@ export const LiveOrgLogsPanel: React.FC<LiveOrgLogsPanelProps> = ({
     [apiBearerToken]
   );
 
-  const [logs, setLogs] = useState<LogEventDto[]>([]);
   const [services, setServices] = useState<ApiServiceSummary[]>([]);
+  const [environments, setEnvironments] = useState<ApiEnvironmentSummary[]>([]);
   const [intelligence, setIntelligence] = useState<LogIntelligenceResponseDto | null>(null);
   const [search, setSearch] = useState('');
-  const [serviceFilter, setServiceFilter] = useState('');
+  const [serviceFilter, setServiceFilter] = useState(initialServiceId);
+  const [environmentFilter, setEnvironmentFilter] = useState(initialEnvironmentId);
   const [severityFilter, setSeverityFilter] = useState('');
   const [eventTypeFilter, setEventTypeFilter] = useState('');
   const [traceIdFilter, setTraceIdFilter] = useState('');
+  const [requestIdFilter, setRequestIdFilter] = useState('');
+  const [timeRange, setTimeRange] = useState<LogTimeRangeKey>('24h');
   const [inspectedLog, setInspectedLog] = useState<LogEventDto | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [errorStatus, setErrorStatus] = useState<number | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const fetchLogs = useCallback(async () => {
-    setLoading(true);
-    setErrorStatus(null);
-    setErrorMessage(null);
-    try {
-      const filters = {
+  // Compute bounded `since` only when user selects a finite window (stabilized per range selection).
+  const [rangeAnchorMs, setRangeAnchorMs] = useState<number>(() => Date.now());
+  const handleTimeRangeChange = (next: LogTimeRangeKey) => {
+    setRangeAnchorMs(Date.now());
+    setTimeRange(next);
+  };
+
+  const tailFilters = useMemo<AdaptiveLogTailFilters>(() => {
+    const since =
+      timeRange !== 'all'
+        ? new Date(rangeAnchorMs - TIME_RANGE_MS[timeRange]).toISOString()
+        : undefined;
+    return {
+      service_id: serviceFilter || undefined,
+      environment_id: environmentFilter || undefined,
+      severity: severityFilter || undefined,
+      event_type: eventTypeFilter.trim() || undefined,
+      trace_id: traceIdFilter.trim() || undefined,
+      request_id: requestIdFilter.trim() || undefined,
+      search: search.trim() || undefined,
+      since,
+    };
+  }, [
+    serviceFilter,
+    environmentFilter,
+    severityFilter,
+    eventTypeFilter,
+    traceIdFilter,
+    requestIdFilter,
+    search,
+    timeRange,
+    rangeAnchorMs,
+  ]);
+
+  const {
+    logs,
+    streamStatus,
+    freshness,
+    deliveryNote,
+    loading,
+    loadingOlder,
+    hasMore,
+    errorStatus,
+    errorMessage,
+    isAuthError,
+    isPaused,
+    isHidden,
+    lastUpdatedAt,
+    retryInSeconds,
+    newEventsDropped,
+    togglePaused,
+    refresh,
+    loadOlder,
+  } = useAdaptiveLogTail({
+    orgSlug,
+    filters: tailFilters,
+    clientOptions,
+    enabled,
+    paused,
+    maxEvents: MAX_VISIBLE_LOG_EVENTS,
+  });
+
+  const handleTogglePause = useCallback(() => {
+    if (onPausedChange) {
+      onPausedChange(!isPaused);
+    } else {
+      togglePaused();
+    }
+  }, [onPausedChange, isPaused, togglePaused]);
+
+  // Load services catalog
+  useEffect(() => {
+    if (!enabled) return;
+    let cancelled = false;
+    void listOrganizationServices(orgSlug, clientOptions)
+      .then((svcs) => {
+        if (!cancelled) setServices(svcs);
+      })
+      .catch(() => {
+        if (!cancelled) setServices([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [orgSlug, clientOptions, enabled]);
+
+  // Load environments scoped to selected service
+  useEffect(() => {
+    if (!enabled || !serviceFilter) {
+      setEnvironments([]);
+      if (!serviceFilter && environmentFilter) {
+        setEnvironmentFilter('');
+      }
+      return;
+    }
+    let cancelled = false;
+    void listServiceEnvironments(orgSlug, serviceFilter, clientOptions)
+      .then((envs) => {
+        if (!cancelled) setEnvironments(envs);
+      })
+      .catch(() => {
+        if (!cancelled) setEnvironments([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [orgSlug, serviceFilter, environmentFilter, clientOptions, enabled]);
+
+  // Load optional Phase 4.6 Log Intelligence summary on filter changes (never blocks live tailing)
+  useEffect(() => {
+    if (!enabled) return;
+    let cancelled = false;
+    void getObservabilityLogIntelligence(
+      orgSlug,
+      {
         service_id: serviceFilter || undefined,
+        environment_id: environmentFilter || undefined,
         severity: severityFilter || undefined,
         event_type: eventTypeFilter.trim() || undefined,
         trace_id: traceIdFilter.trim() || undefined,
         search: search.trim() || undefined,
+        range: timeRange === '1h' || timeRange === '6h' || timeRange === '24h' || timeRange === '7d' ? timeRange : '24h',
         limit: 100,
-      };
-      const [logItems, svcRes, intelRes] = await Promise.all([
-        listTelemetryLogs(orgSlug, filters, clientOptions),
-        listOrganizationServices(orgSlug, clientOptions).catch(() => []),
-        getObservabilityLogIntelligence(
-          orgSlug,
-          { ...filters, range: '24h' },
-          clientOptions
-        ).catch(() => null),
-      ]);
-      setLogs(logItems);
-      setServices(svcRes);
-      setIntelligence(intelRes);
-    } catch (err) {
-      setLogs([]);
-      setIntelligence(null);
-      if (err instanceof OtelApiError) {
-        setErrorStatus(err.status);
-        setErrorMessage(err.message);
-      } else {
-        setErrorMessage(err instanceof Error ? err.message : String(err));
-      }
-    } finally {
-      setLoading(false);
-    }
+      },
+      clientOptions
+    )
+      .then((res) => {
+        if (!cancelled) setIntelligence(res);
+      })
+      .catch(() => {
+        if (!cancelled) setIntelligence(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [
     orgSlug,
     serviceFilter,
+    environmentFilter,
     severityFilter,
     eventTypeFilter,
     traceIdFilter,
     search,
+    timeRange,
     clientOptions,
+    enabled,
   ]);
 
-  useEffect(() => {
-    void fetchLogs();
-  }, [fetchLogs]);
-
-  if (errorMessage) {
+  // Fail closed with auth/permission gate only on 401/403/404; transient disconnects keep cached rows visible.
+  if (errorMessage && (isAuthError || errorStatus === 404 || (logs.length === 0 && !loading))) {
     return (
       <LiveBackendErrorGate
         errorStatus={errorStatus}
         errorMessage={errorMessage}
-        onAuthenticated={fetchLogs}
-        onRetry={fetchLogs}
+        onAuthenticated={refresh}
+        onRetry={refresh}
         onSwitchToDemo={onSwitchToDemo}
       />
     );
@@ -132,15 +271,39 @@ export const LiveOrgLogsPanel: React.FC<LiveOrgLogsPanelProps> = ({
 
   return (
     <div className="space-y-4">
+      <TelemetryStreamStatusBar
+        status={streamStatus}
+        freshness={freshness}
+        visibleCount={logs.length}
+        maxEvents={MAX_VISIBLE_LOG_EVENTS}
+        lastUpdatedAt={lastUpdatedAt}
+        retryInSeconds={retryInSeconds}
+        isHidden={isHidden}
+        isPaused={isPaused}
+        loading={loading}
+        deliveryNote={deliveryNote}
+        onTogglePause={handleTogglePause}
+        onRefresh={() => {
+          setRangeAnchorMs(Date.now());
+          void refresh();
+        }}
+      />
+
       <FilterBar
         searchValue={search}
         onSearchChange={setSearch}
-        searchPlaceholder={t('جستجو در پیام لاگ یا source_event_id...', 'Search log message or event ID...')}
+        searchPlaceholder={t(
+          'جستجو در پیام لاگ، request_id یا source_event_id...',
+          'Search message, request_id, or event ID...'
+        )}
       >
         <select
           aria-label={t('فیلتر سرویس', 'Filter logs by service')}
           value={serviceFilter}
-          onChange={(e) => setServiceFilter(e.target.value)}
+          onChange={(e) => {
+            setServiceFilter(e.target.value);
+            setEnvironmentFilter('');
+          }}
           className="px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs font-bold"
         >
           <option value="">{t('همه سرویس‌ها', 'All Services')}</option>
@@ -149,6 +312,40 @@ export const LiveOrgLogsPanel: React.FC<LiveOrgLogsPanelProps> = ({
               {s.name}
             </option>
           ))}
+        </select>
+
+        <select
+          aria-label={t('فیلتر محیط', 'Filter logs by environment')}
+          value={environmentFilter}
+          onChange={(e) => setEnvironmentFilter(e.target.value)}
+          disabled={!serviceFilter}
+          className="px-3 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs font-bold disabled:opacity-50"
+        >
+          <option value="">
+            {serviceFilter
+              ? t('همه محیط‌های مجاز', 'All Permitted Envs')
+              : t('ابتدا سرویس را انتخاب کنید', 'Select Service for Env')}
+          </option>
+          {environments.map((env) => (
+            <option key={env.id} value={env.id}>
+              {env.name}
+              {env.is_restricted ? ' (Restricted)' : ''}
+            </option>
+          ))}
+        </select>
+
+        <select
+          aria-label={t('بازه زمانی لاگ', 'Filter logs by time range')}
+          value={timeRange}
+          onChange={(e) => handleTimeRangeChange(e.target.value as LogTimeRangeKey)}
+          className="px-2.5 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs font-mono font-bold"
+        >
+          <option value="15m">15m</option>
+          <option value="1h">1h</option>
+          <option value="6h">6h</option>
+          <option value="24h">24h</option>
+          <option value="7d">7d</option>
+          <option value="all">{t('حداکثر ۳۰ روز', 'Last 30d')}</option>
         </select>
 
         <select
@@ -182,26 +379,38 @@ export const LiveOrgLogsPanel: React.FC<LiveOrgLogsPanelProps> = ({
           value={traceIdFilter}
           onChange={(e) => setTraceIdFilter(e.target.value)}
           placeholder="trace_id"
-          className="px-2.5 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs font-mono w-36"
+          className="px-2.5 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs font-mono w-32"
         />
 
-        <button
-          type="button"
-          onClick={() => void fetchLogs()}
-          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          <span>{t('بروزرسانی', 'Refresh')}</span>
-        </button>
+        <input
+          type="text"
+          dir="ltr"
+          aria-label={t('فیلتر request_id', 'Filter by request_id')}
+          value={requestIdFilter}
+          onChange={(e) => setRequestIdFilter(e.target.value)}
+          placeholder="request_id"
+          className="px-2.5 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs font-mono w-32"
+        />
 
-        <Link
-          to={`/org/${orgSlug}/observability?tab=logs`}
-          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold whitespace-nowrap shrink-0"
-        >
-          <Radar className="w-3.5 h-3.5" />
-          <span>{t('تحلیل هوشمند لاگ', 'Log Intelligence')}</span>
-        </Link>
+        {!hideIntelligenceLink && (
+          <Link
+            to={`/org/${orgSlug}/observability?tab=logs`}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold whitespace-nowrap shrink-0"
+          >
+            <Radar className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>{t('تحلیل هوشمند لاگ', 'Log Intelligence')}</span>
+          </Link>
+        )}
       </FilterBar>
+
+      {newEventsDropped > 0 && (
+        <p className="text-[11px] font-mono text-[var(--text-muted)] px-1">
+          {t(
+            `بافر مرورگر به ${MAX_VISIBLE_LOG_EVENTS} رویداد محدود است؛ ${newEventsDropped} رویداد قدیمی‌تر از نمایش حذف شدند.`,
+            `Display buffer capped at ${MAX_VISIBLE_LOG_EVENTS} events; ${newEventsDropped} older event(s) trimmed.`
+          )}
+        </p>
+      )}
 
       {/* Optional Phase 4.6 Log Intelligence Summary Strip */}
       {intelligence && intelligence.total_matching > 0 && (
@@ -209,7 +418,7 @@ export const LiveOrgLogsPanel: React.FC<LiveOrgLogsPanelProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums">
               <span className="font-bold text-[var(--text-primary)]">
-                {intelligence.total_matching} {t('رویداد در ۲۴ ساعت اخیر', 'events in 24h')}:
+                {intelligence.total_matching} {t('رویداد در بازه تحلیل', 'events in window')}:
               </span>
               {(['critical', 'error', 'warning', 'info'] as const).map((sev) => (
                 <span
@@ -266,6 +475,7 @@ export const LiveOrgLogsPanel: React.FC<LiveOrgLogsPanelProps> = ({
         <div className="space-y-2 font-mono text-xs">
           {logs.map((l) => {
             const traceId = extractTraceId(l.attributes);
+            const reqId = extractCorrelationOrRequestId(l.attributes);
             return (
               <div
                 key={l.id}
@@ -308,6 +518,11 @@ export const LiveOrgLogsPanel: React.FC<LiveOrgLogsPanelProps> = ({
                         trace:{traceId.slice(0, 12)}
                       </Link>
                     )}
+                    {reqId && (
+                      <span className="px-1.5 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] text-[10px]">
+                        req:{reqId.slice(0, 12)}
+                      </span>
+                    )}
                   </div>
                   <span className="text-[var(--text-muted)] tabular-nums">{l.occurred_at}</span>
                 </div>
@@ -315,6 +530,24 @@ export const LiveOrgLogsPanel: React.FC<LiveOrgLogsPanelProps> = ({
               </div>
             );
           })}
+
+          {hasMore && (
+            <div className="pt-2 flex justify-center">
+              <button
+                type="button"
+                onClick={() => void loadOlder()}
+                disabled={loadingOlder}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs font-sans font-bold cursor-pointer hover:border-emerald-500 disabled:opacity-50"
+              >
+                <ArrowDownCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>
+                  {loadingOlder
+                    ? t('در حال بارگذاری...', 'Loading older...')
+                    : t('بارگذاری رویدادهای قدیمی‌تر', 'Load Older')}
+                </span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 

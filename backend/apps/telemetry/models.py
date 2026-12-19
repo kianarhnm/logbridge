@@ -677,6 +677,18 @@ class LogEvent(UUIDTimestampedModel):
                 fields=["organization", "service", "environment", "-occurred_at"],
                 name="idx_log_event_scope_occ",
             ),
+            models.Index(
+                fields=["organization", "-occurred_at", "-id"],
+                name="idx_log_event_org_occ_id",
+            ),
+            models.Index(
+                fields=["organization", "created_at", "id"],
+                name="idx_log_event_org_crt_id",
+            ),
+            models.Index(
+                fields=["organization", "environment", "created_at", "id"],
+                name="idx_log_event_scope_crt_id",
+            ),
         ]
 
     def clean(self) -> None:

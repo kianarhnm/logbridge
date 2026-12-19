@@ -19,6 +19,11 @@ from apps.accounts.permissions import IsEligibleAccount, IsVerifiedAccount
 from apps.core.pagination import StandardResultsSetPagination
 from apps.organizations.tenancy import resolve_organization_for_user
 from apps.rbac.catalog import CanonicalModule
+from apps.telemetry.live_logs import (
+    DEFAULT_STREAM_LIMIT,
+    MAX_STREAM_LIMIT,
+    stream_log_events,
+)
 from apps.telemetry.models import IngestionCredential
 from apps.telemetry.observability import (
     detect_observability_anomalies,
@@ -83,6 +88,20 @@ class TelemetryWebhookThrottle(SimpleRateThrottle):
             if len(parts) == 2 and parts[0].lower() == "bearer" and "." in parts[1]:
                 key_id = parts[1].split(".", 1)[0].strip()[:64]
         bucket = f"{key_id}:{ident}" if key_id else ident
+        return self.cache_format % {"scope": self.scope, "ident": bucket}
+
+
+class TelemetryLogReadThrottle(SimpleRateThrottle):
+    """Rate limit authenticated live-log stream polling per user + organization slug."""
+
+    scope = "telemetry_logs_read"
+    rate: str | None = None
+
+    def get_cache_key(self, request: Request, view: APIView) -> str:
+        user_pk = getattr(getattr(request, "user", None), "pk", None)
+        ident = str(user_pk) if user_pk is not None else self.get_ident(request)
+        org_slug = str(getattr(view, "kwargs", {}).get("slug", "") or "").strip()[:80]
+        bucket = f"{ident}:{org_slug}" if org_slug else ident
         return self.cache_format % {"scope": self.scope, "ident": bucket}
 
 
@@ -357,6 +376,10 @@ class LogEventListView(APIView):
             OpenApiParameter(name="event_type", type=str, required=False),
             OpenApiParameter(name="source", type=str, required=False),
             OpenApiParameter(name="trace_id", type=str, required=False),
+            OpenApiParameter(name="request_id", type=str, required=False),
+            OpenApiParameter(name="correlation_id", type=str, required=False),
+            OpenApiParameter(name="attr_key", type=str, required=False),
+            OpenApiParameter(name="attr_value", type=str, required=False),
             OpenApiParameter(name="search", type=str, required=False),
             OpenApiParameter(name="since", type=str, required=False),
             OpenApiParameter(name="until", type=str, required=False),
@@ -381,6 +404,10 @@ class LogEventListView(APIView):
             event_type=request.query_params.get("event_type"),
             source=request.query_params.get("source"),
             trace_id=request.query_params.get("trace_id"),
+            request_id=request.query_params.get("request_id"),
+            correlation_id=request.query_params.get("correlation_id"),
+            attr_key=request.query_params.get("attr_key"),
+            attr_value=request.query_params.get("attr_value"),
             search=request.query_params.get("search"),
             since=_parse_optional_iso_datetime(request.query_params.get("since"), "since"),
             until=_parse_optional_iso_datetime(request.query_params.get("until"), "until"),
@@ -392,6 +419,91 @@ class LogEventListView(APIView):
         if page is not None:
             return paginator.get_paginated_response(serializer.data)
         return Response({"results": serializer.data}, status=status.HTTP_200_OK)
+
+
+class LogEventStreamView(APIView):
+    """L0 deterministic historical pagination and best-effort insertion-ordered live-tail logs."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+    throttle_classes = [TelemetryLogReadThrottle]
+
+    @extend_schema(
+        tags=["Telemetry Queries"],
+        summary="Stream normalized logs via keyset history pagination or best-effort live tail",
+        parameters=[
+            OpenApiParameter(name="mode", type=str, required=False, description="'history' (default) or 'tail'"),
+            OpenApiParameter(name="cursor", type=str, required=False),
+            OpenApiParameter(name="service_id", type=str, required=False),
+            OpenApiParameter(name="environment_id", type=str, required=False),
+            OpenApiParameter(name="severity", type=str, required=False),
+            OpenApiParameter(name="event_type", type=str, required=False),
+            OpenApiParameter(name="source", type=str, required=False),
+            OpenApiParameter(name="trace_id", type=str, required=False),
+            OpenApiParameter(name="request_id", type=str, required=False),
+            OpenApiParameter(name="correlation_id", type=str, required=False),
+            OpenApiParameter(name="attr_key", type=str, required=False),
+            OpenApiParameter(name="attr_value", type=str, required=False),
+            OpenApiParameter(name="search", type=str, required=False),
+            OpenApiParameter(name="since", type=str, required=False),
+            OpenApiParameter(name="until", type=str, required=False),
+            OpenApiParameter(name="limit", type=int, required=False),
+        ],
+        responses={
+            200: OpenApiResponse(description="Cursor-paginated or live-tail sanitized log batch with freshness metadata."),
+            400: OpenApiResponse(description="Invalid filter, cursor expired, or scope/mode/filter mismatch."),
+            403: OpenApiResponse(description="Permission denied."),
+            404: OpenApiResponse(description="Organization, service, or environment not found."),
+            429: OpenApiResponse(description="Read throttle rate exceeded."),
+        },
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        result = stream_log_events(
+            organization=org,
+            actor=request.user,
+            mode=request.query_params.get("mode") or "history",
+            cursor=request.query_params.get("cursor") or None,
+            service_id=_parse_optional_uuid_query_param(
+                request.query_params.get("service_id"),
+                "service_id",
+            ),
+            environment_id=_parse_optional_uuid_query_param(
+                request.query_params.get("environment_id"),
+                "environment_id",
+            ),
+            severity=request.query_params.get("severity"),
+            event_type=request.query_params.get("event_type"),
+            source=request.query_params.get("source"),
+            trace_id=request.query_params.get("trace_id"),
+            request_id=request.query_params.get("request_id"),
+            correlation_id=request.query_params.get("correlation_id"),
+            attr_key=request.query_params.get("attr_key"),
+            attr_value=request.query_params.get("attr_value"),
+            search=request.query_params.get("search"),
+            since=_parse_optional_iso_datetime(request.query_params.get("since"), "since"),
+            until=_parse_optional_iso_datetime(request.query_params.get("until"), "until"),
+            limit=_parse_optional_limit(
+                request.query_params.get("limit"),
+                DEFAULT_STREAM_LIMIT,
+                MAX_STREAM_LIMIT,
+            ),
+        )
+        return Response(
+            {
+                "mode": result["mode"],
+                "results": LogEventSerializer(result["events"], many=True).data,
+                "next_cursor": result["next_cursor"],
+                "tail_cursor": result["tail_cursor"],
+                "has_more": result["has_more"],
+                "overlap_seconds": result["overlap_seconds"],
+                "delivery_semantics": result["delivery_semantics"],
+                "delivery_note": result["delivery_note"],
+                "freshness": result["freshness"],
+                "filters_applied": result["filters_applied"],
+                "scope": result["scope"],
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class MetricSeriesListView(APIView):

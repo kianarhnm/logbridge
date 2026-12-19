@@ -50,6 +50,7 @@ import {
   type TraceSummaryDto,
 } from '../../services/observabilityApiService';
 import { LiveBackendErrorGate } from '../common/LiveBackendControls';
+import { LiveOrgLogsPanel } from '../operations/LiveOrgLogsPanel';
 import { EmptyState } from '../ui/EmptyState';
 import { Modal } from '../ui/Modal';
 
@@ -134,6 +135,7 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
   const [logSearch, setLogSearch] = useState<string>('');
   const [logIntel, setLogIntel] = useState<LogIntelligenceResponseDto | null>(null);
   const [inspectedLog, setInspectedLog] = useState<LogIntelligenceItemDto | null>(null);
+  const [logsViewMode, setLogsViewMode] = useState<'intelligence' | 'live_tail'>('intelligence');
 
   // Tab 4: Distributed Traces
   const [traceStatusFilter, setTraceStatusFilter] = useState<'error' | 'ok' | ''>('');
@@ -1350,9 +1352,49 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
         </div>
       )}
 
-      {/* TAB 3: ENHANCED LOG INTELLIGENCE */}
+      {/* TAB 3: ENHANCED LOG INTELLIGENCE & LIVE TAIL */}
       {activeTab === 'logs' && (
         <div className="space-y-4">
+          <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]" role="tablist" aria-label={t('حالت نمایش لاگ', 'Log view mode')}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={logsViewMode === 'intelligence'}
+              onClick={() => setLogsViewMode('intelligence')}
+              className={`px-3 py-1 rounded-md text-xs font-bold cursor-pointer ${
+                logsViewMode === 'intelligence'
+                  ? 'bg-emerald-600 text-white'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {t('تحلیل هوشمند', 'Intelligence Summary')}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={logsViewMode === 'live_tail'}
+              onClick={() => setLogsViewMode('live_tail')}
+              className={`px-3 py-1 rounded-md text-xs font-bold cursor-pointer ${
+                logsViewMode === 'live_tail'
+                  ? 'bg-emerald-600 text-white'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {t('جریان زنده (Live Tail)', 'Live Tail')}
+            </button>
+          </div>
+
+          {logsViewMode === 'live_tail' ? (
+            <LiveOrgLogsPanel
+              orgSlug={orgSlug}
+              enabled={activeTab === 'logs' && logsViewMode === 'live_tail'}
+              initialServiceId={selectedServiceId}
+              initialEnvironmentId={selectedEnvironmentId}
+              hideIntelligenceLink
+              onSwitchToDemo={onSwitchToDemo}
+            />
+          ) : (
+          <>
           <div className="p-4 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <div className="relative">
               <Search className="w-3.5 h-3.5 absolute top-2.5 start-2.5 text-[var(--text-muted)]" />
@@ -1610,6 +1652,8 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
                 ))}
               </div>
             </div>
+          )}
+          </>
           )}
         </div>
       )}

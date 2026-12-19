@@ -23,7 +23,7 @@ Modern enterprise IT systems span multi-cloud environments, distributed microser
 - **Frontend Core**: React 19, TypeScript 5.8+, Vite 8
 - **Styling**: Tailwind CSS v4 (with semantic CSS custom properties and light/dark theme tokens)
 - **Visuals & 3D**: Three.js, Lucide React, Motion
-- **Persistence**: Modular `storageService` with versioned localStorage (`logbridge_v2_*`), fallback migrations, and corrupted JSON recovery
+- **Persistence**: Modular `storageService` with versioned localStorage (`logbridge_v3_*`), fallback migrations, and corrupted JSON recovery (Demo Sandbox only); Live Backend mode stores JWT access tokens in React memory only with `HttpOnly` refresh cookies.
 - **Engines & Services**:
   - `sanitizationService.ts`: 9+ heuristic regex patterns detecting sensitive tokens, connection URIs, private IPs, credentials, and customer IDs.
   - `policyService.ts`: Deterministic evaluation engine with threshold breach calculation, alert storm suppression, and execution audit history.
@@ -66,9 +66,9 @@ The platform supports 10 canonical roles persisted safely across browser refresh
 
 ## 5. Multi-Tenant Organization Isolation
 
-LogBridge supports multi-organization tenancies (`org-ecom`, `org-infra`, `org-api`, `org-digilog`).
-- The active organization is selected via the header organization switcher and persisted in storage.
-- Incidents, alerts, live logs, policies, and expert escalations are partitioned strictly by `organizationId`.
+LogBridge supports multi-organization tenancies in both Live Backend mode (PostgreSQL-scoped organization slugs) and Demo Sandbox mode (`hypershop` and secondary demo tenants).
+- The active organization is selected via the workspace switcher and persisted in client state/URL (`/org/:orgSlug/...`).
+- Incidents, alerts, live logs, policies, and expert escalations are partitioned strictly by organization scope (`organizationId` in Demo mode; server-side membership & RBAC enforcement in Live Backend mode).
 - Newly generated incidents and expert requests automatically inherit the active tenant's context.
 
 ---
@@ -112,15 +112,15 @@ npm run dev
 # Run TypeScript typecheck / linter
 npm run lint
 
-# Run the 15-checkpoint automated test suite
-npm test
+# Run the full frontend Vitest suite (26 test files)
+npx vitest run
 
 # Build production bundle
 npm run build
 ```
 
 ### Backend Verification (PostgreSQL 16 & CI)
-The Django/DRF backend lives under `backend/` (Python `>=3.11`, CI pinned to `3.12` via `backend/.python-version`, dependencies in `backend/requirements/dev.txt` and `backend/pyproject.toml`, `pytest` and `ruff` configured in `backend/pyproject.toml`). Automated PostgreSQL 16 verification runs via `.github/workflows/backend-postgres-ci.yml` (`Backend PostgreSQL CI`) using disposable runner-local databases guarded by `backend/scripts/check_ci_database_target.py`. See [`backend/docs/DEPLOYMENT_AND_OPERATIONS.md`](backend/docs/DEPLOYMENT_AND_OPERATIONS.md) (Section 4) for the exact CI stages and trigger procedure.
+The Django/DRF backend lives under `backend/` (Python `>=3.11`, CI pinned to `3.12` via `backend/.python-version`, dependencies in `backend/requirements/dev.txt` and `backend/pyproject.toml`, `pytest` and `ruff` configured in `backend/pyproject.toml`). Automated PostgreSQL 16 verification runs via `.github/workflows/backend-postgres-ci.yml` (`Backend PostgreSQL CI`) using disposable runner-local databases guarded by `backend/scripts/check_ci_database_target.py`. Health and OpenAPI endpoints are exposed at `GET /api/health/`, `GET /api/schema/`, `GET /api/docs/`, and `GET /api/redoc/`. See [`backend/docs/DEPLOYMENT_AND_OPERATIONS.md`](backend/docs/DEPLOYMENT_AND_OPERATIONS.md) for required environment variables, maintenance commands, backup/rollback procedures, and CI stages.
 
 ---
 

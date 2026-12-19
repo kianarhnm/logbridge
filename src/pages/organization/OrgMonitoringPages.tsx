@@ -1292,6 +1292,8 @@ export const OrgLogsPage: React.FC = () => {
       {dataSourceMode === 'api' ? (
         <LiveOrgLogsPanel
           orgSlug={orgSlug || org.slug}
+          paused={isStreamPaused}
+          onPausedChange={setIsStreamPaused}
           onSwitchToDemo={() => setDataSourceMode('demo')}
         />
       ) : (

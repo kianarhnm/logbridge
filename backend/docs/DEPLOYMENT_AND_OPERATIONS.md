@@ -4,8 +4,8 @@
 - **Python**: `3.11+` (`backend/.python-version`).
 - **Database**: PostgreSQL `16` (no silent SQLite fallback in staging/production).
 - **Required Production Env Vars (`config.settings.prod`)**:
-  - `DJANGO_SECRET_KEY`, `DATABASE_URL` (or `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_SSLMODE`)
-  - `ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS`, `CSRF_TRUSTED_ORIGINS`
+  - `DJANGO_SECRET_KEY`, `DATABASE_URL` (or `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_SSLMODE`), `REDIS_URL`
+  - `ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS`, `CSRF_TRUSTED_ORIGINS` (`CORS_EXPOSE_HEADERS` exposes `Retry-After`, `X-Correlation-ID`, and `X-Response-Time-Ms` for cross-origin SPA clients)
   - `FRONTEND_APP_URL`, `AUTH_REFRESH_COOKIE_SECURE=True`, `CSRF_COOKIE_SECURE=True`
   - `AUTH_REFRESH_COOKIE_SAMESITE` (`"Lax"` for custom subdomains; `"None"` only when frontend/API are on distinct registrable domains).
 
@@ -73,3 +73,12 @@ Because sandboxed build environments may lack PostgreSQL 16, `pip`, `pytest`, `r
    ```bash
    gh workflow run backend-postgres-ci.yml
    ```
+
+---
+
+## 5. Backup, Recovery & Rollback Checklist
+- **Pre-release backup**: Capture a logical PostgreSQL snapshot before running schema migrations in staging/production (`pg_dump --format=custom --no-owner --file=logbridge_$(date -u +%Y%m%dT%H%M%SZ).dump "$DATABASE_URL"`), and verify encrypted off-host retention on the managed database provider (automated PITR recommended).
+- **Restore drill**: Periodically restore into a disposable database (`pg_restore --clean --if-exists --no-owner --dbname="$RESTORE_DB_URL" <backup.dump>`), then run `python manage.py migrate --check` and `GET /api/health/` to confirm schema and connectivity parity.
+- **Migration & release rollback**: Keep migrations backward-compatible across adjacent releases (expand-and-contract). If a deploy fails health probes (`GET /api/health/` returns `503`), roll back the application deployment artifact first, verify DB connectivity, and only revert additive migrations if explicitly safe (`python manage.py migrate <app> <previous_migration>`).
+- **Secrets rotation**: Rotate `DJANGO_SECRET_KEY` and integration credentials on a documented schedule. When rotating `CHANGE_WEBHOOK_SIGNING_KEY`, follow the dual-key rollover documented in `CHANGE_IMPACT_ANALYSIS.md`.
+

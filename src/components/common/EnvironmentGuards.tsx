@@ -4,7 +4,7 @@
  */
 
 import React from 'react';
-import { Navigate, useNavigate, useParams } from 'react-router-dom';
+import { Navigate, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { Lock, Compass, ArrowLeft, Loader2 } from 'lucide-react';
 import { useAuthSession } from '../../context/AuthSessionContext';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
@@ -121,6 +121,7 @@ const SessionLoadingView: React.FC = () => {
 
 export const RequireOrgGuard: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { orgSlug } = useParams<{ orgSlug: string }>();
+  const location = useLocation();
   const { organizations } = usePlatformStore();
   const {
     currentAccount,
@@ -153,7 +154,7 @@ export const RequireOrgGuard: React.FC<{ children: React.ReactNode }> = ({ child
   }
 
   if (!isAuthenticated) {
-    return <Navigate to="/login" replace />;
+    return <Navigate to="/login" replace state={{ from: `${location.pathname}${location.search}` }} />;
   }
 
   // Pure backend authenticated user (not using demo persona): enforce strict tenant membership check
@@ -190,6 +191,7 @@ export const RequireOrgGuard: React.FC<{ children: React.ReactNode }> = ({ child
 };
 
 export const RequireExpertGuard: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const location = useLocation();
   const {
     currentAccount,
     isAuthenticated,
@@ -203,7 +205,7 @@ export const RequireExpertGuard: React.FC<{ children: React.ReactNode }> = ({ ch
   }
 
   if (!isAuthenticated) {
-    return <Navigate to="/login" replace />;
+    return <Navigate to="/login" replace state={{ from: `${location.pathname}${location.search}` }} />;
   }
 
   // Verified backend users can enter /expert to create or manage their Live Backend Expert Profile
@@ -230,6 +232,7 @@ export const RequireExpertGuard: React.FC<{ children: React.ReactNode }> = ({ ch
 };
 
 export const RequireAdminGuard: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const location = useLocation();
   const {
     currentAccount,
     backendUser,
@@ -246,7 +249,7 @@ export const RequireAdminGuard: React.FC<{ children: React.ReactNode }> = ({ chi
   }
 
   if (!isAuthenticated) {
-    return <Navigate to="/login" replace />;
+    return <Navigate to="/login" replace state={{ from: `${location.pathname}${location.search}` }} />;
   }
 
   if (!currentAccount?.isPlatformAdmin && !isBackendPlatformAdmin) {

@@ -213,16 +213,62 @@ export interface OtelClientOptions {
   bearerToken?: string;
 }
 
+export interface LogStreamFreshnessDto {
+  status: 'live' | 'delayed' | 'no_data';
+  server_time: string;
+  newest_occurred_at: string | null;
+  newest_created_at: string | null;
+  ingestion_lag_seconds: number | null;
+}
+
+export interface LogStreamResponseDto {
+  mode: 'history' | 'tail';
+  results: LogEventDto[];
+  next_cursor: string | null;
+  tail_cursor: string | null;
+  has_more: boolean;
+  overlap_seconds: number;
+  delivery_semantics: string;
+  delivery_note: string;
+  freshness: LogStreamFreshnessDto;
+  filters_applied?: Record<string, string>;
+  scope?: {
+    service_id: string | null;
+    environment_id: string | null;
+  };
+}
+
 export class OtelApiError extends Error {
   status: number;
   payload: unknown;
+  retryAfterSeconds: number | null;
 
-  constructor(status: number, message: string, payload?: unknown) {
+  constructor(
+    status: number,
+    message: string,
+    payload?: unknown,
+    retryAfterSeconds: number | null = null
+  ) {
     super(message);
     this.name = 'OtelApiError';
     this.status = status;
     this.payload = payload;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
+}
+
+export function parseRetryAfterSeconds(headerValue: string | null | undefined): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    return Number.isFinite(secs) && secs >= 0 ? Math.min(secs, 300) : null;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isNaN(dateMs)) return null;
+  const deltaSecs = Math.ceil((dateMs - Date.now()) / 1000);
+  return deltaSecs >= 0 ? Math.min(deltaSecs, 300) : 0;
 }
 
 function buildQuery(params: Record<string, string | number | boolean | undefined | null>): string {
@@ -244,10 +290,12 @@ async function requestJson<T>(
   const { response, parsed } = await executeApiRequest(path, options, init);
 
   if (!response.ok) {
+    const retryAfter = parseRetryAfterSeconds(response.headers?.get?.('Retry-After'));
     throw new OtelApiError(
       response.status,
       extractApiErrorMessage(response.status, parsed),
-      parsed
+      parsed,
+      retryAfter
     );
   }
 
@@ -480,6 +528,10 @@ export async function listTelemetryLogs(
     event_type?: string;
     source?: string;
     trace_id?: string;
+    request_id?: string;
+    correlation_id?: string;
+    attr_key?: string;
+    attr_value?: string;
     search?: string;
     since?: string;
     until?: string;
@@ -493,6 +545,83 @@ export async function listTelemetryLogs(
     options
   );
   return extractResults<LogEventDto>(data);
+}
+
+export interface StreamTelemetryLogsFilters {
+  mode?: 'history' | 'tail';
+  cursor?: string;
+  service_id?: string;
+  environment_id?: string;
+  severity?: string;
+  event_type?: string;
+  source?: string;
+  trace_id?: string;
+  request_id?: string;
+  correlation_id?: string;
+  attr_key?: string;
+  attr_value?: string;
+  search?: string;
+  since?: string;
+  until?: string;
+  limit?: number;
+}
+
+export async function streamTelemetryLogs(
+  orgSlug: string,
+  filters: StreamTelemetryLogsFilters = {},
+  options: OtelClientOptions = {},
+  signal?: AbortSignal
+): Promise<LogStreamResponseDto> {
+  const query = buildQuery(filters as Record<string, string | number | boolean | undefined | null>);
+  const data = await requestJson<Partial<LogStreamResponseDto> & { results?: LogEventDto[] }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/telemetry/logs/stream/${query}`,
+    options,
+    signal ? { signal } : undefined
+  );
+  const results = Array.isArray(data?.results) ? data.results : [];
+  const mode: 'history' | 'tail' = data?.mode === 'tail' ? 'tail' : filters.mode || 'history';
+
+  let freshness: LogStreamFreshnessDto;
+  if (data?.freshness && typeof data.freshness === 'object') {
+    freshness = data.freshness;
+  } else {
+    // Graceful normalization for legacy `{ results: [...] }` payloads without fabricating timestamps.
+    const newest = results[0] ?? null;
+    const newestCreated = newest?.created_at ?? null;
+    const lag =
+      newestCreated !== null
+        ? Math.max(0, Math.round((Date.now() - Date.parse(newestCreated)) / 100) / 10)
+        : null;
+    freshness = {
+      status:
+        newest === null
+          ? 'no_data'
+          : lag !== null && Number.isFinite(lag) && lag <= 60
+          ? 'live'
+          : 'delayed',
+      server_time: new Date().toISOString(),
+      newest_occurred_at: newest?.occurred_at ?? null,
+      newest_created_at: newestCreated,
+      ingestion_lag_seconds: lag !== null && Number.isFinite(lag) ? lag : null,
+    };
+  }
+
+  return {
+    mode,
+    results,
+    next_cursor: typeof data?.next_cursor === 'string' ? data.next_cursor : null,
+    tail_cursor: typeof data?.tail_cursor === 'string' ? data.tail_cursor : null,
+    has_more: Boolean(data?.has_more),
+    overlap_seconds: typeof data?.overlap_seconds === 'number' ? data.overlap_seconds : 0,
+    delivery_semantics:
+      typeof data?.delivery_semantics === 'string'
+        ? data.delivery_semantics
+        : 'best_effort_insertion_overlap',
+    delivery_note: typeof data?.delivery_note === 'string' ? data.delivery_note : '',
+    freshness,
+    filters_applied: data?.filters_applied,
+    scope: data?.scope,
+  };
 }
 
 export async function listTelemetryMetricSeries(

@@ -273,6 +273,7 @@ REST_FRAMEWORK = {
         "auth_email_verification": os.environ.get("AUTH_EMAIL_VERIFICATION_THROTTLE_RATE", "5/minute"),
         "telemetry_webhook": os.environ.get("TELEMETRY_WEBHOOK_THROTTLE_RATE", "120/minute"),
         "telemetry_otlp": os.environ.get("TELEMETRY_OTLP_THROTTLE_RATE", "300/minute"),
+        "telemetry_logs_read": os.environ.get("TELEMETRY_LOGS_READ_THROTTLE_RATE", "60/minute"),
         "change_webhook": os.environ.get("CHANGE_WEBHOOK_THROTTLE_RATE", "120/minute"),
     },
 }
@@ -310,8 +311,15 @@ CORS_ALLOW_HEADERS = [
     "content-type",
     "origin",
     "user-agent",
+    "x-correlation-id",
     "x-csrftoken",
+    "x-request-id",
     "x-requested-with",
+]
+CORS_EXPOSE_HEADERS = [
+    "Retry-After",
+    "X-Correlation-ID",
+    "X-Response-Time-Ms",
 ]
 CSRF_TRUSTED_ORIGINS = split_csv_env("CSRF_TRUSTED_ORIGINS")
 

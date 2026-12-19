@@ -9,6 +9,7 @@ from apps.telemetry.views import (
     IngestionCredentialRevokeView,
     IngestionCredentialRotateView,
     LogEventListView,
+    LogEventStreamView,
     LogIntelligenceView,
     MetricPointListView,
     MetricSeriesListView,
@@ -38,6 +39,11 @@ urlpatterns = [
         "telemetry/logs/",
         LogEventListView.as_view(),
         name="org-telemetry-log-list",
+    ),
+    path(
+        "telemetry/logs/stream/",
+        LogEventStreamView.as_view(),
+        name="org-telemetry-log-stream",
     ),
     path(
         "telemetry/metrics/series/",

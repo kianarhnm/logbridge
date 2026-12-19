@@ -18,6 +18,7 @@ import {
   PermissionAction,
 } from '../services/rbacService';
 import {
+  AuthApiError,
   clearTokenRefreshHandler,
   getBackendMe,
   listBackendOrganizations,
@@ -214,16 +215,39 @@ export const AuthSessionProvider: React.FC<{ children: React.ReactNode }> = ({ c
     }
   }, []);
 
+  const clearBackendAuthState = useCallback(() => {
+    setApiBearerToken('');
+    setBackendUser(null);
+    setBackendOrgs([]);
+    setBackendExpertProfile(null);
+    setBackendHint(false);
+  }, [setApiBearerToken]);
+
   const refreshBackendWorkspaceContext = useCallback(
     async (tokenOverride?: string) => {
       const token = (tokenOverride ?? apiBearerTokenRef.current).trim();
       const opts = token ? { bearerToken: token } : {};
 
+      let meAuthRejected = false;
       const [meRes, orgsRes, expertRes] = await Promise.all([
-        getBackendMe(opts).catch(() => null),
+        getBackendMe(opts).catch((err) => {
+          if (err instanceof AuthApiError && err.status === 401) {
+            meAuthRejected = true;
+          }
+          return null;
+        }),
         listBackendOrganizations(opts).catch(() => [] as BackendOrgMembershipEntry[]),
         getOwnExpertProfile(opts).catch(() => null),
       ]);
+
+      if (meAuthRejected) {
+        clearBackendAuthState();
+        return {
+          user: null,
+          organizations: [] as BackendOrgMembershipEntry[],
+          expertProfile: null,
+        };
+      }
 
       const validUser = meRes && typeof meRes.email === 'string' ? meRes : null;
       const validOrgs = Array.isArray(orgsRes)
@@ -243,7 +267,7 @@ export const AuthSessionProvider: React.FC<{ children: React.ReactNode }> = ({ c
         expertProfile: validExpert,
       };
     },
-    []
+    [clearBackendAuthState]
   );
 
   // Register automatic 401 refresh handler ONLY while an explicit backend session is active.
@@ -261,8 +285,12 @@ export const AuthSessionProvider: React.FC<{ children: React.ReactNode }> = ({ c
           setBackendHint(true);
           return refreshed.access;
         }
-      } catch {
-        // Refresh failed (revoked/expired cookie)
+        clearBackendAuthState();
+      } catch (err) {
+        // Clear stale auth state on definitive rejection (revoked/expired cookie); keep state on transient 5xx/offline.
+        if (err instanceof AuthApiError && (err.status === 401 || err.status === 403)) {
+          clearBackendAuthState();
+        }
       }
       return null;
     });
@@ -270,7 +298,7 @@ export const AuthSessionProvider: React.FC<{ children: React.ReactNode }> = ({ c
     return () => {
       clearTokenRefreshHandler();
     };
-  }, [isBackendAuthenticated, setApiBearerToken]);
+  }, [clearBackendAuthState, isBackendAuthenticated, setApiBearerToken]);
 
   // On mount: if user previously logged into backend (non-secret hint), restore memory token via HttpOnly cookie.
   useEffect(() => {

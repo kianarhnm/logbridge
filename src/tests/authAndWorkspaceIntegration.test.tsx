@@ -579,4 +579,121 @@ describe('Live Backend Auth, API Hardening & Non-Demo Workspace Routing', () => 
       { timeout: 4500 }
     );
   });
+
+  it('preserves permitted deep-link route across unauthenticated redirect to /login and blocks cross-tenant or open redirects', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/v1/auth/csrf/')) return jsonResponse({ csrfToken: 'csrf-tok' });
+      if (url.endsWith('/api/v1/auth/login/')) {
+        return jsonResponse({
+          access: 'deep-jwt',
+          token_type: 'Bearer',
+          expires_in: 900,
+          user: { id: 'usr-acme-1', email: 'ops@acme.io', account_status: 'active', email_verified: true },
+        });
+      }
+      if (url.endsWith('/api/v1/auth/me/')) {
+        return jsonResponse({
+          user: { id: 'usr-acme-1', email: 'ops@acme.io', account_status: 'active', email_verified: true },
+        });
+      }
+      if (url.endsWith('/api/v1/organizations/')) {
+        return jsonResponse({
+          results: [
+            {
+              organization: { id: 'org-acme-live', name: 'Acme Prod', slug: 'acme-prod', status: 'active' },
+              membership: { id: 'm1', user_id: 'usr-acme-1', email: 'ops@acme.io', status: 'active', is_owner: true, joined_at: null, created_at: '' },
+            },
+          ],
+        });
+      }
+      if (url.endsWith('/api/v1/expert/profile/')) return jsonResponse({ detail: 'Not found' }, 404);
+      if (url.endsWith('/api/v1/organizations/acme-prod/services/')) return jsonResponse({ results: [] });
+      if (url.includes('/api/v1/organizations/acme-prod/integrations/')) return jsonResponse({ results: [] });
+      return jsonResponse({}, 404);
+    }) as typeof fetch;
+
+    renderAppAt('/org/acme-prod/integrations', 'en');
+
+    const emailInput = await screen.findByLabelText(/Account Email/i);
+    fireEvent.change(emailInput, { target: { value: 'ops@acme.io' } });
+    fireEvent.change(screen.getByLabelText(/^Password$/i), { target: { value: 'StrongPass123!' } });
+    fireEvent.submit(emailInput.closest('form')!);
+
+    await waitFor(
+      () => {
+        expect(screen.getByText(/Monitoring & Alerting Integrations/i)).toBeTruthy();
+      },
+      { timeout: 4500 }
+    );
+    cleanup();
+
+    // Unpermitted cross-tenant redirect and protocol-relative open redirect must fall back safely
+    for (const unsafeFrom of ['/org/other-tenant/overview', '//evil.example/phish']) {
+      localStorage.clear();
+      localStorage.setItem(STORAGE_KEYS.LANG, 'en');
+      render(
+        <UiPreferencesProvider>
+          <PlatformStoreProvider>
+            <AuthSessionProvider>
+              <MemoryRouter initialEntries={[{ pathname: '/login', state: { from: unsafeFrom } }]}>
+                <AppRoutes />
+              </MemoryRouter>
+            </AuthSessionProvider>
+          </PlatformStoreProvider>
+        </UiPreferencesProvider>
+      );
+      const emailEl = await screen.findByLabelText(/Account Email/i);
+      fireEvent.change(emailEl, { target: { value: 'ops@acme.io' } });
+      fireEvent.change(screen.getByLabelText(/^Password$/i), { target: { value: 'StrongPass123!' } });
+      fireEvent.submit(emailEl.closest('form')!);
+      await waitFor(
+        () => {
+          expect(screen.getAllByText(/Acme Prod/i).length).toBeGreaterThan(0);
+          expect(screen.queryByText(/403 \/\/ ACCESS RESTRICTED/i)).toBeNull();
+        },
+        { timeout: 4500 }
+      );
+      cleanup();
+    }
+  });
+
+  it('clears stale backend session hint and auth state when /auth/me rejects with 401', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/v1/auth/csrf/')) return jsonResponse({ csrfToken: 'csrf-tok' });
+      if (url.endsWith('/api/v1/auth/refresh/')) {
+        return jsonResponse({ access: 'revoked-jwt', token_type: 'Bearer', expires_in: 900 });
+      }
+      if (url.endsWith('/api/v1/auth/me/')) {
+        return jsonResponse({ detail: 'Token revoked' }, 401);
+      }
+      if (url.endsWith('/api/v1/organizations/')) return jsonResponse({ results: [] });
+      if (url.endsWith('/api/v1/expert/profile/')) return jsonResponse({ detail: 'Not found' }, 404);
+      return jsonResponse({}, 404);
+    }) as typeof fetch;
+
+    localStorage.setItem(STORAGE_KEYS.LANG, 'en');
+    localStorage.setItem(STORAGE_KEYS.BACKEND_SESSION_HINT, '1');
+
+    render(
+      <UiPreferencesProvider>
+        <PlatformStoreProvider>
+          <AuthSessionProvider>
+            <MemoryRouter initialEntries={['/org/acme-prod/overview']}>
+              <AppRoutes />
+            </MemoryRouter>
+          </AuthSessionProvider>
+        </PlatformStoreProvider>
+      </UiPreferencesProvider>
+    );
+
+    await waitFor(
+      () => {
+        expect(screen.getByLabelText(/Account Email/i)).toBeTruthy();
+        expect(localStorage.getItem(STORAGE_KEYS.BACKEND_SESSION_HINT)).toBeNull();
+      },
+      { timeout: 4500 }
+    );
+  });
 });

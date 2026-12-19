@@ -760,6 +760,11 @@ def test_cross_origin_cors_and_prod_cookie_configurations(
     assert settings.CORS_ALLOW_CREDENTIALS is True
     assert "x-csrftoken" in [h.lower() for h in settings.CORS_ALLOW_HEADERS]
     assert "authorization" in [h.lower() for h in settings.CORS_ALLOW_HEADERS]
+    assert "x-correlation-id" in [h.lower() for h in settings.CORS_ALLOW_HEADERS]
+    exposed = [h.lower() for h in settings.CORS_EXPOSE_HEADERS]
+    assert "retry-after" in exposed
+    assert "x-correlation-id" in exposed
+    assert "x-response-time-ms" in exposed
     assert settings.AUTH_REFRESH_COOKIE_PATH == "/api/v1/auth/"
 
     monkeypatch.setenv("DJANGO_SECRET_KEY", "test-production-secret-key-at-least-32-chars")

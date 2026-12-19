@@ -154,6 +154,13 @@ export const LandingPage: React.FC = () => {
                 <span>{t('شروع فضای کار سازمان', 'Create Org Workspace')}</span>
               </Link>
               <Link
+                to="/dossier"
+                className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl border border-emerald-500/50 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-800 dark:text-emerald-300 text-xs sm:text-sm font-semibold whitespace-nowrap transition"
+              >
+                <BookOpen className="w-4 h-4 shrink-0" />
+                <span>{t('پرونده جامع (۴ فاز)', 'Business Dossier (4 Phases)')}</span>
+              </Link>
+              <Link
                 to="/experts/apply"
                 className="inline-flex items-center gap-1.5 px-2.5 py-2.5 text-xs sm:text-sm font-semibold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap"
               >
@@ -328,6 +335,12 @@ export const LandingPage: React.FC = () => {
             >
               <Users className="w-4 h-4" />
               <span>{t('انتخاب حساب دمو', 'Choose Demo Account')}</span>
+            </Link>
+            <Link
+              to="/dossier"
+              className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl border border-emerald-400/60 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 font-semibold text-xs whitespace-nowrap transition"
+            >
+              <span>{t('پرونده ۴ فاز و ۷۱ مؤلفه', '4-Phase Dossier & Rubric')}</span>
             </Link>
             <Link
               to="/docs"

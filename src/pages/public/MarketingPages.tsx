@@ -284,6 +284,18 @@ export const PricingPage: React.FC = () => {
         )}
       />
 
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 rounded-2xl bg-[var(--bg-card)] border border-emerald-500/30 text-xs">
+        <span className="text-[var(--text-secondary)]">
+          {t(
+            'جزئیات منطق درآمدی ترکیبی (SaaS + کارمزد بازارچه)، ۴ کارکرد واسطه‌گری و تحلیل رقبا در پرونده فاز ۲ قابل بررسی است.',
+            'Inspect the hybrid revenue calculator (SaaS + marketplace take rate), 4 intermediary functions, and competitor matrix in the Phase 2 Dossier.'
+          )}
+        </span>
+        <Link to="/dossier/phase-2" className="font-bold text-emerald-600 dark:text-emerald-400 hover:underline whitespace-nowrap">
+          {t('مشاهده مدل کسب‌وکار فاز ۲ ←', 'Open Phase 2 Business Model →')}
+        </Link>
+      </div>
+
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
         {tiers.map((tier) => (
           <div

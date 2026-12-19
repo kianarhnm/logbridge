@@ -42,6 +42,7 @@ export const PublicLayout: React.FC = () => {
     { to: '/domains', label: t('۶ ماژول', '6 Domains') },
     { to: '/experts', label: t('متخصصان', 'Experts') },
     { to: '/pricing', label: t('تعرفه‌ها', 'Pricing') },
+    { to: '/dossier', label: t('پرونده پروژه', 'Business Dossier') },
     { to: '/docs', label: t('مستندات', 'Docs') },
   ];
 
@@ -269,6 +270,7 @@ export const PublicLayout: React.FC = () => {
               <Link to="/features" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('ویژگی‌ها', 'Features')}</Link>
               <Link to="/how-it-works" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('فرآیند ۶ گام', 'How It Works')}</Link>
               <Link to="/domains" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('۶ ماژول پایش', '6 Monitoring Modules')}</Link>
+              <Link to="/dossier" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('پرونده ۴ فاز (۷۱ مؤلفه)', '4-Phase Dossier (71 Items)')}</Link>
               <Link to="/docs" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('مستندات فنی', 'Documentation')}</Link>
             </div>
           </div>

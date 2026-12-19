@@ -1679,6 +1679,10 @@ def list_log_events(
     event_type: str | None = None,
     source: str | None = None,
     trace_id: str | None = None,
+    request_id: str | None = None,
+    correlation_id: str | None = None,
+    attr_key: str | None = None,
+    attr_value: str | None = None,
     search: str | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
@@ -1686,6 +1690,8 @@ def list_log_events(
     resource_access_policy: ResourceAccessPolicy | None = None,
 ) -> list[LogEvent]:
     """List recent sanitized LogEvents authorized for actor without exposing RawTelemetryRecord."""
+    from apps.telemetry.live_logs import apply_common_log_filters
+
     filter_service, filter_env = _resolve_optional_telemetry_scope_filter(
         organization=organization,
         actor=actor,
@@ -1718,7 +1724,7 @@ def list_log_events(
             environment_id__in=allowed_env_ids,
             occurred_at__gte=effective_since,
         )
-        .order_by("-occurred_at", "-created_at")
+        .order_by("-occurred_at", "-id")
     )
     if until is not None:
         qs = qs.filter(occurred_at__lte=until)
@@ -1726,34 +1732,18 @@ def list_log_events(
         qs = qs.filter(service=filter_service)
     if filter_env is not None:
         qs = qs.filter(environment=filter_env)
-    if severity:
-        norm_sev = severity.strip().lower()
-        if norm_sev not in LogEvent.Severity.values:
-            raise ValidationError({"severity": [f"Unsupported severity '{severity}'."]})
-        qs = qs.filter(severity=norm_sev)
-    if event_type:
-        cleaned_et = event_type.strip()[:120]
-        if cleaned_et:
-            qs = qs.filter(event_type__iexact=cleaned_et)
-    if source:
-        qs = qs.filter(source=source.strip())
-    if trace_id:
-        cleaned_trace = trace_id.strip()[:128]
-        if cleaned_trace:
-            qs = qs.filter(
-                Q(**{"attributes__otel.trace_id__iexact": cleaned_trace})
-                | Q(attributes__trace_id__iexact=cleaned_trace)
-                | Q(attributes__correlation_id__iexact=cleaned_trace)
-            )
-    if search:
-        term = search.strip()[:120]
-        if term:
-            qs = qs.filter(
-                Q(message__icontains=term)
-                | Q(event_type__icontains=term)
-                | Q(**{"attributes__otel.trace_id__icontains": term})
-                | Q(attributes__trace_id__icontains=term)
-            )
+    qs, _ = apply_common_log_filters(
+        qs,
+        severity=severity,
+        event_type=event_type,
+        source=source,
+        trace_id=trace_id,
+        request_id=request_id,
+        correlation_id=correlation_id,
+        attr_key=attr_key,
+        attr_value=attr_value,
+        search=search,
+    )
 
     return list(qs[:bounded_limit])
 

@@ -1,0 +1,2855 @@
+{
+  "package": "logbridge_release_handoff",
+  "generated_at_utc": "2026-12-19T12:37:55Z",
+  "repository": "kianarhnm/logbridge",
+  "base_commit_reference": "737637a377ab905d6e339d25a0bdcd5677acaeae",
+  "git_available_in_workspace": false,
+  "github_actions_access_in_workspace": false,
+  "archive": {
+    "filename": "logbridge_release_handoff.zip",
+    "file_count": 435,
+    "size_bytes": 1861171,
+    "sha256": "f851719ff9ff6f808cbcf32cecbe5cbbd271edda17c64f006017eb13763ccf94"
+  },
+  "gate_statuses": {
+    "frontend_release_candidate": "Runtime Tested",
+    "backend_static_checks": "Static Checked",
+    "backend_runtime_verification": "Blocked",
+    "postgresql_16_ci_verification": "Blocked",
+    "public_deployment_verification": "Blocked",
+    "live_payment_gateway_verification": "Blocked",
+    "full_stack_production_readiness": "Blocked"
+  },
+  "verification_results": {
+    "frontend_vitest": {
+      "status": "Runtime Tested",
+      "executed_on": "2026-12-19",
+      "files_passed": 26,
+      "files_total": 26,
+      "tests_passed": 126,
+      "tests_total": 126,
+      "duration_seconds": 69.72
+    },
+    "typescript_tsc_noemit": {
+      "status": "Static Checked",
+      "executed_on": "2026-12-19",
+      "errors": 0
+    },
+    "vite_production_build": {
+      "status": "Runtime Tested",
+      "executed_on": "2026-12-19",
+      "succeeded": true
+    },
+    "backend_compileall_and_ast": {
+      "status": "Static Checked",
+      "executed_on": "2026-12-19",
+      "python_files": 245,
+      "ast_errors": 0
+    },
+    "backend_migration_graph_static": {
+      "status": "Static Checked",
+      "executed_on": "2026-12-19",
+      "migrations_total": 27,
+      "apps": 13,
+      "broken_dependencies": 0
+    },
+    "backend_pytest_inventory": {
+      "pytest_files": 27,
+      "pytest_functions": 234,
+      "runtime_status": "Blocked"
+    },
+    "backend_ruff": {
+      "status": "Blocked",
+      "reason": "ruff not installed in workspace"
+    },
+    "backend_postgresql_16": {
+      "status": "Blocked",
+      "reason": "PostgreSQL 16 and Django runtime unavailable in workspace"
+    }
+  },
+  "university_project_status": {
+    "total_verified": "68/71",
+    "phase_1": "15/16 (P1-16 blocked_external)",
+    "phase_2": "18/19 (P2-19 blocked_external)",
+    "phase_3": "18/18",
+    "phase_4": "17/18 (P4-17 implemented_pending CI)"
+  },
+  "protected_files": [
+    {
+      "path": "package.json",
+      "size_bytes": 1173,
+      "sha256": "1c48998d80c03b9c877318ccdfb8c8881878e2a6f06de795586eb3e101b73293",
+      "matches_l0_manifest": true
+    },
+    {
+      "path": "bun.lock",
+      "size_bytes": 85069,
+      "sha256": "c1450161ff69461171ef880dadba936ede9eb5420d550d9621443a6985411fce",
+      "matches_l0_manifest": true
+    },
+    {
+      "path": ".github/workflows/backend-postgres-ci.yml",
+      "size_bytes": 11089,
+      "sha256": "19d53da11a96263f9798cdc0c49d08c7eebb969a141c2f2d0ed593543a81e873",
+      "matches_l0_manifest": true
+    }
+  ],
+  "run16_manifest_parity": [
+    {
+      "path": "backend/tests/test_alerts_phase45.py",
+      "expected_sha256": "48456e359c098997199bac59a238716bd1a9fc96e2b467701aaf92a1ff83b761",
+      "actual_sha256": "48456e359c098997199bac59a238716bd1a9fc96e2b467701aaf92a1ff83b761",
+      "status": "MATCH"
+    },
+    {
+      "path": "backend/tests/test_organizations.py",
+      "expected_sha256": "b62affa80202dae7f1e1c0ae28980d6a06bf05322138705db38c05b21036bb17",
+      "actual_sha256": "b62affa80202dae7f1e1c0ae28980d6a06bf05322138705db38c05b21036bb17",
+      "status": "MATCH"
+    },
+    {
+      "path": "backend/apps/changes/ingestion_services.py",
+      "expected_sha256": "571579cb8eb11d7dbc950576e66d22ecbf8192953bf307b62370705435325413",
+      "actual_sha256": "571579cb8eb11d7dbc950576e66d22ecbf8192953bf307b62370705435325413",
+      "status": "MATCH"
+    },
+    {
+      "path": "backend/apps/alerts/services.py",
+      "expected_sha256": "6ee764a66cd7ee330110b05cd8023a3c72c274c3429ee91bca46ad9262fe4ac6",
+      "actual_sha256": "6ee764a66cd7ee330110b05cd8023a3c72c274c3429ee91bca46ad9262fe4ac6",
+      "status": "MATCH"
+    },
+    {
+      "path": "backend/apps/rbac/engine.py",
+      "expected_sha256": "e3d0b1809050923cacb9068036e72e2d0357f87226be1e6e79a246ec5c4ea83b",
+      "actual_sha256": "e3d0b1809050923cacb9068036e72e2d0357f87226be1e6e79a246ec5c4ea83b",
+      "status": "MATCH"
+    },
+    {
+      "path": "backend/apps/services/dependency_engine.py",
+      "expected_sha256": "c73454f24d94b41e7e0db31160a65a91243a89263de628c617973cc3bcd2bb3e",
+      "actual_sha256": "c73454f24d94b41e7e0db31160a65a91243a89263de628c617973cc3bcd2bb3e",
+      "status": "MATCH"
+    },
+    {
+      "path": "backend/apps/telemetry/services.py",
+      "expected_sha256": "1285e04fb2c365944a40502126bf08f2d1c083bd75d6e182d51976fadf9f6a16",
+      "actual_sha256": "a23f76ca354206a9afe50a010e64a08f66a6e0b2440d460d052e5d769f6dc5eb",
+      "status": "EXPECTED_L0_CHANGE"
+    },
+    {
+      "path": "backend/apps/telemetry/observability.py",
+      "expected_sha256": "ffaab3ea6cb6538400182277f156ce3ef49c687d178e6f64f0620576411eff29",
+      "actual_sha256": "ffaab3ea6cb6538400182277f156ce3ef49c687d178e6f64f0620576411eff29",
+      "status": "MATCH"
+    },
+    {
+      "path": "backend/apps/organizations/operations_overview.py",
+      "expected_sha256": "a883c6052fb071314e5a1accb53cd896ab59d50544200fd3c178dd888242c4a7",
+      "actual_sha256": "a883c6052fb071314e5a1accb53cd896ab59d50544200fd3c178dd888242c4a7",
+      "status": "MATCH"
+    },
+    {
+      "path": "backend/tests/test_rbac.py",
+      "expected_sha256": "19c95c9e2d7415c0535fc095844a5900df4e7361e703560cd2f0884226f1e671",
+      "actual_sha256": "19c95c9e2d7415c0535fc095844a5900df4e7361e703560cd2f0884226f1e671",
+      "status": "MATCH"
+    },
+    {
+      "path": "backend/tests/test_change_ingestion.py",
+      "expected_sha256": "94c8ed82bbf4eabdbb3b88f74532d706ffc6ae5bdd27dc5e282d7246693229dd",
+      "actual_sha256": "94c8ed82bbf4eabdbb3b88f74532d706ffc6ae5bdd27dc5e282d7246693229dd",
+      "status": "MATCH"
+    },
+    {
+      "path": "backend/tests/test_observability_phase46.py",
+      "expected_sha256": "993b81b9ebdb0b3110497fdf2c84aec0efc481b4b9f11fec2c926e3efb2824da",
+      "actual_sha256": "993b81b9ebdb0b3110497fdf2c84aec0efc481b4b9f11fec2c926e3efb2824da",
+      "status": "MATCH"
+    }
+  ],
+  "delta_vs_l0_handoff": {
+    "added_count": 4,
+    "modified_count": 12,
+    "added": [
+      "RELEASE_HANDOFF.md",
+      "src/data/ecommerceDossierData.ts",
+      "src/pages/public/BusinessDossierPage.tsx",
+      "src/tests/ecommercePhases.test.tsx"
+    ],
+    "modified": [
+      "README.md",
+      "backend/config/settings/base.py",
+      "backend/docs/DEPLOYMENT_AND_OPERATIONS.md",
+      "backend/tests/test_auth.py",
+      "src/app/router.tsx",
+      "src/components/common/EnvironmentGuards.tsx",
+      "src/context/AuthSessionContext.tsx",
+      "src/layouts/PublicLayout.tsx",
+      "src/pages/public/AuthPages.tsx",
+      "src/pages/public/LandingPage.tsx",
+      "src/pages/public/MarketingPages.tsx",
+      "src/tests/authAndWorkspaceIntegration.test.tsx"
+    ]
+  },
+  "legacy_root_files_deferred_cleanup": [
+    {
+      "path": "apiConfig.ts",
+      "active_counterpart": "src/services/authApiService.ts",
+      "classification": "obsolete_historical"
+    },
+    {
+      "path": "collaborationApiService.ts",
+      "active_counterpart": "src/services/collaborationApiService.ts",
+      "classification": "obsolete_historical"
+    },
+    {
+      "path": "incidentApiService.ts",
+      "active_counterpart": "src/services/incidentApiService.ts",
+      "classification": "obsolete_historical"
+    },
+    {
+      "path": "otelApiService.ts",
+      "active_counterpart": "src/services/otelApiService.ts",
+      "classification": "obsolete_historical"
+    },
+    {
+      "path": "base.py",
+      "active_counterpart": "backend/config/settings/base.py",
+      "classification": "obsolete_historical"
+    },
+    {
+      "path": "prod.py",
+      "active_counterpart": "backend/config/settings/prod.py",
+      "classification": "obsolete_historical"
+    },
+    {
+      "path": "prod.txt",
+      "active_counterpart": "backend/requirements/prod.txt",
+      "classification": "obsolete_historical"
+    }
+  ],
+  "exclusions": [
+    "node_modules/",
+    "dist/",
+    "__pycache__/",
+    "*.pyc",
+    "*.pyo",
+    ".env (excluding .env.example templates)",
+    "*.dump",
+    "*.zip",
+    "existing handoff manifest JSONs"
+  ],
+  "files": [
+    {
+      "path": ".env.example",
+      "size_bytes": 806,
+      "sha256": "be9054d54363b544b92afe7c36d6eebba3436afdc388174f5846071db65913a1",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": ".github/workflows/backend-postgres-ci.yml",
+      "size_bytes": 11089,
+      "sha256": "19d53da11a96263f9798cdc0c49d08c7eebb969a141c2f2d0ed593543a81e873",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": ".gitignore",
+      "size_bytes": 262,
+      "sha256": "63fb6917484ff64eb475e06c32678345f8443a492f90fe1da41fffdbd0087559",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "HANDOFF_README.md",
+      "size_bytes": 3408,
+      "sha256": "f5276f8c6b0c9bc2eca93b755a23bb427f25a45775f6c5d13355c6d77edfc392",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "README.md",
+      "size_bytes": 10327,
+      "sha256": "7eda5008d79c0870664b956406749b0865e996785115a2d252f8b5d56488fcf1",
+      "delta_vs_l0_handoff": "modified_since_l0"
+    },
+    {
+      "path": "RELEASE_HANDOFF.md",
+      "size_bytes": 7432,
+      "sha256": "0369f44f9875e26d93091c14402b2155e2768dd277532f92745f955d2b9ead10",
+      "delta_vs_l0_handoff": "added_since_l0"
+    },
+    {
+      "path": "apiConfig.ts",
+      "size_bytes": 685,
+      "sha256": "fd51478a1b491b3270e0345192a2446d6e02989d16cd6214c30bc9738b96d4de",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/.env.example",
+      "size_bytes": 3175,
+      "sha256": "5e8a6692531ebdb177c6b43803c833123bb55d368c1e8902baa531798b9fca27",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/.gitignore",
+      "size_bytes": 312,
+      "sha256": "8252e6949fef4ca1f1d94a2d36f2ace082e69b55a6ba4082007b29f6f910917a",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/.python-version",
+      "size_bytes": 5,
+      "sha256": "7b55f8e67b5623c4bef3fa691288da9437d79d3aba156de48d481db32ac7d16d",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/__init__.py",
+      "size_bytes": 55,
+      "sha256": "b60facca29ee439dab434b4a3510b53f35a8f71259d67d737f79b8708299a001",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/accounts/__init__.py",
+      "size_bytes": 61,
+      "sha256": "ba87c5160ce3a8bd1539f2c3b0a9fe8624a70419bfc766bb31d2dee3afa80e0d",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/accounts/admin.py",
+      "size_bytes": 4066,
+      "sha256": "582ad1bb9b49d0ddf43088e685bd42d5583a0627b081977db8b6e5df5e109eae",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/accounts/apps.py",
+      "size_bytes": 311,
+      "sha256": "e83ffdb58bb37e25f77fad5655f15d2f6ef0146dde25107a9a8165888c245681",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/accounts/authentication.py",
+      "size_bytes": 1704,
+      "sha256": "23682a4f3b061b054d73ef32df59b1135f7f80aa991bcca915e2acfed2ba6e28",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/accounts/backends.py",
+      "size_bytes": 1496,
+      "sha256": "f60ee8d18bab98f2957f684807e3f1056b1c5658885855991e75d7d49daa2ed9",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/accounts/managers.py",
+      "size_bytes": 2785,
+      "sha256": "d00b384b1f82778868cc3f95663358b9384ce2b4aa6441a92a17a02ccdc7fffb",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/accounts/migrations/0001_initial.py",
+      "size_bytes": 5777,
+      "sha256": "0e8a8b97dc1117690ea8389384b01f17b36d3cbe47fab45d3cd22c7f4163a132",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/accounts/migrations/__init__.py",
+      "size_bytes": 53,
+      "sha256": "0796b2610c63eadae3e71988135751193dd789b499c7331d3113a22415bf292e",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/accounts/models.py",
+      "size_bytes": 7429,
+      "sha256": "4d03d254ca9751099f5cccc21ccd2c9b735900323acbbc83f99a9458c3b23e53",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/accounts/permissions.py",
+      "size_bytes": 1660,
+      "sha256": "d441acd558f38eb1e23b1e222da6bb69c63c040ec97654b627d03745883b9f8c",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/accounts/serializers.py",
+      "size_bytes": 3410,
+      "sha256": "fa5f7b430def7917473675c3878cf1d6f6de3c56dcc7c9d855923bafb15f1c5f",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/accounts/services.py",
+      "size_bytes": 11059,
+      "sha256": "625a295787108f9583aeb37f7cba5b33e300e795f9b800c1e9d43544edfe5889",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/accounts/throttles.py",
+      "size_bytes": 1775,
+      "sha256": "c1e9a7fbee37d0f27b2bdbf74a7bf2bdea412a310a6068d711342f17e488965c",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/accounts/tokens.py",
+      "size_bytes": 6439,
+      "sha256": "9e0ab2747853e8282bc9f09f7f92b7067235fd92c90a3e23ef54e2c54b0856cb",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/accounts/urls.py",
+      "size_bytes": 1337,
+      "sha256": "ebda95ce4c29087254d1620ab4ab0764df4ef464e676c09d354c450eb5116abb",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/accounts/views.py",
+      "size_bytes": 16089,
+      "sha256": "762ebf93fec03286fdc07884aeb6db0f8a1da295490fd8072db590354137c3cb",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/alerts/__init__.py",
+      "size_bytes": 83,
+      "sha256": "117de3fb9611d11b23da966305fc168262a60ca73e1de50ade68863f32f5623a",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/alerts/admin.py",
+      "size_bytes": 3376,
+      "sha256": "cab6302d9a2f941a6f93d1544eeee96007f3f441c3fb43d40b3f9ebbf1f796c8",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/alerts/advanced_services.py",
+      "size_bytes": 74120,
+      "sha256": "52d080a185aba8d89dec8fbfdf8069251b887e63a367e3f6d4343d5cc6117168",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/alerts/apps.py",
+      "size_bytes": 240,
+      "sha256": "327aa2b097f3a3920347dc4b79641f0dd5696c5e429df772d58ceba630e0145e",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/alerts/migrations/0001_initial.py",
+      "size_bytes": 15257,
+      "sha256": "69f4485b3d95f47a240c4ab8d46687204fc7c75cd4bf0eb746f49da61ccff463",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/alerts/migrations/0002_slo_burn_rate_rule_type.py",
+      "size_bytes": 1548,
+      "sha256": "50292cd72113969662433e85cc94019c315c460310b798ed501794e6ac28e86e",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/alerts/migrations/0003_phase45_advanced_alerting.py",
+      "size_bytes": 16539,
+      "sha256": "50c8e5c099cf5d4f2aef17bcaa26fc610b0bf7f2cc1e53c09b8f147d8ad61701",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/alerts/migrations/__init__.py",
+      "size_bytes": 37,
+      "sha256": "f53686e775316e318d2cfb7194a421e6f71257ee4018621743abf3b967860b0b",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/alerts/models.py",
+      "size_bytes": 43887,
+      "sha256": "a9df48a94c81c16f7c20a2c9856300c6828a2ee12c2c0936cbb5f646ede029d2",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/alerts/serializers.py",
+      "size_bytes": 18232,
+      "sha256": "98f97a5d865ee70d736629a0b331df0970c421d02c379e78fe5b8b9ebadd6a17",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/alerts/services.py",
+      "size_bytes": 143845,
+      "sha256": "6ee764a66cd7ee330110b05cd8023a3c72c274c3429ee91bca46ad9262fe4ac6",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/alerts/tests/__init__.py",
+      "size_bytes": 36,
+      "sha256": "732ea4a03503ad3877bef0b4c48cfd6c037879580782624686c3ba8f6ee57dae",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/alerts/urls.py",
+      "size_bytes": 3219,
+      "sha256": "a24d2288900ed6d44f5717c6ce2ef86e32e92bbc38c1f46759d6326f2c6beede",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/alerts/validators.py",
+      "size_bytes": 35094,
+      "sha256": "3a386e9a61a17a4a6f1d159693b40d09f7cd41a0d8c1dd707a84f82da85cf21c",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/alerts/views.py",
+      "size_bytes": 30388,
+      "sha256": "3e5579db3ba569cfb84bd49fa5a332ff161a004bd6e63a01feaa202ae96afce8",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/analytics/__init__.py",
+      "size_bytes": 64,
+      "sha256": "cbbc9ea17df2204bea2d200a7e70393f112cb1833141bc2a217cd9b4dc083290",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/analytics/apps.py",
+      "size_bytes": 355,
+      "sha256": "64ed96e2ab3153f41383b91c4e2614f7113037a5479e15eb12c777020b992585",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/analytics/serializers.py",
+      "size_bytes": 2062,
+      "sha256": "1c291d21fec66c4752f30949159154e11b116a81f0a590df94971684f1a5ab26",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/analytics/services.py",
+      "size_bytes": 29002,
+      "sha256": "b97565e128bc75da571bec86f03f29d46d4ef2f560e5f6a4ab0f3c351592bccc",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/analytics/urls.py",
+      "size_bytes": 531,
+      "sha256": "efcace15f3c1c05c68d2cc523c25e87aec211baee2737c01878ffdb0ee81f9ac",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/analytics/views.py",
+      "size_bytes": 6264,
+      "sha256": "eae6ec8a8fbc171fc4a37eb737aa56025eef14859c804aec6b55c382b241d8b4",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/changes/__init__.py",
+      "size_bytes": 56,
+      "sha256": "63c6dae94bd7051d82bb678a3ab5b7c4c86443ce7510a30982c5c758371c1146",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/changes/admin.py",
+      "size_bytes": 1658,
+      "sha256": "a33ec074b0584ac78da64e7f795d88fe49d8a560c7be1b299bf7ead86fd67f5b",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/changes/apps.py",
+      "size_bytes": 312,
+      "sha256": "a1b083c040d527175e342bbc21fd01a3d99b8219048be000234b345b8c2c73c9",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/changes/engine.py",
+      "size_bytes": 56075,
+      "sha256": "ea5a9de31d6d4c7c8a38081c0d02da4bb4cbcb613fc08fce9bf411bd53570d90",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/changes/ingestion_core.py",
+      "size_bytes": 30731,
+      "sha256": "6bed06ab6a8c8e2d525c93a75b80cf5afc3b344814cd13b2f0d5ac72dbbc12c6",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/changes/ingestion_services.py",
+      "size_bytes": 45692,
+      "sha256": "571579cb8eb11d7dbc950576e66d22ecbf8192953bf307b62370705435325413",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/changes/migrations/0001_initial.py",
+      "size_bytes": 24388,
+      "sha256": "b65dce7400afae3dae1ab65665fa53dc3b4122e8d1e70c219001e7047793bc3d",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/changes/migrations/0002_phase4_8_change_ingestion.py",
+      "size_bytes": 9968,
+      "sha256": "8bd70641214f9691e48c7a84af0bb2c21f6eac51bd09fc65eb4a38aead697819",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/changes/migrations/__init__.py",
+      "size_bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/changes/models.py",
+      "size_bytes": 37693,
+      "sha256": "ab406f745a7b7899429b8ed8ca44678a1475c4a4479fd4c161be5e52d8fb5847",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/changes/scoring.py",
+      "size_bytes": 27154,
+      "sha256": "e494d54437f421ce18c7e719cd378c38b091200efedb22fd81dc19735287791d",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/changes/serializers.py",
+      "size_bytes": 24143,
+      "sha256": "4bf75b46e5244492921f93e8e217b36ac840454498975a96a51db4da15e0b572",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/changes/services.py",
+      "size_bytes": 56199,
+      "sha256": "150fa04378e13fd5e44cfc733eab68d8edf6790995d6fe4e92c7e2a86b9e8b42",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/changes/urls.py",
+      "size_bytes": 2229,
+      "sha256": "cb64c58b681457bf23ff88b7742a584c1573cda92a30761ce8751d5d361a9da6",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/changes/views.py",
+      "size_bytes": 30690,
+      "sha256": "e7a65afc879a76915f4afeddcd39ae9299e57a7e87be98421e3994f72bd2512c",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/changes/webhook_urls.py",
+      "size_bytes": 318,
+      "sha256": "00832cbd6daeb47ad29c5a4611959a58132a3d57910956bf0dad3ec07f913fb2",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/collaboration/__init__.py",
+      "size_bytes": 67,
+      "sha256": "b107faae91d145483a2839fe6a4302855accbe8f0c89970e7327497067e21aca",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/collaboration/admin.py",
+      "size_bytes": 2921,
+      "sha256": "5158f3d1c243a43b84118672cf4bb8142ce145d11050f708d7f37f4ee188576f",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/collaboration/apps.py",
+      "size_bytes": 304,
+      "sha256": "22641fb7ca62d73bf6ef842e80995c16f98fceb29de9cd341db03288f1bbef0d",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/collaboration/expert_urls.py",
+      "size_bytes": 2747,
+      "sha256": "9e39d0f1190f4608b9405dfd7383c20f3f5f1fab141dc51fdaff30abf07c8ed5",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/collaboration/knowledge_urls.py",
+      "size_bytes": 502,
+      "sha256": "142c4a330e9b07eae262aa4d2c1a0600d07ed96ce854501fea3b3b52dbe0e25a",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/collaboration/management/__init__.py",
+      "size_bytes": 49,
+      "sha256": "c3d5ce64ed51d79a330294b9c8b783d08c3d73829f6ae4fdabd61fafe5e5a4b5",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/collaboration/management/commands/__init__.py",
+      "size_bytes": 42,
+      "sha256": "129c70c78452d044783eb82e601d39fd20fa7a5f761c8f4c2e709db7dad31870",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/collaboration/management/commands/sweep_expired_access.py",
+      "size_bytes": 2010,
+      "sha256": "72df1c5230dc3f20debe5a8b08fea5e7ddc6d9d3f338ff239105e8376918f6ce",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/collaboration/matching.py",
+      "size_bytes": 26582,
+      "sha256": "e6cf10193795603fb492978b6dbbcd85428f6d135490799b3bb81e41e9735e01",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/collaboration/migrations/0001_initial.py",
+      "size_bytes": 21149,
+      "sha256": "33f52796c7187c7a367975248f528150ea946fdfecfe764f7d4e05664e04c7d6",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/collaboration/migrations/0002_alter_expertprofile_user.py",
+      "size_bytes": 628,
+      "sha256": "4012e25de491769ddd50a0735f64d1e1afd9d63ae9070298d078a09a3215c79c",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/collaboration/migrations/0003_marketplace_proposals.py",
+      "size_bytes": 5703,
+      "sha256": "2fcdba6c4ef4cc36165c4500af7bbced4b8a3009ec7f9033a8f6253064b6a52b",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/collaboration/migrations/0004_expert_matching_and_qualifications.py",
+      "size_bytes": 6140,
+      "sha256": "589367a86513f282ec95f3401929e758715881f808cc6b85d5ef898f16ce1204",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/collaboration/migrations/__init__.py",
+      "size_bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/collaboration/models.py",
+      "size_bytes": 52771,
+      "sha256": "8d45485f21debaf4f9b8f63a87225c0a1480bb352e16a2215cb0a0ebda6455b7",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/collaboration/org_urls.py",
+      "size_bytes": 4641,
+      "sha256": "4d6c62af92a19b8d6834804996d2b074d3fac54bab7dd0f3e100e1b968e68493",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/collaboration/sanitization.py",
+      "size_bytes": 8283,
+      "sha256": "cfd32959e3adaaab23051087ac3ad25b0d750a2fae58fd742b3844b17f627837",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/collaboration/serializers.py",
+      "size_bytes": 29344,
+      "sha256": "145829114322a25570c4078191e7969d4ea52a0d1ad756e5d39a0798983d5648",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/collaboration/services.py",
+      "size_bytes": 144866,
+      "sha256": "68cb50c47dab89b28682ae9e0eb1baff3d17e4bb9a9fcaa816d5d869a81b39ff",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/collaboration/views.py",
+      "size_bytes": 52317,
+      "sha256": "593272a21b9e6639d4a39e470fe0926c2b0e217b15c80125cd548d093c7c5369",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/core/__init__.py",
+      "size_bytes": 69,
+      "sha256": "fd0cf35e7bb9c252e5bd9440419ae8d97194b161656198c15109f78ef078e02d",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/core/apps.py",
+      "size_bytes": 284,
+      "sha256": "774c17b242002effb407fa909af10b2a7c824a41a7839e1a204c1cc8aa6625d9",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/core/exceptions.py",
+      "size_bytes": 2941,
+      "sha256": "a223c85ac2e598c75500b0522a7ede106d8b0aa141f114eb6be63abfe6ea82cb",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/core/middleware.py",
+      "size_bytes": 3397,
+      "sha256": "c2aff5c2cc12031b0e1e573dd23a5e18faef2d90f63259011721facefd9f158a",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/core/models.py",
+      "size_bytes": 462,
+      "sha256": "0c3cffa22f97f5e8239174d756bb7540afe7777218621579d3c0226e6f21859d",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/core/observability.py",
+      "size_bytes": 4722,
+      "sha256": "4ad1bae6bf2fd9d5dd914c2df8311361a5066c5933019c422d271447037b226a",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/core/pagination.py",
+      "size_bytes": 326,
+      "sha256": "58f3e93d1f8d9f9020724c3f3ccf6c0379ab0da95bcc8aec36dc4b2c2245eed6",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/core/urls.py",
+      "size_bytes": 197,
+      "sha256": "d72cdd81e9674ca124325e29c67d7bb252ed17218a431b20eeec71109ea46e41",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/core/views.py",
+      "size_bytes": 3193,
+      "sha256": "d87be6345e7cec4e85720351ba231cfe5f8c3152f443ddbbf4bed1f30a3dfd88",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/incidents/__init__.py",
+      "size_bytes": 48,
+      "sha256": "5765ab78721c7d97433f9688705aeb13f81e6e34314653b86c1cc65964db401f",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/incidents/admin.py",
+      "size_bytes": 4762,
+      "sha256": "50b1879d4bd6e9a5aa5d8def7aefa2a7c4c88d829cf4e112ea76652c5f51e65a",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/incidents/apps.py",
+      "size_bytes": 253,
+      "sha256": "7e448b1ce5857183323c0594dc1f9c240489d18feaa7471e1a61698f5a8797d8",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/incidents/correlation_engine.py",
+      "size_bytes": 74579,
+      "sha256": "2585bc51fe8c65e3f47b058ee29feda7018c3bfd39eff799ee344f13de8a7453",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/incidents/migrations/0001_initial.py",
+      "size_bytes": 13717,
+      "sha256": "3e1dcb37551b40901050f004930af72b451040e3a7b6dde7f3faa4ca259bec7d",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/incidents/migrations/0002_incident_correlation_and_rca.py",
+      "size_bytes": 24790,
+      "sha256": "0e0f8743ab64b2e2bfe4e3ac97c9002b62b1c42441a742284276439cb7301ca8",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/incidents/migrations/0003_phase4_3_incident_intelligence_and_reviews.py",
+      "size_bytes": 12730,
+      "sha256": "bf5ab146abc37632eed7a6bea80d076e5f42b4b3cfb83ea41cf7b9f94b02fc46",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/incidents/migrations/__init__.py",
+      "size_bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/incidents/models.py",
+      "size_bytes": 61670,
+      "sha256": "13c805798e9f9def1be95dd89d20b6877cf0c25ef62e11427be0aa8ac977d003",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/incidents/serializers.py",
+      "size_bytes": 15810,
+      "sha256": "b93188cbef93b16b39857348f10b06ec77713c3a4c28ded4ca40b60a30f20a95",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/incidents/services.py",
+      "size_bytes": 177955,
+      "sha256": "fca2dd6f1bf2423f763ca55537231ad80b1f213ea00db4a8212fcbacea31ff7c",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/incidents/urls.py",
+      "size_bytes": 4550,
+      "sha256": "4d12207dd84bfbd33d1968de49a1bef2cc91c1cc25bb10ecc9bf6b73e9736351",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/incidents/views.py",
+      "size_bytes": 36043,
+      "sha256": "c6d11be04208f880c80ed87ffe2e58a69fcd99223500c71187624a9e799a2a9f",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/integrations/__init__.py",
+      "size_bytes": 71,
+      "sha256": "6318bd4c1c7e8f645618a0ea206919ba172832976997bf4c62c00deb07b477ad",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/integrations/admin.py",
+      "size_bytes": 2760,
+      "sha256": "f417ca1645223181503444c01412e862e5c88b7fad4ba9e2ec1b127f26d62fdd",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/integrations/apps.py",
+      "size_bytes": 206,
+      "sha256": "a03adbe71c9b93cc021f60eecb102429782d0bef4900292d9ac89fa7c23a4f8b",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/integrations/migrations/0001_initial.py",
+      "size_bytes": 12100,
+      "sha256": "ae97d5bc9ad32e4a5833a29cfd05b9ee0e16ad5773056001e681e1e71fde98a6",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/integrations/migrations/0002_serviceintegration_archived.py",
+      "size_bytes": 1711,
+      "sha256": "bb1f140faee7400945ca99a8e86934039a31b465087830e8f5fda74daf1801c7",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/integrations/migrations/__init__.py",
+      "size_bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/integrations/models.py",
+      "size_bytes": 21982,
+      "sha256": "a60397d2b6e3d82970d760f6a48b7fb803afb0c4befefa748d51b7fae5033877",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/integrations/otlp.py",
+      "size_bytes": 57118,
+      "sha256": "db7671e5e975a3c232d0a4a33c86da1b3e91e336cca301921984c79c41e98eb9",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/integrations/otlp_urls.py",
+      "size_bytes": 637,
+      "sha256": "d8fe370a97684fcc038b5f69e669885956bbee69e3423e70a21b11bafcb2739a",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/integrations/serializers.py",
+      "size_bytes": 6820,
+      "sha256": "b0509cb9f358f44e9d2e6962ed4ccc571be1d35c0176644b76db6bbbea1c1ea1",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/integrations/services.py",
+      "size_bytes": 101973,
+      "sha256": "6ea4adffb62115bf19e120465d9257656fb05af4c5a7b17779b7745a9fa15c70",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/integrations/urls.py",
+      "size_bytes": 1787,
+      "sha256": "62fc13b06243e2d5bed15b254ec3b425d895f8f2b84313b74a054d7e5f3ffceb",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/integrations/validators.py",
+      "size_bytes": 3618,
+      "sha256": "b545ad870bf63dd81de1d0cbfbfa982fec8794a90482779985d8fd10093741ee",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/integrations/views.py",
+      "size_bytes": 25007,
+      "sha256": "f309a88f4848fe408a950e1e3874261245fe3aa571399271b45f15463fcb58ba",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/monitoring/__init__.py",
+      "size_bytes": 68,
+      "sha256": "c3a93b50010d0f6233560322ab6adedeedd8383141adc5cf66ad27ac558a442b",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/monitoring/admin.py",
+      "size_bytes": 1348,
+      "sha256": "4945e2edc0201f5ab37a10d1578e58d0c5660d1336b698f63bcf151eb743ac3a",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/monitoring/apps.py",
+      "size_bytes": 345,
+      "sha256": "1aa6b0397e184c656b5d9e05ecdaf0ef9f5b7eea4533797e1536766cb3b433f6",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/monitoring/migrations/0001_initial.py",
+      "size_bytes": 6013,
+      "sha256": "be24531badd2536c304a519b454c024723bcc784a1e99b6433d174298f20eca2",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/monitoring/migrations/__init__.py",
+      "size_bytes": 46,
+      "sha256": "acc8662cebd7d62c1bdbed61d381506aaa68f81dcaae384f7a6f6a023def40a5",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/monitoring/models.py",
+      "size_bytes": 16854,
+      "sha256": "f5ac59cba66501445f85816d6d57ec6e073ee27eda0abb35299164bc2d1f5858",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/monitoring/serializers.py",
+      "size_bytes": 4800,
+      "sha256": "b1e6530d87f3963d64455bc6dee9385de4d1b130dfc320a5f727c1cc306a6679",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/monitoring/services.py",
+      "size_bytes": 28795,
+      "sha256": "35b4b9a8a480371d67bb5fe1dba7735e7a81cc9075d10e8933c7c27f76a98f45",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/monitoring/tests/__init__.py",
+      "size_bytes": 40,
+      "sha256": "db5f09f5a28df74c9f0b8b21fa580c184ea070f8c71dd2deff5acdba8249c0be",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/monitoring/urls.py",
+      "size_bytes": 1704,
+      "sha256": "f26f9c04c736529be86a3d1c6355243b2ad58ca77c607993fcc6570b0cd387da",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/monitoring/views.py",
+      "size_bytes": 11147,
+      "sha256": "511a44b9a6f81023b2db0b53f5941ac6755a80bf1aee6942639f20e74b2fe152",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/organizations/__init__.py",
+      "size_bytes": 69,
+      "sha256": "2ff85d77c1a290a44206b6c12937210e631650e79a45abc4d92c496bb20b0a41",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/organizations/admin.py",
+      "size_bytes": 2212,
+      "sha256": "3ecee1400215a48965886aeb55e704a3f0ccd06985b562bc6bc733f050fd7491",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/organizations/apps.py",
+      "size_bytes": 336,
+      "sha256": "9e15c92591817ea5d3275d31cbc6262acc9f4d7b5369e3c5ecd4ce9b833d739c",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/organizations/migrations/0001_initial.py",
+      "size_bytes": 10783,
+      "sha256": "f8237cca14ad98c1b889517d517f10c91ae42ac37b0b2503ff569efeffcb9c4c",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/organizations/migrations/__init__.py",
+      "size_bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/organizations/models.py",
+      "size_bytes": 16199,
+      "sha256": "001dfc0b59182e1f3db06c769dab72171c716bee165b2d268948c7e7a91deeb5",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/organizations/operations_overview.py",
+      "size_bytes": 42617,
+      "sha256": "a883c6052fb071314e5a1accb53cd896ab59d50544200fd3c178dd888242c4a7",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/organizations/serializers.py",
+      "size_bytes": 20175,
+      "sha256": "86442ba0432db32a35c8a8f90f0ffa22085aa92c9a1e6fbff582b7c60c01117c",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/organizations/services.py",
+      "size_bytes": 15072,
+      "sha256": "b9c6edb6b7b01fcfee27ec05afb320afa7be1e7cc88cc00b8e3deaa30e5623cf",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/organizations/tenancy.py",
+      "size_bytes": 3261,
+      "sha256": "ce9cf329b74ae166c9c63c6c362fe7c71951e766447e85a95f88143abe5b4656",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/organizations/urls.py",
+      "size_bytes": 2426,
+      "sha256": "f1f172378c791819273a9d2701601bdc429eff8767508b8d98bd86437ea102b5",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/organizations/usage.py",
+      "size_bytes": 15979,
+      "sha256": "d2304624d1659467c17e3e067bfb291e7a8a11711dc43e29c888501c74c4f834",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/organizations/views.py",
+      "size_bytes": 21531,
+      "sha256": "6848a62d21d3e98fd1a27f486d8eb554bc6680c2443a86930dd9557f199d1bd2",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/platform_admin/__init__.py",
+      "size_bytes": 75,
+      "sha256": "24ea82110b2f078f10f1b07469839d0e1ec0f82e5af8754cb8918f4d5e689d1b",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/platform_admin/apps.py",
+      "size_bytes": 286,
+      "sha256": "170d14d923241762982c46d74e542207cd73ac7a6c56faf48f10fb6e13458b4e",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/platform_admin/migrations/0001_initial.py",
+      "size_bytes": 6256,
+      "sha256": "635583eb53c32867016ba91a2f2a7826c0a6dbd0a197aef8b2e5dafa0ed5192a",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/platform_admin/migrations/__init__.py",
+      "size_bytes": 41,
+      "sha256": "04569eb36fde4f3c5860cf88ff23d477f73adf92d0099fcacafbe191d24a81fa",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/platform_admin/models.py",
+      "size_bytes": 6509,
+      "sha256": "c2aeaf6cf44365cdc20fe5efbde2f2936e22dc565c45de88dac89fc2c48d9c33",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/platform_admin/org_urls.py",
+      "size_bytes": 918,
+      "sha256": "f9cb00edd46344f9e9fa86e0c3c0f0a21f442f69d82efd557e30a995c5bbc3bf",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/platform_admin/serializers.py",
+      "size_bytes": 10032,
+      "sha256": "dc3d173fd242ffbb20780849f9d67e40dc8546a89f3a39fe413691881ed6f8ba",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/platform_admin/services.py",
+      "size_bytes": 41634,
+      "sha256": "a300b032f39c43872a8a39ec40f0f64fca7717fefbfd01870ddeaa99bb629f76",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/platform_admin/urls.py",
+      "size_bytes": 2485,
+      "sha256": "d447b0d2c286042f0a4d9fa571a0ef732b71e8264a33ae9cb3e7dc1f79bc69ac",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/platform_admin/views.py",
+      "size_bytes": 22903,
+      "sha256": "346fccd803120566a165ea3f177ce8f95d2b92894b3adbca096e160db9933ac7",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/rbac/__init__.py",
+      "size_bytes": 72,
+      "sha256": "2f9ae47ce5679abc6fc8260eaa0d2dce635d05d7034575e0774c84896baffa54",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/rbac/admin.py",
+      "size_bytes": 4017,
+      "sha256": "81b2cad59acc3a264bcd840de7bf54a81b5590bba5a1454ee448b2ffd553a77a",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/rbac/apps.py",
+      "size_bytes": 294,
+      "sha256": "b5835e773a2d5a6290db0bdec7b172c34d52cc08feadef2bebe29076dc6ef4fc",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/rbac/catalog.py",
+      "size_bytes": 27632,
+      "sha256": "62cb3e5cd64f7db683c02ac103b738f87fe2445cd4a970cb710f3e182728841b",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/rbac/engine.py",
+      "size_bytes": 46261,
+      "sha256": "e3d0b1809050923cacb9068036e72e2d0357f87226be1e6e79a246ec5c4ea83b",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/rbac/management/__init__.py",
+      "size_bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/rbac/management/commands/__init__.py",
+      "size_bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/rbac/management/commands/sync_rbac_catalog.py",
+      "size_bytes": 801,
+      "sha256": "f097cf876e8a427fff86d310d43d3bc247cb74fe0c71aa089ac33cd9253adb10",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/rbac/migrations/0001_initial.py",
+      "size_bytes": 16425,
+      "sha256": "77b6eb11b0dd2ad39587057af20df4377efaa09c97720d9a0f6cc73941ea1da2",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/rbac/migrations/0002_alter_audit_log_nullable_org.py",
+      "size_bytes": 742,
+      "sha256": "e4da461ff2686a6e3c7f0fc5856c6ba4f4e48e7b3382b0c06ab9fe3c481dcdc0",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/rbac/migrations/__init__.py",
+      "size_bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/rbac/models.py",
+      "size_bytes": 27658,
+      "sha256": "7cc037a303bdd78fa73d560046dfc66ea7cb69b072afe45e87aaf94a51f0177e",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/rbac/resource_access.py",
+      "size_bytes": 9439,
+      "sha256": "7e1f383695e0e7a6be0dd36c515a25c439ce315ed46e8dc6481990224fd04cf9",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/rbac/resource_grant_services.py",
+      "size_bytes": 55246,
+      "sha256": "02a0f3f0f112479f11e74dba37d0b7636bcd32f707fcee9ea301f36505f37cbf",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/rbac/serializers.py",
+      "size_bytes": 9845,
+      "sha256": "edac367a7ae76f1d4ea8d274b8f08f6c3ff8d7bc339f935277e960fbe7ad30ed",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/rbac/services.py",
+      "size_bytes": 36043,
+      "sha256": "8f832a855d6e28cf5739f47de51777c0f24615dbe9c0c01f8fb259c43c882cd2",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/rbac/urls.py",
+      "size_bytes": 4490,
+      "sha256": "d63f5bbc56447e937067600fc18725d95d31a23553d594480b8d446ad2c68ad3",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/rbac/views.py",
+      "size_bytes": 46107,
+      "sha256": "f4394d5697b7a88e22937c355748f4f1602aa46d57264f720a81b2cc33d429d2",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/services/__init__.py",
+      "size_bytes": 84,
+      "sha256": "eb0c89d3a9ea83beb7909835c0cb8e6a678bfc7a80819282c3719fec212bc8f8",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/services/admin.py",
+      "size_bytes": 2030,
+      "sha256": "1d00aa3c35a8400dd24bf6912dc6823e06ae6b51fce4e1603663d0a0c96fbd4b",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/services/apps.py",
+      "size_bytes": 326,
+      "sha256": "3cf487f4372f91f481fa182a1cdd63d4a2ac163264fc130ca4e3c04781e426e3",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/services/dependency_engine.py",
+      "size_bytes": 41797,
+      "sha256": "c73454f24d94b41e7e0db31160a65a91243a89263de628c617973cc3bcd2bb3e",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/services/migrations/0001_initial.py",
+      "size_bytes": 6592,
+      "sha256": "a9d69991c4ac43ae443ed72bd4560e3bfb16a2e9fdb1a49dea6ef680c4a22299",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/services/migrations/0002_service_dependency_mapping_and_history.py",
+      "size_bytes": 10652,
+      "sha256": "73c32703bde4ec4937cff52bdbd6792ccf7fcafa11f3c880dc875e9a45d73836",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/services/migrations/__init__.py",
+      "size_bytes": 92,
+      "sha256": "bd8146c6ecd32baf772092cc7de2c3b47f606637e07b1afe106688608032dc56",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/services/models.py",
+      "size_bytes": 23903,
+      "sha256": "22d3cd0570e65f8b5d6a4d2dedd671fdc1b8346d51d3a29d173467324b251f3a",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/services/serializers.py",
+      "size_bytes": 10277,
+      "sha256": "18fb40b11fd42134633b51bdc5c67ef515f88f5af9d6cd999a03f5da52aecb00",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/services/services.py",
+      "size_bytes": 71899,
+      "sha256": "1c2d0eae0bc4addc4a0c279a885534ff493063546721f31406aca361652e29db",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/services/tests/__init__.py",
+      "size_bytes": 39,
+      "sha256": "56aa66b75c6444d868ac215fc8f88ce5f8e91b068ce98ace85655c6288b49c93",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/services/tests/test_services.py",
+      "size_bytes": 44738,
+      "sha256": "38b8b165b48c50f7980492f3cb17ae08a0d6440bdd83aca72c0c9b11ad2c7848",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/services/urls.py",
+      "size_bytes": 2761,
+      "sha256": "e4dd8031191e53b94951fad4105ecec02b32f9607a1fdeaf9c6f86e8f38f631a",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/services/views.py",
+      "size_bytes": 26261,
+      "sha256": "49b6c22f852d20d90ff5e48f6ae070f3f843256135ef3b09c59eab54f3df200d",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/slos/__init__.py",
+      "size_bytes": 86,
+      "sha256": "569c5839e50d9abe359fea919a772565d3839726e8adbde8dd5fea2bce104114",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/slos/admin.py",
+      "size_bytes": 1355,
+      "sha256": "045021055c6d53f72ec14f18498f24912624337af8d9bf7d415c6b30a7ec8be0",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/slos/apps.py",
+      "size_bytes": 349,
+      "sha256": "be20db611af5168fe09cfe2ea555d6127d8082f9771a3ef27572073a361172d0",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/slos/engine.py",
+      "size_bytes": 38385,
+      "sha256": "32436f7446a7f6e72867853b5f1962b19a79031b76d877a12f62c831dda129de",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/slos/intelligence.py",
+      "size_bytes": 64137,
+      "sha256": "154fbe819b41addd735ab19351be900786b03e3e3e83c96633b969b4a4ccd5ba",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/slos/migrations/0001_initial.py",
+      "size_bytes": 15887,
+      "sha256": "610c50d21558904b12fffeae7c9b0c561982f38958125d9e77346211d196e389",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/slos/migrations/0002_alter_servicelevelobjective_evaluation_config.py",
+      "size_bytes": 410,
+      "sha256": "aef4a0bd98a93e2eebff14a2f9e4d8d8bdb2d47575d752759bf0a32a64b0c1b2",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/slos/migrations/__init__.py",
+      "size_bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/slos/models.py",
+      "size_bytes": 16705,
+      "sha256": "dc15313cd8522be6bcc9259a78412b7dd45d6f8988a0388b767b41117d8c41bd",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/slos/serializers.py",
+      "size_bytes": 6115,
+      "sha256": "73f20a59be404d44b81bedcf9934e3db74e97ef7bdac562b486c47de18213e5d",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/slos/services.py",
+      "size_bytes": 68060,
+      "sha256": "f527fab4fa8e6e2b185115be0d0d436086cbcd1992b379d2bb37b4b85049393c",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/slos/urls.py",
+      "size_bytes": 1159,
+      "sha256": "725cc6bfd42a4ed3a3ba5137dde808e824fc96c2da373f7dcc4652edb7a479fc",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/slos/validators.py",
+      "size_bytes": 10779,
+      "sha256": "0b83975315c40c4f36e94f399357bc1b7bf04e343e95116c21f4cb9a0b89d8ac",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/slos/views.py",
+      "size_bytes": 15203,
+      "sha256": "ecd4d16d82d1a08394a36ef0b461280f734da2ea150ac3d2e10167800943140a",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/telemetry/__init__.py",
+      "size_bytes": 64,
+      "sha256": "5dfcc6ebca32c1c1e9ec64f6cf5f1802de838f0a85d76783a498b4523637f9c8",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/telemetry/admin.py",
+      "size_bytes": 3961,
+      "sha256": "6a996ebc3c46342e655c04a5313373f15bc8a5ea7ea053d85ca9f37e38f30cfd",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/telemetry/apps.py",
+      "size_bytes": 252,
+      "sha256": "860404efa4a0be63df4125c9b37c3fe6a02c1d7a5ea066b23036b7a7c305b992",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/telemetry/live_logs.py",
+      "size_bytes": 21639,
+      "sha256": "42fdfb3e282c063d7f70e30aa4087692a40244ff32f506a597a5f623a96cf5fa",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/telemetry/migrations/0001_initial.py",
+      "size_bytes": 18107,
+      "sha256": "3de00d25e42fc0741d675aae8b8e47972ef287c3549fef1ad40eaaf4ffc4a8c9",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/telemetry/migrations/0002_tracespan.py",
+      "size_bytes": 8168,
+      "sha256": "8fbc124d07c60f15832a0b96e60203e7e517968f4a9c84e45330076875dc93da",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/telemetry/migrations/0003_logevent_live_logs_indexes.py",
+      "size_bytes": 956,
+      "sha256": "3d8c0749f24edae474db5e3e43f68c29a968066ba7421b1ba317f257578c8111",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/telemetry/migrations/__init__.py",
+      "size_bytes": 40,
+      "sha256": "cb82cb0a8ea9bf5e3d88f72488810a772c6f24d2118ace3f2770b31e9c6804b7",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/telemetry/models.py",
+      "size_bytes": 50114,
+      "sha256": "886fe436904a16c441850e96866510bf6138cfdd32c5f4723bdae546a3d995d7",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/telemetry/observability.py",
+      "size_bytes": 116417,
+      "sha256": "ffaab3ea6cb6538400182277f156ce3ef49c687d178e6f64f0620576411eff29",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/telemetry/serializers.py",
+      "size_bytes": 5232,
+      "sha256": "ebdb413780ab9678998ec356d94c32dbc8c614731a001f9c8587f968198fe6e6",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/telemetry/services.py",
+      "size_bytes": 67220,
+      "sha256": "a23f76ca354206a9afe50a010e64a08f66a6e0b2440d460d052e5d769f6dc5eb",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/telemetry/tests/__init__.py",
+      "size_bytes": 39,
+      "sha256": "1495dc2990a8f7d16eaa1109f824b837dcceae4a2c8c3fc76d51aa127ebf08f0",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/telemetry/urls.py",
+      "size_bytes": 2943,
+      "sha256": "1393f696dd8099f1e33fba8f59499abf25d1a2056072acbab13c5e3ac0f8b665",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/telemetry/views.py",
+      "size_bytes": 36567,
+      "sha256": "cca79db1f2f556eccab0de6dbda147afcd212d5264d21cc7fde55a340d407263",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/apps/telemetry/webhook_urls.py",
+      "size_bytes": 326,
+      "sha256": "fc09b463d301ef730f2fb0c99bffdca6566dbd3bf949447192a970da8be6fe26",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/config/__init__.py",
+      "size_bytes": 54,
+      "sha256": "e5c4504a26d0f497c7d04e373f06d5dd28e0e0d34a3a1c044f5aa8edad90cabb",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/config/asgi.py",
+      "size_bytes": 233,
+      "sha256": "820e2c626fa0594af86873c4e3731880bc7bcfcb1bce11c63b70af36543872e2",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/config/settings/__init__.py",
+      "size_bytes": 64,
+      "sha256": "ca9f1133100ad580d040831955758a437c76fe85c16296f945f8df6a90dc73c7",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/config/settings/base.py",
+      "size_bytes": 13714,
+      "sha256": "2187d960745ad1c51a00ce3550d067b11e4bf793ccaf9b5734ef92d807b7e430",
+      "delta_vs_l0_handoff": "modified_since_l0"
+    },
+    {
+      "path": "backend/config/settings/dev.py",
+      "size_bytes": 970,
+      "sha256": "74279574d761fc5eed2733c0e88ad082a254fa65f951b62b6c541b7a7280913d",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/config/settings/prod.py",
+      "size_bytes": 4058,
+      "sha256": "b6a9b03c6ce831aafc9dbf8b2d8c4e1231fc240f69a7729135693fb51faa4ba4",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/config/settings/test.py",
+      "size_bytes": 1430,
+      "sha256": "044fca05615d5fa3091d3bc914b86c8b5e8cf8110faf3e12928c95c9587e17c9",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/config/urls.py",
+      "size_bytes": 1428,
+      "sha256": "2f982c3d241d9ddc3f7637ab632c2e01a7fdc00ee98ab8c6eac5b6cee9a21dd5",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/config/wsgi.py",
+      "size_bytes": 233,
+      "sha256": "bc42e76822a905d5d86d14b010597f2a4f52b78fa28e0f4d53919cedfd2fd7a6",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/docs/ALERT_ENGINE_ARCHITECTURE.md",
+      "size_bytes": 4034,
+      "sha256": "84a0a10811db2253067c647e16a9f5e31acee630b465f1017aa952d04415eb65",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/docs/AUTH_API_CONTRACT.md",
+      "size_bytes": 4815,
+      "sha256": "abaf105ef3ac73a7c7c2085b3e4a10f39d538b8acd83da41d3e1620dee0c4f58",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/docs/CHANGE_IMPACT_ANALYSIS.md",
+      "size_bytes": 43592,
+      "sha256": "98480f3428f48e0f890a83ed905f7693d6a620e8d0ff81886144f160fe459787",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/docs/DEPLOYMENT_AND_OPERATIONS.md",
+      "size_bytes": 8158,
+      "sha256": "16b23cd3907d66587bba7b64c5ac7f9b73621793ae3fcf9d806c8084aadc1c59",
+      "delta_vs_l0_handoff": "modified_since_l0"
+    },
+    {
+      "path": "backend/docs/MONITORING_MODULE_ARCHITECTURE.md",
+      "size_bytes": 7514,
+      "sha256": "3a0b4a38fae97554c40c6892d91914549ed0348b84bbdf8d999ebe60869b1b94",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/docs/PLATFORM_ARCHITECTURE.md",
+      "size_bytes": 15092,
+      "sha256": "842572dc83ee7fb8dabe93a3c762ba190db106fb670c42d9383df0192f4208fb",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/docs/RBAC_ARCHITECTURE.md",
+      "size_bytes": 14170,
+      "sha256": "4b836274a04eebbb5657bfec1fb281c5830432c8d5d440aacfa1cd4f473b26ed",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/docs/SERVICE_REGISTRY_ARCHITECTURE.md",
+      "size_bytes": 7979,
+      "sha256": "342ff86acf924c6f81536b8ea9020fcc3d259329ae9e095fa28c4f35975c41a2",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/docs/TELEMETRY_INGESTION_ARCHITECTURE.md",
+      "size_bytes": 6610,
+      "sha256": "51cdf4d78fdd518ddfeab7e100c90829c9a4b38b193c992e459668bb512c75c3",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/docs/WORKFLOWS_AND_RBAC_GUIDE.md",
+      "size_bytes": 8763,
+      "sha256": "fd938793d409392fb66d2e7406563720acd91b6c891db3852a57377be320603e",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/manage.py",
+      "size_bytes": 746,
+      "sha256": "d0f8bf61b88b6d85836379b975f8a5ba7792e87a8c47b50b80e56b7c05e4485d",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/pyproject.toml",
+      "size_bytes": 1158,
+      "sha256": "e38c1f8dafa9f5bc1df073b5471985c66b71a06a98e354ff554f8a6429a71497",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/requirements/base.txt",
+      "size_bytes": 315,
+      "sha256": "b0b3e570e648c04d33e736ca8c8ea4c7679b2f7384dcda622913c9c8ceceee2e",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/requirements/dev.txt",
+      "size_bytes": 70,
+      "sha256": "6e8d3e47a28be043eb7d4937331214b480d9a891b66119c9d7c53157bb678772",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/requirements/prod.txt",
+      "size_bytes": 34,
+      "sha256": "51d2635c10ccccb0a3885d74e13a08ec1ad11ff894729a636fafc3ddc6660697",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/requirements.txt",
+      "size_bytes": 25,
+      "sha256": "121c73e1a69ee0dcf2759d336fdf33f138adff3449286ae6b66ebd93abc813d8",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/scripts/check_ci_database_target.py",
+      "size_bytes": 5204,
+      "sha256": "8166da9bd326babfcf807913b6089da29c7e2ebb6314b8d541d73846000a9978",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/scripts/verify_postgres_schema.py",
+      "size_bytes": 14165,
+      "sha256": "b3422cfdda90a20ac950d5a14a33b17529bea1f80198570560de44a62c4b7c9d",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/__init__.py",
+      "size_bytes": 36,
+      "sha256": "41b665d2c2914f8eff2e1e5cfa300fa33db63a1581c61c4613bf6fb836dbdd20",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_alerts.py",
+      "size_bytes": 40208,
+      "sha256": "b7e1a7d53d51e21169b7aaafd217394c47b030244ea883683d50f8b34a5195f1",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_alerts_phase45.py",
+      "size_bytes": 57730,
+      "sha256": "48456e359c098997199bac59a238716bd1a9fc96e2b467701aaf92a1ff83b761",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_analytics.py",
+      "size_bytes": 15307,
+      "sha256": "501b4950aaf14b5b4dd1751969f089e907bd93540705d795ccbfbe33dbbe98ad",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_auth.py",
+      "size_bytes": 31059,
+      "sha256": "9b67c4cd7bce42f9aae32bc76aeca5097d7236b69242c1dfa1de34a697f91109",
+      "delta_vs_l0_handoff": "modified_since_l0"
+    },
+    {
+      "path": "backend/tests/test_change_ingestion.py",
+      "size_bytes": 50805,
+      "sha256": "94c8ed82bbf4eabdbb3b88f74532d706ffc6ae5bdd27dc5e282d7246693229dd",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_changes.py",
+      "size_bytes": 58088,
+      "sha256": "e2447ebbaee578c8b9f3cc96353a426504c4d7bd2d27ccc6fa376ba2d3b63ddf",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_collaboration.py",
+      "size_bytes": 61844,
+      "sha256": "e025d5da7925fbc3dd4aa892b1d250f161c03065ecc25679af4ef0c0fe00054b",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_collaboration_proposals.py",
+      "size_bytes": 17082,
+      "sha256": "0112f1e87996fdf38e7d7ff6d2e16f11df1f0c1cffcbebd161333f1fd0809893",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_dependencies.py",
+      "size_bytes": 23597,
+      "sha256": "26fb9df6476d9d2a4a06e537654ce30111b0ccc25820654334c33790ea850eee",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_e2e_operational_workflow.py",
+      "size_bytes": 45482,
+      "sha256": "d95d083efe9342ecbb5550342d9311b8fbaf07868340b34d6ebc282ea0f5164e",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_expert_matching_and_e2e_collaboration.py",
+      "size_bytes": 42650,
+      "sha256": "33eb36525ae3c07a7b698fc059326fd4516654e8912b76ae18fe2cbae744ffc0",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_foundation.py",
+      "size_bytes": 9527,
+      "sha256": "06fc1375c17989617dceb1badabfe89dc1ae85313983fad602f63b59fdb2b9ef",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_incident_correlation_rca.py",
+      "size_bytes": 36411,
+      "sha256": "be1a9bd012527b7602a7781bbba6613437de0a9f727ac59bbf3539986faacd36",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_incidents.py",
+      "size_bytes": 64265,
+      "sha256": "79fed7cecb894e4688fa15224d43bbaad681c9965af256d90f26e71dff3384db",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_live_logs_l0.py",
+      "size_bytes": 21015,
+      "sha256": "349b015bc617cb77d19cf8d12519c0259e3334db6674e2272e5f8cd59bab621b",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_monitoring_modules.py",
+      "size_bytes": 42081,
+      "sha256": "cf88b0aa2c502b2c8c3fbc7f9b55efc0e94ad1a5d048ad934c23612b2a02d817",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_observability_phase46.py",
+      "size_bytes": 61972,
+      "sha256": "993b81b9ebdb0b3110497fdf2c84aec0efc481b4b9f11fec2c926e3efb2824da",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_opentelemetry_integrations.py",
+      "size_bytes": 65353,
+      "sha256": "2d1e3dfb59b46c6f2689a69c71d3421b42159fa42711c5ba4e33c0f71e06c1ee",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_organizations.py",
+      "size_bytes": 62298,
+      "sha256": "b62affa80202dae7f1e1c0ae28980d6a06bf05322138705db38c05b21036bb17",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_phase4_e2e_and_production_readiness.py",
+      "size_bytes": 32165,
+      "sha256": "af0bb41250f53003ed9dacf88bf2e059bfbfafdc0632942ef9b36544a3e7af68",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_platform_governance.py",
+      "size_bytes": 20317,
+      "sha256": "4db192beda4a5817993ad41c848d10d2c66c2cc7f33ac6a4234a5ae81fb704ae",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_postgres_concurrency_and_constraints.py",
+      "size_bytes": 41951,
+      "sha256": "fab0790923a3e9eab19a20dd29e4b07dfbb14aa53c6ba237ca5dc4a7e4168e57",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_rbac.py",
+      "size_bytes": 42996,
+      "sha256": "19c95c9e2d7415c0535fc095844a5900df4e7361e703560cd2f0884226f1e671",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_resource_grants.py",
+      "size_bytes": 92391,
+      "sha256": "b69d432a86f14cae10569f61b3169509fcdccce17ad3ef5addd1f6f0f5f93a3e",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_slos.py",
+      "size_bytes": 76187,
+      "sha256": "639a328b5a85941c17c127424c0acafedea9fcc1c45327dad220bc4775ed73dd",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/tests/test_telemetry.py",
+      "size_bytes": 44347,
+      "sha256": "1675314d4726661c043f9b7e6d3061ac0c04e59f508d26eb0746fa44e4a714d9",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "backend/vercel.json",
+      "size_bytes": 82,
+      "sha256": "c17f89376a6b73a041d7c7a6d55971fe32e20cf1db7e4e88a615392dab9b1800",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "base.py",
+      "size_bytes": 12714,
+      "sha256": "388de69bd04fab0d229da2f666bec86cd287c91ba0400c0be9ac9695a8949119",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "bun.lock",
+      "size_bytes": 85069,
+      "sha256": "c1450161ff69461171ef880dadba936ede9eb5420d550d9621443a6985411fce",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "collaborationApiService.ts",
+      "size_bytes": 25231,
+      "sha256": "20f505a10fc41f6436776cad45c87d4af5231ec7a06540aef2aeb592fb9a06d8",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "incidentApiService.ts",
+      "size_bytes": 19144,
+      "sha256": "e1d5af7d287072aaaf3f16415294d3cf974e3b4c3ba70c47bca55b26f7945c39",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "index.html",
+      "size_bytes": 1390,
+      "sha256": "f10eab506f8c3087ccf999f1e445f8de383ea2d5229a43f8851adc11cb86e48e",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "metadata.json",
+      "size_bytes": 320,
+      "sha256": "5e93b8b36ed044117831c8722afb3e5d329e01fa01c40dbea31dd4a93e401ac5",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "otelApiService.ts",
+      "size_bytes": 14771,
+      "sha256": "d9cd27be39a9ba61fb494b8d1b080690b33b23dfcb50b69545ec2276cf7106b4",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "package.json",
+      "size_bytes": 1173,
+      "sha256": "1c48998d80c03b9c877318ccdfb8c8881878e2a6f06de795586eb3e101b73293",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "prod.py",
+      "size_bytes": 3376,
+      "sha256": "a24532497d7e87cb42ac6cc5dfbe88112543eda5581b344d182d1d70a6a1261f",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "prod.txt",
+      "size_bytes": 50,
+      "sha256": "7adfbe995eff024929bdd30be017a964b442f4f1fbdb0fe958ed8412e44e46bf",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "pyproject.toml",
+      "size_bytes": 1158,
+      "sha256": "e38c1f8dafa9f5bc1df073b5471985c66b71a06a98e354ff554f8a6429a71497",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/App.tsx",
+      "size_bytes": 595,
+      "sha256": "9f4250e087ea273d06cf0324736ee65ead89bc38cad9c9d3790ee873d0d63ef4",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/app/router.tsx",
+      "size_bytes": 19984,
+      "sha256": "bb55f1f0478914ac716c587e2e7301fd517c8103fedf73f1e4804c9f0190ef01",
+      "delta_vs_l0_handoff": "modified_since_l0"
+    },
+    {
+      "path": "src/components/admin/LivePlatformGovernancePanels.tsx",
+      "size_bytes": 67073,
+      "sha256": "a064cbe704ccd5432f4bc8ef6ebd4d54cb26597b3c29392f252ba1a6e58f0003",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/alerts/AlertDetailModal.tsx",
+      "size_bytes": 9686,
+      "sha256": "b8275e85055a76f7cbcc11c1bbda01625cc365f507b9e4399b1153791d1d7334",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/alerts/AlertSuppressionsPanel.tsx",
+      "size_bytes": 19079,
+      "sha256": "aa2944197591439cad1678df4ccfb5eda3a74cd6d764600a1ae3fffeaf8f7998",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/analytics/LiveOrgAnalyticsDashboard.tsx",
+      "size_bytes": 33039,
+      "sha256": "aed0f402b111bff53bc6a1e65676acd6706405100f849393e875e2cb17cddbf3",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/changes/ChangeDependencyGraph.tsx",
+      "size_bytes": 11071,
+      "sha256": "edbd9821817b5514305006fc694f0607822b8ff82829b47c22be963b3c7eb620",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/changes/ChangeFormModal.tsx",
+      "size_bytes": 27291,
+      "sha256": "9d20d45ab70b5f8cd406f23ba9867069ed19619c0b858ecd896f563d44352fde",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/changes/ChangeImpactPanel.tsx",
+      "size_bytes": 31255,
+      "sha256": "e5403719e04accee35ebf6fa358a1334ce287c3ac3f9ee38201c48214252cb9c",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/changes/LiveIncidentRelatedChangesPanel.tsx",
+      "size_bytes": 31800,
+      "sha256": "48bbafce0b97941995d3348c8a3115a9d8860bbb9ed9fd62d1e2bc13c4b8da60",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/changes/LiveOrgChangesConsole.tsx",
+      "size_bytes": 66853,
+      "sha256": "9e9fc8419314874df8034407bffaaee2668cc930a65fad040628d4205b148182",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/changes/PostIncidentReviewChangesSection.tsx",
+      "size_bytes": 33345,
+      "sha256": "793288c35bf6ddc7b5fbb996aab06284335988e79b44a169e61ac1b0e2a6b4c5",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/collaboration/BackendAuthPanel.tsx",
+      "size_bytes": 7051,
+      "sha256": "a1372cc0125c39fe4eb1e8a0e39f7d45036ded6a432ed9b084a8b2ebf53ef04f",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/collaboration/LiveExpertWorkspacePanel.tsx",
+      "size_bytes": 49997,
+      "sha256": "0a652653444da932b36c063a4192d76f30a11ed52156d31850ef4a1c159d2ef0",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/collaboration/LiveIncidentCollaborationTab.tsx",
+      "size_bytes": 79607,
+      "sha256": "107baa4ce1b69b24d2f29be996bc3da9debcc04b82b37971c9ce0a1ef4a7faa7",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/collaboration/LiveOrgCollaborationWorkspace.tsx",
+      "size_bytes": 6453,
+      "sha256": "53989e024f834ef86dde08e1c4853f6a30bd46ba3f7d0e08c2756c5c36e61f74",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/collaboration/LiveOrgKnowledgeWorkspace.tsx",
+      "size_bytes": 16899,
+      "sha256": "4b16d28fcbeec74acef0fc9bd6ad1f37da502d23c0dd20274dbc97d7b564929e",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/common/ContextualHelpDrawer.tsx",
+      "size_bytes": 6853,
+      "sha256": "84cc4511294e241a8b7a1e15bc0a061be7de9d40bc1613a64b348b288baf85c6",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/common/DocumentationDetailView.tsx",
+      "size_bytes": 13554,
+      "sha256": "18642f9328692a40080512132d8140e6d5ed4a183ec145eaa553e3208f27e51f",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/common/DocumentationModal.tsx",
+      "size_bytes": 15743,
+      "sha256": "adf69ce91c8b1035dd595ab22849ed58adb0335eadfeb6885c31efe906476012",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/common/EnvironmentGuards.tsx",
+      "size_bytes": 10216,
+      "sha256": "901ca1087507ac7839b562a33fc94d67b595a4edefcbb3c2ec6a116647f9a749",
+      "delta_vs_l0_handoff": "modified_since_l0"
+    },
+    {
+      "path": "src/components/common/Interactive3DTopology.tsx",
+      "size_bytes": 12280,
+      "sha256": "02a77166d7f32a79d3c73a16b3eadd3565b237fbfe232602cf7d96af5c127085",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/common/LiveBackendControls.tsx",
+      "size_bytes": 7608,
+      "sha256": "7d06ff85964b873fddc687c8939d965a893eb80bd0a8a1b3969c69a7d322f2b1",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/common/LiveLogStreamBackdrop.tsx",
+      "size_bytes": 5202,
+      "sha256": "924d8bebaaaf3107722dfd264c5008ac622fc10d3fb09fd6debd2c9ca9b0360c",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/common/LogBridgeLogo.tsx",
+      "size_bytes": 3489,
+      "sha256": "c106181e1f9eb34018c1032c046bc314bcbb50777db9ef550965a458fc454bed",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/common/Signature3DLogAnimation.tsx",
+      "size_bytes": 19004,
+      "sha256": "d3f4c9442d17387cb0ad162cc80c8060202aca79421aafea361b31b96df87179",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/common/TechnicalLogBackdrop.tsx",
+      "size_bytes": 2745,
+      "sha256": "c0cdd525f309e2b005324a715b34bccf806e8b24945424dac16f2331481dfe15",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/common/ThemeLangControls.tsx",
+      "size_bytes": 1628,
+      "sha256": "775c52fd208eb1a0f8e21efa023cae1f9b58bc4283f7fc6c668964657d546db6",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/dependencies/LiveOrgDependenciesPanel.tsx",
+      "size_bytes": 86021,
+      "sha256": "766ad553b7ecf7d28a435d05df90505471bbaff4917368e0c5194a3f9fe05748",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/explanation/ArchitectureDiagram.tsx",
+      "size_bytes": 17249,
+      "sha256": "b45d3ee6604e490974174110523989b0f43d7f6bf0c33ec81863f0432fe5c647",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/explanation/ConceptualArchitectureDiagram.tsx",
+      "size_bytes": 34172,
+      "sha256": "4f75007b85d964df8e9436b965a2ba40225be9e2e422cb61593de46e0a14b179",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/explanation/EightQuestions.tsx",
+      "size_bytes": 11328,
+      "sha256": "3e374cd1ed1c529e8ec00c96eda7228705ef025b877fce4987cfdf614818039b",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/explanation/HeroPipelineAnimation.tsx",
+      "size_bytes": 19217,
+      "sha256": "0bcae3e846f3898cb6fc973dd37b315a799d24444780112b2b3156cb5c56a68c",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/explanation/IdeaClassification.tsx",
+      "size_bytes": 15285,
+      "sha256": "a0f01b7aa04210c7a55a6bc1afe756c3f4ccd2ffd8fcf307a0b1fe2dcceefa8a",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/explanation/ProblemDiscovery.tsx",
+      "size_bytes": 18582,
+      "sha256": "1a818032e7fc6a93e3040d7780417b2955dac613d9a8b4d000b3799ff273a37d",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/explanation/ProcessBoundaries.tsx",
+      "size_bytes": 19476,
+      "sha256": "cb99e2fe5f3f153a21a8fbc7152f8f3540497ab9077dc9ef86f1632f092b6578",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/explanation/ProjectIntroduction.tsx",
+      "size_bytes": 17118,
+      "sha256": "6d3f01dd55fb0b4d341db6b71c9f3fa129cccfcbcf5be69d591176700b7744b0",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/explanation/WorkflowVisualization.tsx",
+      "size_bytes": 11656,
+      "sha256": "516a9bf4ec8da2e5996a02c08ac07d8ae3a00a2c69326c459f941a8dcff11135",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/governance/LiveOrgAuditLogsPanel.tsx",
+      "size_bytes": 26087,
+      "sha256": "5e9d152f316830e3263b9b74405bf008e2ae3cab98e128195be9c205d6a878bb",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/governance/LiveOrgGovernancePanels.tsx",
+      "size_bytes": 50402,
+      "sha256": "be285294c847d64ec21fb7f6aeccbd34fada2d305e3d8d5ffe9adedba6d82573",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/incidents/LiveIncidentCorrelationPanel.tsx",
+      "size_bytes": 36935,
+      "sha256": "a1f298a887c608d0b0a48ee5833531709cd8ab8de0905279d9e970d0b83569a9",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/incidents/LiveIncidentDetailView.tsx",
+      "size_bytes": 98330,
+      "sha256": "535ebf4766974385115a7cea547dcd6719b2510c204c543cdb4e5e30c55b9f22",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/incidents/LiveIncidentPostmortemTab.tsx",
+      "size_bytes": 32563,
+      "sha256": "6471d26bb3bd48cd202c6e1b8e48408c50d9e1db09df035cf34e88957530279a",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/incidents/LiveIncidentsConsole.tsx",
+      "size_bytes": 51412,
+      "sha256": "1b5d5be642b53e1ce3aeff5cba60aeec5c59e756d3767242e61e2b521062e36f",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/integrations/OtelIntegrationPanel.tsx",
+      "size_bytes": 64386,
+      "sha256": "41e20290935215ebf14ed847e4a3a0dc7c677d08839ada35ea1d7267118a2565",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/integrations/OtelTelemetryExplorer.tsx",
+      "size_bytes": 21197,
+      "sha256": "ce3c93e52d00b958de2528db94c2af172c66fe41fb4915fde34152309001ec9b",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/observability/LiveOrgObservabilityConsole.tsx",
+      "size_bytes": 103795,
+      "sha256": "008ee2cc4380e1b7f4e07269fbc9660c3446457b26d144419752447ef47c6270",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/operations/LiveOrgAlertsPanel.tsx",
+      "size_bytes": 39442,
+      "sha256": "0eee5704ec8c081d70e27a869ef063f0cb372cafeaeff10d0db25991b095b678",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/operations/LiveOrgLogsPanel.tsx",
+      "size_bytes": 21331,
+      "sha256": "838c95ddf2fb1c467dfbb87da98bfd8362c0e9019d67355460426fc9af1d1329",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/operations/LiveOrgPoliciesPanel.tsx",
+      "size_bytes": 41637,
+      "sha256": "dc437b769d19ed8e493decdb0d2cb84887efea2fcd8140540328c652a1710557",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/operations/LiveOrgServicesPanel.tsx",
+      "size_bytes": 22033,
+      "sha256": "67fd4d475737c8e9e482dcadb996aecf21b654fd8f17b525f5e791d017d02ddd",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/operations/LiveUnifiedOperationsDashboard.tsx",
+      "size_bytes": 45096,
+      "sha256": "ea5fb2c4cf968d8da542db814d1725fd1245c4c6c95c0f8c1912b8a1a67c3136",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/operations/TelemetryStreamStatusBar.tsx",
+      "size_bytes": 6241,
+      "sha256": "07f5a02d9cce90d731ef92c4a18db155c620f53bb505c85a6188d1fd8f9f0656",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/slos/LiveOrgSlosPanel.tsx",
+      "size_bytes": 90687,
+      "sha256": "93873be2d7127e38e2a3f7da712118aa77c11d9c733721a2047bef65bab9e252",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/slos/SloIntelligenceSection.tsx",
+      "size_bytes": 27128,
+      "sha256": "5dc2d84cc84ce8bdd15a897b64029cf5e761b5b1c4cdc209d829c333844eeb40",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/ui/ConfirmDialog.tsx",
+      "size_bytes": 1891,
+      "sha256": "5544d65322635ea52db749e4273dfac21a3407a6d5939c465f4e297b2740f6d8",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/ui/DataTable.tsx",
+      "size_bytes": 2027,
+      "sha256": "dddc43e5b06be084c847d0d3f586514f357be244552385cd01f9dab7685345a2",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/ui/DemoNotice.tsx",
+      "size_bytes": 673,
+      "sha256": "35f13c3a0f927a519db74b9dfd53c1591a65a4bd96d28091cb8804142b4c712f",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/ui/EmptyState.tsx",
+      "size_bytes": 1071,
+      "sha256": "0c990812541b8ecfdb83fc6519536e9d664c8be083551a29ba08ded84d9ada9a",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/ui/FilterBar.tsx",
+      "size_bytes": 1397,
+      "sha256": "e43f36dc61036abebbcd3b849d210840bd019813d60fceb4016720b08307ada0",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/ui/Modal.tsx",
+      "size_bytes": 2158,
+      "sha256": "ec17500636145cf7b53d42c9c19478f77deaa241cb217bb1794f37508a454bef",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/ui/PageHeader.tsx",
+      "size_bytes": 2137,
+      "sha256": "4488a3a2cc1976970b631a94d2f96b42f6a5c412f121f562cbbd2011836c814b",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/ui/StatusBadge.tsx",
+      "size_bytes": 2397,
+      "sha256": "e8956cfcdee1b6d883e461224175fc94daa891ebb0212e5ee0d0aa6b835e5186",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/ui/StepWizard.tsx",
+      "size_bytes": 2118,
+      "sha256": "99c5eecb60d7af6297a5d0e159e9b4d780b57a736db6e36fc89a514a408bf6e5",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/components/ui/TimelineView.tsx",
+      "size_bytes": 1659,
+      "sha256": "b661719b328e8a9151e87b059851d5d372afcbcbc413efc75f150f7164e8903e",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/context/AppContext.tsx",
+      "size_bytes": 713,
+      "sha256": "b2048a9b7bb3a4473c5613f11e09c7799227a04775e7de2e6cfc84dc4c042e7b",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/context/AuthSessionContext.tsx",
+      "size_bytes": 17177,
+      "sha256": "1cf024413091cff20e632cee78e249fd688375fac250279a83652ea80e119139",
+      "delta_vs_l0_handoff": "modified_since_l0"
+    },
+    {
+      "path": "src/context/PlatformStoreContext.tsx",
+      "size_bytes": 58147,
+      "sha256": "501264af6a4ac27aa199f21bdf53caa6ca30d73771cf6a021ed0a37ae6e77698",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/context/UiPreferencesContext.tsx",
+      "size_bytes": 4832,
+      "sha256": "626f0df02829200828ed172b40c2ce6ebb8559484c7abcdef762ec530743b0d1",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/data/bridgeLogDocumentationData.ts",
+      "size_bytes": 116623,
+      "sha256": "238e38d0757beb3f01f5d9f5040a12142150fcac46ad037ea905bf293d54ca3e",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/data/detailedDocsData.ts",
+      "size_bytes": 75980,
+      "sha256": "b37b71941ba4c7ad23a3db88be90d85ab686a5d01e23cf864be1976f356997ce",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/data/ecommerceDossierData.ts",
+      "size_bytes": 103889,
+      "sha256": "1b3d2f8c4c7ed8778e3ae45269dc35d4f91c479dacc19af3e53c01dcd3269d05",
+      "delta_vs_l0_handoff": "added_since_l0"
+    },
+    {
+      "path": "src/data/logBridgeDocsData.ts",
+      "size_bytes": 95710,
+      "sha256": "b00f5718693506ab4f9b24f1506f7efeef2d4bb40ae27af634922df58a44a6f2",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/data/pageHelpData.ts",
+      "size_bytes": 38728,
+      "sha256": "1de887346e7726176db462610668a3e3ebf04f0680ff628c25bb286b2c84ad11",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/data/phase1Data.ts",
+      "size_bytes": 60062,
+      "sha256": "b6d51d447f9720e88eace8cec44c1eb2fa7da9bcdbb4631af61a21c01974af7e",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/demo/changeImpactDemoData.ts",
+      "size_bytes": 23408,
+      "sha256": "ffea302af4bc482d4d9ef87aeca02a857071ebc2f30a1655c1b4e6935de64194",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/demo/modulesMeta.ts",
+      "size_bytes": 6008,
+      "sha256": "bde64f3282ebd33e8d002b66bf3ed0ff36503f2ab63306d5430f1facab5378e7",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/demo/seedData.ts",
+      "size_bytes": 75624,
+      "sha256": "e0635fa39f1d9c465419d004d5f574c921bb10a3f80150a928168b0a48c269e8",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/hooks/useAdaptiveLogTail.ts",
+      "size_bytes": 17548,
+      "sha256": "bf1bed558a6a5dcc0a00d606c096c4b9ada9e207a3a1f4de36bdfc5e89e0ca0c",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/hooks/useResolvedWorkspace.ts",
+      "size_bytes": 3125,
+      "sha256": "0d2c2d7b77705825be0114a7e1ef83bfe42f86cea1e0a7264c3cf54cd4cf4b7e",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/index.css",
+      "size_bytes": 2804,
+      "sha256": "29721983710c6df7a8df6d6ebea6567729f398b1587f7d2c2855990b594890f3",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/layouts/ExpertLayout.tsx",
+      "size_bytes": 13226,
+      "sha256": "1a050705fd681c53777c8ee9bc6ea2b4d3580c7a86efb57842ce41145b3a19e0",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/layouts/OrganizationLayout.tsx",
+      "size_bytes": 24202,
+      "sha256": "2e077ea6118c40b2ad0262338285f1f977a623e9de3a0a5677c1f2ddde258bab",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/layouts/PlatformAdminLayout.tsx",
+      "size_bytes": 9846,
+      "sha256": "478032fd63f571abaf769b209ef426d3f024cf6682158332c1a64d693c2f6eef",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/layouts/PublicLayout.tsx",
+      "size_bytes": 14490,
+      "sha256": "a1022057ed3b5bdda7a933b8be466d25be95c176f94d37dae1ac8f75050fa69c",
+      "delta_vs_l0_handoff": "modified_since_l0"
+    },
+    {
+      "path": "src/main.tsx",
+      "size_bytes": 159,
+      "sha256": "30d02ee59cb6576973dea4368093b2dcae692a40668f288fdbc66a114873fcd3",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/pages/admin/AdminGovernancePages.tsx",
+      "size_bytes": 29559,
+      "sha256": "4550c1c7a19ad81f1708ce80778f2100529b6eaeb6c6f680a773c1fe05499648",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/pages/admin/AdminOperationsPages.tsx",
+      "size_bytes": 21637,
+      "sha256": "30cadd6baa0b4ee5a5a4e2d339fc7d13692e0d6ced880689e76973ecbac34a6e",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/pages/expert/ExpertCasesAndCollaborationPages.tsx",
+      "size_bytes": 68422,
+      "sha256": "5598e698d50778cd446bd232e60395701704a63c37001a7b71efd99e65ef89b9",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/pages/expert/ExpertOverviewAndProfilePages.tsx",
+      "size_bytes": 42076,
+      "sha256": "954d4a4bc738ae35d8cd4c6ca7a9bcb43587cf8876f3771f110ca79ef2c3d3cd",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/pages/organization/OrgChangesPage.tsx",
+      "size_bytes": 10257,
+      "sha256": "104d89ca3c61a06c283a36146a71248a59fb766e12f83a5a809b13d52048656d",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/pages/organization/OrgDependenciesPage.tsx",
+      "size_bytes": 8489,
+      "sha256": "f8b0fec0d69aa00301b71259b07c0cd7c169bb176ba69778ac8aa1d94f2233db",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/pages/organization/OrgIncidentAndPolicyPages.tsx",
+      "size_bytes": 70539,
+      "sha256": "5a6574d6fe777b5fbe9005631272f8eb367b180f3222feffde864da2022a732c",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/pages/organization/OrgKnowledgeAndGovernancePages.tsx",
+      "size_bytes": 64036,
+      "sha256": "bf5941f21bb960d5ff05287859c2bc55be2413ff565455441b7646c4cf81f328",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/pages/organization/OrgMonitoringPages.tsx",
+      "size_bytes": 72183,
+      "sha256": "81cc454909fb0b36b1c74bb60388009e635660900344f2cc10dbd9411b89689b",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/pages/organization/OrgObservabilityPage.tsx",
+      "size_bytes": 6256,
+      "sha256": "aaaf116bbdfd398e7fc5f8a5ace48f33973ee126203943f20e82e0e914730ceb",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/pages/organization/OrgOverviewAndOnboardingPages.tsx",
+      "size_bytes": 77375,
+      "sha256": "f2286a61274b63469fd87bbf71232d4f82a7112ade632dbcedc1178b1a7f47b8",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/pages/organization/OrgPrivacyAndExpertPages.tsx",
+      "size_bytes": 61479,
+      "sha256": "f7b003292a691751ce98a48271ed081f4622c2ee89795e62d3d3fa6f9602b7f8",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/pages/organization/OrgSlosPage.tsx",
+      "size_bytes": 6132,
+      "sha256": "032904d90594ee219baa5d58c60e429afa32d6d2832896831ca03160e9ac3f73",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/pages/public/AuthPages.tsx",
+      "size_bytes": 59449,
+      "sha256": "028232f16e98476ffef93173bf9a6734dd647daabe4e359d13c3e8159b9391cd",
+      "delta_vs_l0_handoff": "modified_since_l0"
+    },
+    {
+      "path": "src/pages/public/BusinessDossierPage.tsx",
+      "size_bytes": 75906,
+      "sha256": "d705efcc27e3bba20b6792ee0fd33e2f4a0afbb41d267dc4ce0efb3de7211af7",
+      "delta_vs_l0_handoff": "added_since_l0"
+    },
+    {
+      "path": "src/pages/public/LandingPage.tsx",
+      "size_bytes": 18200,
+      "sha256": "65a67eacf8decc62019609dbfa66e88bc0db868dc7574c5cf7385d9f22369b3a",
+      "delta_vs_l0_handoff": "modified_since_l0"
+    },
+    {
+      "path": "src/pages/public/MarketingPages.tsx",
+      "size_bytes": 17428,
+      "sha256": "550eda1845414b1acb67bff3c6480b603626ea0aa6f7306e703893190e313db0",
+      "delta_vs_l0_handoff": "modified_since_l0"
+    },
+    {
+      "path": "src/pages/public/PublicDocsPage.tsx",
+      "size_bytes": 6501,
+      "sha256": "bbefb8072ae63feb8dffec6d05101d77abe4310011a8e61329259c0cd61ea009",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/services/analyticsApiService.ts",
+      "size_bytes": 6024,
+      "sha256": "67dcdb17454cd16e081a2ebc245237bd52fda5624a514562eef620f7d8da9b1c",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/services/authApiService.ts",
+      "size_bytes": 11632,
+      "sha256": "39808a2c11cea6b9ceab1c885a22d77ec66d70b4f893136ca6fda97949f7f056",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/services/changeImpactApiService.ts",
+      "size_bytes": 32683,
+      "sha256": "f604d89f0c995e954baa22f7e4d20eab5c7e9e29a67e0316fdb81f8306c62f37",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/services/collaborationApiService.ts",
+      "size_bytes": 33616,
+      "sha256": "61e7e49a245d0dac3912a40fc70bcf57d927d5b7962ae5c38294c55de44ce1e2",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/services/dependencyApiService.ts",
+      "size_bytes": 14806,
+      "sha256": "e9edb77ed5f1fe7f725e14d088b4098df294e4c0fd1ee5740687cbbdfebc1a91",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/services/expertService.ts",
+      "size_bytes": 3916,
+      "sha256": "38b8f867724d12bd13041baa0e1490928616de5ef5773e4448ffb65461ec35fe",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/services/governanceApiService.ts",
+      "size_bytes": 19389,
+      "sha256": "9bf5349ae061409533203b1af8d5327751765e3cb8cde47971fe3c42fdf11192",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/services/incidentApiService.ts",
+      "size_bytes": 34614,
+      "sha256": "024cf40bf23fcb5667f554e4e997fc5ea043f8a929b4741db9a4cb9976fb67db",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/services/observabilityApiService.ts",
+      "size_bytes": 16970,
+      "sha256": "d76e5d5873220afad547143bcf26af6619d70603d8acee1b2563dd42b3a687dd",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/services/operationsApiService.ts",
+      "size_bytes": 24362,
+      "sha256": "0fe8279e1b5bd7dacb18e20b43fdde833616669dc226bedfdb3e046b0aa5f07f",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/services/operationsOverviewApiService.ts",
+      "size_bytes": 6958,
+      "sha256": "5186f770063bea4d31f3c5babfeb5535fd2c3eb4ef4ba985ea0c02cd54447e59",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/services/otelApiService.ts",
+      "size_bytes": 18783,
+      "sha256": "d26f44a595991328c57e4299884d38503bf3687be4545a5c7c3b68079ab239a0",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/services/platformApiService.ts",
+      "size_bytes": 14490,
+      "sha256": "c3b7e004d7ee7565ca17c2ab2c26013b6c403ead16decfcd41ed1ca9cde3ff5f",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/services/policyService.ts",
+      "size_bytes": 10170,
+      "sha256": "591deb958e12df60c7bf3e8076afe9085036be2026d29aa42c9ba9340cadfe22",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/services/rbacService.ts",
+      "size_bytes": 5453,
+      "sha256": "c2a5c0ee4600324bb602f251c3699b39b21b4fc50e1f54bcc5a089c13136dc21",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/services/sanitizationService.ts",
+      "size_bytes": 7462,
+      "sha256": "fa415e939fbc7fc47db55ab0a99b457d3060e3f9a6e7ddee86cc1b7d0b843dc6",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/services/sloApiService.ts",
+      "size_bytes": 17415,
+      "sha256": "0ba5e04bede247711c5c9ea527a7714dccb2b8f0a2545096580982178cc2abf4",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/services/storageService.ts",
+      "size_bytes": 1282,
+      "sha256": "5c5eb162e9570eae993ef6e286ac1b667a5b9338ae450fb9977f6656a75c420a",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/analyticsIntegration.test.tsx",
+      "size_bytes": 11643,
+      "sha256": "634b0ca2c14aa45cbc1b81a679e890036e30a475b516faedde682a452c01e6a2",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/authAndWorkspaceIntegration.test.tsx",
+      "size_bytes": 26017,
+      "sha256": "680006056c82f88ab0e32d8b54bfe5ddf08be4283241b09c05ad289a17a54488",
+      "delta_vs_l0_handoff": "modified_since_l0"
+    },
+    {
+      "path": "src/tests/changeImpactAnalysis.test.tsx",
+      "size_bytes": 28337,
+      "sha256": "2547b7eb35ee7641584dad70c060d88dbff915d176310da9d1af3b61cb8a7ac6",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/changeIngestion.test.tsx",
+      "size_bytes": 9573,
+      "sha256": "25f64878439e8dcb16ca6c518eb424c58ec4dbdc51dfd47e767389f004c3fe7f",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/collaborationIntegration.test.tsx",
+      "size_bytes": 24819,
+      "sha256": "007cf512da224a65cb207759c7b9385cba33567c7291a0abb127b0e969f46129",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/correlationRcaIntegration.test.tsx",
+      "size_bytes": 19114,
+      "sha256": "d6357c29d4fa4adf66c241635e4076dcedcfa287e5eed940534c8ac1f2149e15",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/dependencyIntegration.test.tsx",
+      "size_bytes": 14304,
+      "sha256": "8cf6c2a23649c3e50862a1f05c5f47b141650fcceed14b26b030ef5e354b89b8",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/ecommercePhases.test.tsx",
+      "size_bytes": 14208,
+      "sha256": "b26d28985d7df1d2d141ea444ce45873f71219775d434760663c8468cd6624d3",
+      "delta_vs_l0_handoff": "added_since_l0"
+    },
+    {
+      "path": "src/tests/incidentIntegration.test.tsx",
+      "size_bytes": 30797,
+      "sha256": "2b9da179b22465e8c7d3299a7f9db7052f45d3e840d6322af99803bb2ed31efc",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/landingRedesign.test.tsx",
+      "size_bytes": 7733,
+      "sha256": "8defbdc35db64f6addd6c2bb49931af3dbf37e4a778c1879c0f1b4691e0dabff",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/liveLogsL0.test.tsx",
+      "size_bytes": 17285,
+      "sha256": "ead2f3f7a44c9bb36f785a1215d8fecc6e81acad95390111c2f3ef025a018488",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/otelIntegration.test.tsx",
+      "size_bytes": 29561,
+      "sha256": "fe19ad114d9b2ebdfa2a096578a4079c34832205dbb4cf6cd8ebc17528139b41",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/phase2Integration.test.tsx",
+      "size_bytes": 6004,
+      "sha256": "d9e5bd0ce7da67718e8b270b8b9c09cf66f7b32e97d2e127c02207fa9e6881df",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/phase2OperationsLive.test.tsx",
+      "size_bytes": 21761,
+      "sha256": "d12f34d3c2ec8c04ae21a9257d5f37a305348e10c61b380a0ae0ba1b0959bcf7",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/phase3MarketplaceAndPlatform.test.tsx",
+      "size_bytes": 27756,
+      "sha256": "148a764da01ea3f750f46024360829a9b9d1fdc31bec11d6dd1bb166615505b3",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/phase3MatchingAndE2ECollaboration.test.tsx",
+      "size_bytes": 19507,
+      "sha256": "4377d2efd0e59e3084aeb655de7f65e37a2a53cc0a61a19aa4a0403c2bcb1d2e",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/phase45Alerts.test.tsx",
+      "size_bytes": 16676,
+      "sha256": "b24f83fda407f627dcade717ad8bc6d6150eaf210bd6c6c71670ddce2d529a72",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/phase46ObservabilityConsole.test.tsx",
+      "size_bytes": 25732,
+      "sha256": "a6d17cf6afa1f1430ec70075d77078c4ee17c976e4b29b86dd26cc49071cc4ba",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/phase4CompletionAndReopen.test.tsx",
+      "size_bytes": 24363,
+      "sha256": "cf325ae2d57ca4ff0d6b1540ce2350eddefc9bdbb0ff4f5550dc5c6607c69c5b",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/phase4IncidentIntelligence.test.tsx",
+      "size_bytes": 29643,
+      "sha256": "3ae5107bf41403385b29b73b9e009720aec3f4787a22afad56bc30c6f27eada0",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/phase4Observability.test.tsx",
+      "size_bytes": 6368,
+      "sha256": "517874f1186575a20399dcaa8e4f9f292ffcec1b7ccc30283dd5927f7decba03",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/phase4OrgAuditLogs.test.tsx",
+      "size_bytes": 11529,
+      "sha256": "da240ef955ad4a47577a59c35eb86d487d02469905d1aa321091b4c166237970",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/phase4OrgUsageGovernance.test.tsx",
+      "size_bytes": 8068,
+      "sha256": "6f39fc127271d91b5470a159975f94a9e25bf91e23ae785af744b3901499b8ee",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/phase4UnifiedOperationsDashboard.test.tsx",
+      "size_bytes": 16286,
+      "sha256": "dba71b9cd759ea4e388a2c738c08ee1ff5e02c79e0dac748584530de8b859659",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/relatedChangesIntegration.test.tsx",
+      "size_bytes": 31073,
+      "sha256": "5a2f21f4d97541e9f45a2bc7e06f775d25a1c81137bbd22acc611e051c8a48c0",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/runTests.ts",
+      "size_bytes": 6648,
+      "sha256": "7e92d48ca4fd5d8b8e6f45f45f05eb4b0187a9469dc6db094d308c31eea44c75",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/tests/sloIntegration.test.tsx",
+      "size_bytes": 32606,
+      "sha256": "90c92b431cb5681f08c5822305e12b3adc58ba5f6dba0b0705bba0f8744ab007",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "src/types/index.ts",
+      "size_bytes": 18920,
+      "sha256": "8a49da314dcd7d8fd81edf46174876f2226d39a22d8bf1b816502d6e68d10661",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "tsconfig.json",
+      "size_bytes": 561,
+      "sha256": "cbc914147cc208c35cb5f6d405f0f0bc3c1c76ae76bf45bbc4f588b924492d2a",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "vercel.json",
+      "size_bytes": 96,
+      "sha256": "0ecff71cc2ad5da02ba9cdae5333431044f59c4b7f9376e50356e856fec2e20a",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    },
+    {
+      "path": "vite.config.ts",
+      "size_bytes": 986,
+      "sha256": "93aaf13cab044f205d63caa1373fd3c014875bf99f4da416d775d3823fec884b",
+      "delta_vs_l0_handoff": "unchanged_since_l0"
+    }
+  ]
+}
