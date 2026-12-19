@@ -8,6 +8,11 @@
   - `ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS`, `CSRF_TRUSTED_ORIGINS` (`CORS_EXPOSE_HEADERS` exposes `Retry-After`, `X-Correlation-ID`, and `X-Response-Time-Ms` for cross-origin SPA clients)
   - `FRONTEND_APP_URL`, `AUTH_REFRESH_COOKIE_SECURE=True`, `CSRF_COOKIE_SECURE=True`
   - `AUTH_REFRESH_COOKIE_SAMESITE` (`"Lax"` for custom subdomains; `"None"` only when frontend/API are on distinct registrable domains).
+- **Vercel & Decoupled SPA Checklist**:
+  - Set Vercel **Root Directory** to `backend` for the Django project (`backend/vercel.json` specifies `"framework": "django"`, `backend/config/wsgi.py` exposes `app = application`).
+  - Ensure **all** required env vars (`DJANGO_SECRET_KEY`, `DATABASE_URL` or `POSTGRES_*`, `REDIS_URL` using `redis://` or `rediss://`, `ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS`, `CSRF_TRUSTED_ORIGINS`) are present in both Production and Preview scopes, because `config/settings/prod.py` fails closed at import time (including during build/`collectstatic`).
+  - For the separate React SPA Vercel project (whose root `vercel.json` rewrites `/(.*)` to `/index.html`), set `VITE_API_BASE_URL` **at build time** to the deployed backend origin (no trailing slash); leaving it empty causes `/api/*` requests to return `index.html`.
+  - Prefer subdomains of the same registrable domain (e.g., `app.example.com` and `api.example.com`) with `SameSite=Lax`, since browsers may block cross-site refresh cookies between separate `*.vercel.app` origins (Public Suffix List).
 
 ---
 

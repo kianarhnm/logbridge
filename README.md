@@ -60,7 +60,9 @@ The platform supports 10 canonical roles persisted safely across browser refresh
 | `expert` | Technical Specialist | Sandboxed to the Expert Marketplace; views **only** sanitized, approved cases |
 | `platform_admin` | Platform Administrator | Global platform governance and system-wide monitoring metrics |
 
-> **Security Notice**: In this frontend MVP/prototype, RBAC and tenant isolation are enforced client-side via validated contexts. In production, these boundaries must be verified server-side on every API gateway call and database query.
+> **Security Notice**: LogBridge supports two strictly separated modes:
+> - **Live Backend Mode** (`backend/`): Authentication (`JWT` access token in memory + `HttpOnly` refresh cookie + CSRF protection), organization membership, RBAC permissions, resource grants, and tenant isolation are enforced server-side in Django/DRF against PostgreSQL 16 (see `backend/apps/`). **Note**: Database-level PostgreSQL Row-Level Security (RLS) is **not** currently implemented; tenant isolation is enforced in the backend service/queryset layer alongside scoped unique constraints and composite checks.
+> - **Demo Sandbox Mode**: Uses browser `localStorage` (`logbridge_v3_*`) with client-side context validation solely for interactive demonstrations and offline previews. Screens displaying simulated/local records show an explicit `DemoNotice` banner.
 
 ---
 
@@ -127,23 +129,19 @@ The Django/DRF backend lives under `backend/` (Python `>=3.11`, CI pinned to `3.
 ## 8. Implementation Status & Production Requirements
 
 ### Implemented vs. Simulated Features:
-- **Implemented (Real)**:
-  - Client-side deterministic policy evaluation engine.
-  - Multi-pattern heuristic sensitive data sanitization engine.
-  - 4-factor explainable expert ranking calculation.
-  - Multi-tenant client-side state partitioning.
-  - Bilingual localization (Persian/English) with RTL/LTR layout transitions.
-  - Semantic theme engine (Light and Charcoal Dark modes).
-  - 3D WebGL log stream animation using Three.js.
-  - **Change Impact Analysis** (`backend/apps/changes`, `/org/:orgSlug/changes`): deterministic, non-causal baseline vs. post-change impact analysis with RBAC-scoped snapshot redaction and strict Live/Demo separation. See [`backend/docs/CHANGE_IMPACT_ANALYSIS.md`](backend/docs/CHANGE_IMPACT_ANALYSIS.md) (live PostgreSQL 16 / pytest / Ruff backend execution remains pending a provisioned backend environment).
-- **Simulated (Demo)**:
-  - Telemetry streaming (simulated continuous log and metric generation).
-  - External notifications (Slack, PagerDuty, Webhooks - displayed with simulated delivery status).
-  - Financial transactions and contract signing (represented via milestone escrow models).
+- **Implemented — Live Backend & Full-Stack (`backend/` + `src/`)**:
+  - 15 Django/DRF modular-monolith apps targeting PostgreSQL 16 (`accounts`, `organizations`, `rbac`, `services`, `monitoring`, `telemetry`, `integrations`, `alerts`, `incidents`, `collaboration`, `analytics`, `slos`, `changes`, `platform_admin`, `core`).
+  - JWT authentication with `HttpOnly` refresh-cookie rotation, CSRF protection, email verification/password reset token flows, server-side RBAC, organization memberships, resource grants, and audit logging.
+  - **Live Logs & Real-Time Telemetry Foundation (L0)** (`backend/apps/telemetry`, `/org/:orgSlug/logs`), **Alerts & Suppression** (`backend/apps/alerts`), **Incidents & Correlation/RCA** (`backend/apps/incidents`), **SLOs** (`backend/apps/slos`), **Dependencies** (`backend/apps/services`), **Change Impact Analysis & HMAC Webhooks** (`backend/apps/changes`), **OTLP Ingestion** (`backend/apps/integrations`), **Analytics** (`backend/apps/analytics`), **Expert Collaboration & Marketplace** (`backend/apps/collaboration`), and **Platform Admin Observability/Governance** (`backend/apps/platform_admin`).
+  - Bilingual localization (Persian/English) with RTL/LTR layout transitions, Light/Dark semantic theme engine, and Three.js WebGL hero visualization.
+  - Deterministic client-side policy preview, multi-pattern heuristic sanitization engine, and 4-factor expert matching score calculator.
+  - University of Yazd 4-phase e-commerce project dossier (`/dossier`, `68/71` verified; remaining 3 items tracked under external blockers and pending CI).
+- **Hybrid / Demo Sandbox**:
+  - Browser Demo Sandbox mode provides simulated continuous log/metric previews and local `localStorage` state for offline walkthroughs, explicitly labeled via `DemoNotice` banners and `DataModeToggle`.
+  - Financial billing/escrow UI (`OrgBillingPage`, `AdminRevenueAnalyticsPage`, `ExpertEarningsPage`) and external outbound notification delivery (Slack/PagerDuty/SMS) remain **simulated** until live merchant/provider credentials are configured.
 
-### Production Backend Requirements:
-1. **Server-Side Authorization**: Implement JWT validation with claims-based RBAC on an API gateway.
-2. **Database Tenant Multi-tenancy**: PostgreSQL with Row-Level Security (RLS) enforcing `organization_id = current_setting('app.current_org_id')`.
-3. **Persistent Telemetry Pipeline**: OpenTelemetry Collector / Vector agent forwarding to ClickHouse or OpenSearch.
-4. **Real-Time Notification Worker**: Redis/RabbitMQ background workers delivering alerts to email/SMS/Slack with exponential backoff.
-5. **Secure Enclave / Sandbox**: Ephemeral Docker containers for expert remote diagnostics with audited terminal sessions.
+### Outstanding / Future Production Hardening:
+1. **PostgreSQL 16 CI Verification**: Run `.github/workflows/backend-postgres-ci.yml` against PostgreSQL 16 to verify fresh migrations, Run #18 throttle/concurrency fixes, full `pytest` regression, and `ruff`.
+2. **Database-Level Row-Level Security (RLS)**: Not yet implemented; add PostgreSQL RLS policies if defense-in-depth beyond Django queryset/RBAC enforcement is required.
+3. **Public Deployment & Live Integrations**: Hosting credentials/domain setup (including Vercel Root Directory = `backend`, required runtime/build env vars, and `VITE_API_BASE_URL` for decoupled SPA hosting), live escrow payment provider credentials, and outbound async notification workers (Celery/Redis) remain external milestones.
+4. **Telemetry Scale-Out**: Optional ClickHouse/OpenSearch archival pipeline and ephemeral diagnostic enclaves for high-volume production deployments.

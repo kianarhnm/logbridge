@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -855,6 +856,47 @@ def test_webhook_concurrent_idempotent_delivery() -> None:
     assert len(ids) == 1
     assert ChangeEvent.objects.filter(organization=org, external_event_id=event_id).count() == 1
 
+    # Ordinary sequential duplicate delivery returns 200 with identical change_event_id.
+    replay = _sign_and_post(client, key_id=key_id, signing_secret=secret, payload=payload)
+    assert replay.status_code == 200
+    assert replay.data["idempotent_replay"] is True
+    assert str(replay.data["change_event_id"]) == next(iter(ids))
+
+    # Conflicting replay with same event_id returns 409 without creating a duplicate row.
+    conflict = _sign_and_post(
+        client,
+        key_id=key_id,
+        signing_secret=secret,
+        payload={**payload, "commit_sha": "deadbeefdeadbeef"},
+    )
+    assert conflict.status_code == 409
+    assert ChangeEvent.objects.filter(organization=org, external_event_id=event_id).count() == 1
+
+    # Audit trail must preserve ingestion, duplicates, and the conflict denial.
+    assert (
+        AuthorizationAuditLog.objects.filter(
+            organization=org, action="change.ingested", metadata__external_event_id=event_id
+        ).count()
+        == 1
+    )
+    assert (
+        AuthorizationAuditLog.objects.filter(
+            organization=org,
+            action="change.ingestion_duplicate",
+            metadata__external_event_id=event_id,
+        ).count()
+        == 4
+    )
+    assert (
+        AuthorizationAuditLog.objects.filter(
+            organization=org,
+            action="change.ingestion_denied",
+            metadata__external_event_id=event_id,
+            metadata__reason="idempotency_conflict",
+        ).count()
+        == 1
+    )
+
 
 @pytest.mark.django_db
 def test_webhook_audit_hardening_missing_event_id_conflict_rotation_creator_removal_and_compat() -> None:
@@ -1422,4 +1464,42 @@ def test_webhook_auto_analysis_skips_when_creator_account_ineligible_or_missing_
     )
     assert resp_dis.status_code == 201
     assert resp_dis.data["analysis_id"] is None
+
+
+@pytest.mark.django_db
+@override_settings(
+    CACHES={
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "change-webhook-dynamic-throttle-test",
+        }
+    },
+    REST_FRAMEWORK={
+        **settings.REST_FRAMEWORK,
+        "DEFAULT_THROTTLE_RATES": {
+            **settings.REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"],
+            "change_webhook": "2/minute",
+        },
+    },
+)
+def test_change_webhook_throttle_respects_dynamic_settings_override() -> None:
+    """ChangeWebhookThrottle honors runtime DEFAULT_THROTTLE_RATES overrides."""
+    cache.clear()
+    anon = APIClient()
+    for idx in range(2):
+        resp = anon.post(
+            WEBHOOK_URL,
+            data=b"{}",
+            content_type="application/json",
+            HTTP_X_LOGBRIDGE_KEY_ID=f"unverified-{idx}",
+        )
+        assert resp.status_code == 401
+    throttled = anon.post(
+        WEBHOOK_URL,
+        data=b"{}",
+        content_type="application/json",
+        HTTP_X_LOGBRIDGE_KEY_ID="unverified-3",
+    )
+    assert throttled.status_code == 429
+    assert "Retry-After" in throttled.headers
 

@@ -32,6 +32,7 @@ from datetime import timedelta
 from threading import Barrier
 
 import pytest
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -1218,3 +1219,39 @@ def test_webhook_normalization_preserves_all_severities_and_aliases() -> None:
         assert resp.status_code == 201
         event = LogEvent.objects.get(organization=org, source_event_id=f"sev-evt-{idx}")
         assert event.severity == expected_severity
+
+
+@pytest.mark.django_db
+@override_settings(
+    CACHES={
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "telemetry-webhook-dynamic-throttle-test",
+        }
+    },
+    REST_FRAMEWORK={
+        **settings.REST_FRAMEWORK,
+        "DEFAULT_THROTTLE_RATES": {
+            **settings.REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"],
+            "telemetry_webhook": "2/minute",
+        },
+    },
+)
+def test_telemetry_webhook_throttle_respects_dynamic_settings_override() -> None:
+    """TelemetryWebhookThrottle honors runtime DEFAULT_THROTTLE_RATES overrides."""
+    cache.clear()
+    client = APIClient()
+    for _ in range(2):
+        resp = client.post(
+            "/api/v1/telemetry/webhooks/generic/",
+            data=b"{}",
+            content_type="application/json",
+        )
+        assert resp.status_code == 401
+    throttled = client.post(
+        "/api/v1/telemetry/webhooks/generic/",
+        data=b"{}",
+        content_type="application/json",
+    )
+    assert throttled.status_code == 429
+    assert "Retry-After" in throttled.headers

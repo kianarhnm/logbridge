@@ -19,8 +19,11 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.test import override_settings
 from django.utils import timezone
 from opentelemetry.proto.collector.logs.v1 import logs_service_pb2
 from opentelemetry.proto.collector.metrics.v1 import metrics_service_pb2
@@ -1625,4 +1628,40 @@ class TestPhase571AuditHardening:
             format="json",
         )
         assert svc_archived_restore.status_code == 400
+
+
+@pytest.mark.django_db
+@override_settings(
+    CACHES={
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "otlp-dynamic-throttle-test",
+        }
+    },
+    REST_FRAMEWORK={
+        **settings.REST_FRAMEWORK,
+        "DEFAULT_THROTTLE_RATES": {
+            **settings.REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"],
+            "telemetry_otlp": "2/minute",
+        },
+    },
+)
+def test_otlp_ingestion_throttle_respects_dynamic_settings_override() -> None:
+    """OtlpIngestionThrottle honors runtime DEFAULT_THROTTLE_RATES overrides."""
+    cache.clear()
+    client = APIClient()
+    for _ in range(2):
+        resp = client.post(
+            "/api/v1/otlp/v1/logs",
+            data=b"{}",
+            content_type="application/json",
+        )
+        assert resp.status_code == 401
+    throttled = client.post(
+        "/api/v1/otlp/v1/logs",
+        data=b"{}",
+        content_type="application/json",
+    )
+    assert throttled.status_code == 429
+    assert "Retry-After" in throttled.headers
 

@@ -6,12 +6,14 @@ import math
 import uuid
 from datetime import UTC, datetime
 
+from django.core.exceptions import ImproperlyConfigured
 from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema
 from rest_framework import status
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
+from rest_framework.settings import api_settings
 from rest_framework.throttling import SimpleRateThrottle
 from rest_framework.views import APIView
 
@@ -79,6 +81,18 @@ class TelemetryWebhookThrottle(SimpleRateThrottle):
     scope = "telemetry_webhook"
     rate: str | None = None
 
+    def get_rate(self) -> str | None:
+        if self.rate is not None:
+            return self.rate
+        if not getattr(self, "scope", None):
+            msg = f"You must set either `.scope` or `.rate` for '{self.__class__.__name__}' throttle"
+            raise ImproperlyConfigured(msg)
+        try:
+            return api_settings.DEFAULT_THROTTLE_RATES[self.scope]
+        except KeyError as exc:
+            msg = f"No default throttle rate set for '{self.scope}' scope"
+            raise ImproperlyConfigured(msg) from exc
+
     def get_cache_key(self, request: Request, view: APIView) -> str:
         ident = self.get_ident(request)
         key_id = (request.headers.get("X-LogBridge-Key-Id") or "").strip()[:64]
@@ -96,6 +110,18 @@ class TelemetryLogReadThrottle(SimpleRateThrottle):
 
     scope = "telemetry_logs_read"
     rate: str | None = None
+
+    def get_rate(self) -> str | None:
+        if self.rate is not None:
+            return self.rate
+        if not getattr(self, "scope", None):
+            msg = f"You must set either `.scope` or `.rate` for '{self.__class__.__name__}' throttle"
+            raise ImproperlyConfigured(msg)
+        try:
+            return api_settings.DEFAULT_THROTTLE_RATES[self.scope]
+        except KeyError as exc:
+            msg = f"No default throttle rate set for '{self.scope}' scope"
+            raise ImproperlyConfigured(msg) from exc
 
     def get_cache_key(self, request: Request, view: APIView) -> str:
         user_pk = getattr(getattr(request, "user", None), "pk", None)

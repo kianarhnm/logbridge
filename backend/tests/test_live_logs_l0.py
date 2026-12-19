@@ -23,6 +23,7 @@ import json
 from datetime import timedelta
 
 import pytest
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.core.signing import TimestampSigner
@@ -570,20 +571,9 @@ def test_stream_revalidates_restricted_production_revocation_and_cross_tenant_40
 @pytest.mark.django_db
 @override_settings(
     REST_FRAMEWORK={
-        "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
-        "DEFAULT_PAGINATION_CLASS": "apps.core.pagination.StandardResultsSetPagination",
-        "PAGE_SIZE": 25,
-        "EXCEPTION_HANDLER": "apps.core.exceptions.logbridge_exception_handler",
-        "DEFAULT_AUTHENTICATION_CLASSES": [
-            "apps.accounts.authentication.LogBridgeJWTAuthentication",
-        ],
-        "DEFAULT_PERMISSION_CLASSES": [
-            "rest_framework.permissions.IsAuthenticated",
-        ],
-        "DEFAULT_RENDERER_CLASSES": [
-            "rest_framework.renderers.JSONRenderer",
-        ],
+        **settings.REST_FRAMEWORK,
         "DEFAULT_THROTTLE_RATES": {
+            **settings.REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"],
             "telemetry_logs_read": "2/minute",
         },
     }
@@ -593,8 +583,11 @@ def test_stream_endpoint_read_side_throttling() -> None:
     cache.clear()
     sync_permission_catalog()
     owner = _create_verified_user(email="l0.rate@example.com")
+    other_owner = _create_verified_user(email="l0.rate.other@example.com")
     org, _, _, _ = _setup_org_service_env(owner=owner, org_slug="l0-rate-org")
+    other_org, _, _, _ = _setup_org_service_env(owner=other_owner, org_slug="l0-rate-other-org")
     client = _auth_client(owner)
+    other_client = _auth_client(other_owner)
 
     url = f"/api/v1/organizations/{org.slug}/telemetry/logs/stream/"
     assert client.get(url).status_code == 200
@@ -602,3 +595,8 @@ def test_stream_endpoint_read_side_throttling() -> None:
     throttled = client.get(url)
     assert throttled.status_code == 429
     assert "Retry-After" in throttled.headers
+    # Different user + org bucket remains unaffected by the first bucket's limit.
+    assert (
+        other_client.get(f"/api/v1/organizations/{other_org.slug}/telemetry/logs/stream/").status_code
+        == 200
+    )

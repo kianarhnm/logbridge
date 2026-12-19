@@ -1122,6 +1122,8 @@ def ingest_change_webhook(
         status=OrganizationMembership.Status.ACTIVE,
     ).first()
 
+    raced_change: ChangeEvent | None = None
+    analysis_id: uuid.UUID | None = None
     with transaction.atomic():
         change = ChangeEvent(
             organization=organization,
@@ -1151,7 +1153,11 @@ def ingest_change_webhook(
             created_by_membership=issuer_membership,
         )
         try:
-            change.full_clean()
+            # All domain invariants are enforced in clean() and normalized upstream.
+            # Skipping non-atomic uniqueness/constraint SELECTs prevents concurrent
+            # deliveries from turning uniq_chg_event_webhook_ext_id races into HTTP 400
+            # before hitting the savepoint IntegrityError handler below.
+            change.full_clean(validate_unique=False, validate_constraints=False)
         except DjangoValidationError as exc:
             _raise_drf_validation(exc)
 
@@ -1159,53 +1165,54 @@ def ingest_change_webhook(
             with transaction.atomic():
                 change.save()
         except IntegrityError:
-            raced = ChangeEvent.objects.filter(
+            raced_change = ChangeEvent.objects.filter(
                 organization=organization,
                 ingestion_source=ChangeEvent.IngestionSource.WEBHOOK,
                 provider=event.provider,
                 external_event_id=event.external_event_id,
             ).first()
-            if raced is not None:
-                return _build_duplicate_result(raced)
-            raise
+            if raced_change is None:
+                raise
+        else:
+            for service, environment in targets:
+                link = ChangeEventService(
+                    organization=organization,
+                    change_event=change,
+                    service=service,
+                    environment=environment,
+                )
+                link.save()
 
-        for service, environment in targets:
-            link = ChangeEventService(
+            ChangeIngestionCredential.objects.filter(pk=credential.pk).update(last_used_at=now)
+
+            if event.auto_analyze:
+                analysis_id = _maybe_run_auto_analysis(
+                    organization=organization,
+                    credential=credential,
+                    change=change,
+                    targets=targets,
+                )
+
+            record_authorization_audit(
                 organization=organization,
-                change_event=change,
-                service=service,
-                environment=environment,
+                actor=None,
+                action="change.ingested",
+                target_type="change_event",
+                target_id=change.id,
+                correlation_id=correlation_id,
+                metadata={
+                    "key_id": credential.key_id,
+                    "provider": event.provider,
+                    "external_event_id": event.external_event_id,
+                    "change_type": change.change_type,
+                    "status": change.status,
+                    "affected_services_count": len(targets),
+                    "analysis_id": str(analysis_id) if analysis_id else None,
+                },
             )
-            link.save()
 
-        ChangeIngestionCredential.objects.filter(pk=credential.pk).update(last_used_at=now)
-
-        analysis_id: uuid.UUID | None = None
-        if event.auto_analyze:
-            analysis_id = _maybe_run_auto_analysis(
-                organization=organization,
-                credential=credential,
-                change=change,
-                targets=targets,
-            )
-
-        record_authorization_audit(
-            organization=organization,
-            actor=None,
-            action="change.ingested",
-            target_type="change_event",
-            target_id=change.id,
-            correlation_id=correlation_id,
-            metadata={
-                "key_id": credential.key_id,
-                "provider": event.provider,
-                "external_event_id": event.external_event_id,
-                "change_type": change.change_type,
-                "status": change.status,
-                "affected_services_count": len(targets),
-                "analysis_id": str(analysis_id) if analysis_id else None,
-            },
-        )
+    if raced_change is not None:
+        return _build_duplicate_result(raced_change)
 
     return ChangeWebhookIngestionResult(
         status="created",
