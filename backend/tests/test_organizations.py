@@ -1446,13 +1446,159 @@ def test_operations_overview_phase43_mtta_mttr_trends_affected_services_and_link
 
     aff_slugs = {item["service_slug"]: item for item in inc_data["affected_services_summary"]}
     assert "payments-api" in aff_slugs
+    assert aff_slugs["payments-api"]["active_incidents_count"] == 1
+    assert aff_slugs["payments-api"]["impacted_incidents_count"] == 0
+    assert aff_slugs["payments-api"]["critical_incidents_count"] == 1
     assert "ledger-worker" in aff_slugs
-    assert aff_slugs["ledger-worker"]["active_incidents_count"] == 1
+    assert aff_slugs["ledger-worker"]["active_incidents_count"] == 0
+    assert aff_slugs["ledger-worker"]["impacted_incidents_count"] == 1
+    assert aff_slugs["ledger-worker"]["critical_incidents_count"] == 1
 
     # Alert recent_active exposes linked_incident_id
     alert_item = next(a for a in alerts_data["recent_active"] if a["id"] == str(alert.id))
     assert alert_item["linked_incident_id"] == str(active_inc.id)
     assert alert_item["linked_incident_title"] == "Payments Outage"
+
+
+@pytest.mark.django_db
+def test_operations_overview_affected_services_multiple_duplicates_rbac_and_isolation() -> None:
+    """affected_services_summary separates focal vs impacted counts, deduplicates updates, and enforces RBAC/tenant isolation."""
+    sync_permission_catalog()
+    owner_a = _create_verified_user(email="aff.owner.a@logbridge.dev")
+    scoped_user = _create_verified_user(email="aff.scoped@logbridge.dev")
+    owner_b = _create_verified_user(email="aff.owner.b@logbridge.dev")
+
+    client_a = _auth_client(owner_a)
+    client_b = _auth_client(owner_b)
+    assert (
+        client_a.post(
+            "/api/v1/organizations/",
+            {"name": "Aff Org A", "slug": "aff-org-a"},
+            format="json",
+        ).status_code
+        == 201
+    )
+    assert (
+        client_b.post(
+            "/api/v1/organizations/",
+            {"name": "Aff Org B", "slug": "aff-org-b"},
+            format="json",
+        ).status_code
+        == 201
+    )
+    org_a = Organization.objects.get(slug="aff-org-a")
+    activate_organization_module(
+        organization=org_a,
+        actor=owner_a,
+        module_code=CanonicalModule.SOFTWARE,
+    )
+
+    svc_focal = create_service(organization=org_a, actor=owner_a, name="Gateway", slug="gateway")
+    svc_down = create_service(organization=org_a, actor=owner_a, name="Ledger Worker", slug="ledger-worker")
+    for s in (svc_focal, svc_down):
+        assign_service_monitoring_module(
+            organization=org_a,
+            service_id=s.id,
+            actor=owner_a,
+            module_code=CanonicalModule.SOFTWARE,
+        )
+
+    inc1 = create_incident(
+        organization=org_a,
+        actor=owner_a,
+        service_id=svc_focal.id,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Gateway Timeout 1",
+        severity=LogEvent.Severity.CRITICAL,
+    )
+    inc2 = create_incident(
+        organization=org_a,
+        actor=owner_a,
+        service_id=svc_focal.id,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Gateway Error 2",
+        severity=LogEvent.Severity.ERROR,
+    )
+    # Attach ledger-worker twice on inc1 (idempotent upsert) and once on inc2
+    add_incident_affected_service(
+        organization=org_a,
+        actor=owner_a,
+        incident_id=inc1.id,
+        service_id=svc_down.id,
+        impact_role="downstream",
+    )
+    add_incident_affected_service(
+        organization=org_a,
+        actor=owner_a,
+        incident_id=inc1.id,
+        service_id=svc_down.id,
+        impact_role="impacted",
+        notes="updated role",
+    )
+    add_incident_affected_service(
+        organization=org_a,
+        actor=owner_a,
+        incident_id=inc2.id,
+        service_id=svc_down.id,
+        impact_role="downstream",
+    )
+
+    owner_ov = client_a.get("/api/v1/organizations/aff-org-a/operations/overview/?range=24h")
+    assert owner_ov.status_code == 200
+    owner_aff = {item["service_slug"]: item for item in owner_ov.json()["overview"]["incidents"]["affected_services_summary"]}
+    assert owner_aff["gateway"]["active_incidents_count"] == 2
+    assert owner_aff["gateway"]["impacted_incidents_count"] == 0
+    assert owner_aff["gateway"]["critical_incidents_count"] == 1
+    assert owner_aff["ledger-worker"]["active_incidents_count"] == 0
+    assert owner_aff["ledger-worker"]["impacted_incidents_count"] == 2
+    assert owner_aff["ledger-worker"]["critical_incidents_count"] == 1
+
+    # Scoped member viewing ONLY gateway must NOT see ledger-worker in affected_services_summary
+    scoped_mem = OrganizationMembership.objects.create(
+        organization=org_a,
+        user=scoped_user,
+        status=OrganizationMembership.Status.ACTIVE,
+        is_owner=False,
+        joined_at=timezone.now(),
+    )
+    org_view_role = create_custom_role(
+        organization=org_a,
+        actor=owner_a,
+        name="Aff Org Viewer",
+        permission_codes=["organization.view"],
+    )
+    assign_role_to_membership(
+        organization=org_a,
+        actor=owner_a,
+        membership_id=scoped_mem.id,
+        role_id=org_view_role.id,
+    )
+    svc_role = create_custom_role(
+        organization=org_a,
+        actor=owner_a,
+        name="Aff Gateway Incident Viewer",
+        scope_type=ScopeType.SERVICE,
+        permission_codes=["service.view", "incident.view"],
+    )
+    grant_service_access(
+        organization=org_a,
+        actor=owner_a,
+        service_id=svc_focal.id,
+        organization_membership_id=scoped_mem.id,
+        role_ids=[svc_role.id],
+    )
+    scoped_ov = _auth_client(scoped_user).get("/api/v1/organizations/aff-org-a/operations/overview/?range=24h")
+    assert scoped_ov.status_code == 200
+    scoped_aff = {item["service_slug"]: item for item in scoped_ov.json()["overview"]["incidents"]["affected_services_summary"]}
+    assert "gateway" in scoped_aff
+    assert scoped_aff["gateway"]["active_incidents_count"] == 2
+    assert "ledger-worker" not in scoped_aff
+
+    # Separate tenant sees zero cross-org affected services and gets 404 on org_a overview
+    b_ov = client_b.get("/api/v1/organizations/aff-org-b/operations/overview/?range=24h")
+    assert b_ov.status_code == 200
+    assert b_ov.json()["overview"]["incidents"]["affected_services_summary"] == []
+    assert client_b.get("/api/v1/organizations/aff-org-a/operations/overview/?range=24h").status_code == 404
 
 
 @pytest.mark.django_db

@@ -1,0 +1,115 @@
+{
+  "package": "logbridge_run16_repair_transfer.zip",
+  "repository": "kianarhnm/logbridge",
+  "base_commit": "737637a377ab905d6e339d25a0bdcd5677acaeae",
+  "generated_at_utc": "2026-12-19T09:10:37.682152+00:00",
+  "git_available": false,
+  "git_diff_included": false,
+  "note": "No .git directory exists in the export workspace; full files are exported without fabricating a baseline git diff against 737637a377ab905d6e339d25a0bdcd5677acaeae.",
+  "file_count": 12,
+  "run16_repair_count": 2,
+  "run15_preserved_count": 10,
+  "files": [
+    {
+      "path": "backend/tests/test_alerts_phase45.py",
+      "group": "run16_repair",
+      "bytes": 57730,
+      "lines": 1541,
+      "sha256": "48456e359c098997199bac59a238716bd1a9fc96e2b467701aaf92a1ff83b761"
+    },
+    {
+      "path": "backend/tests/test_organizations.py",
+      "group": "run16_repair",
+      "bytes": 62298,
+      "lines": 1643,
+      "sha256": "b62affa80202dae7f1e1c0ae28980d6a06bf05322138705db38c05b21036bb17"
+    },
+    {
+      "path": "backend/apps/changes/ingestion_services.py",
+      "group": "run15_preserved",
+      "bytes": 45692,
+      "lines": 1225,
+      "sha256": "571579cb8eb11d7dbc950576e66d22ecbf8192953bf307b62370705435325413"
+    },
+    {
+      "path": "backend/apps/alerts/services.py",
+      "group": "run15_preserved",
+      "bytes": 143845,
+      "lines": 3668,
+      "sha256": "6ee764a66cd7ee330110b05cd8023a3c72c274c3429ee91bca46ad9262fe4ac6"
+    },
+    {
+      "path": "backend/apps/rbac/engine.py",
+      "group": "run15_preserved",
+      "bytes": 46261,
+      "lines": 1210,
+      "sha256": "e3d0b1809050923cacb9068036e72e2d0357f87226be1e6e79a246ec5c4ea83b"
+    },
+    {
+      "path": "backend/apps/services/dependency_engine.py",
+      "group": "run15_preserved",
+      "bytes": 41797,
+      "lines": 1022,
+      "sha256": "c73454f24d94b41e7e0db31160a65a91243a89263de628c617973cc3bcd2bb3e"
+    },
+    {
+      "path": "backend/apps/telemetry/services.py",
+      "group": "run15_preserved",
+      "bytes": 67825,
+      "lines": 1869,
+      "sha256": "1285e04fb2c365944a40502126bf08f2d1c083bd75d6e182d51976fadf9f6a16"
+    },
+    {
+      "path": "backend/apps/telemetry/observability.py",
+      "group": "run15_preserved",
+      "bytes": 116417,
+      "lines": 2981,
+      "sha256": "ffaab3ea6cb6538400182277f156ce3ef49c687d178e6f64f0620576411eff29"
+    },
+    {
+      "path": "backend/apps/organizations/operations_overview.py",
+      "group": "run15_preserved",
+      "bytes": 42617,
+      "lines": 1105,
+      "sha256": "a883c6052fb071314e5a1accb53cd896ab59d50544200fd3c178dd888242c4a7"
+    },
+    {
+      "path": "backend/tests/test_rbac.py",
+      "group": "run15_preserved",
+      "bytes": 42996,
+      "lines": 1067,
+      "sha256": "19c95c9e2d7415c0535fc095844a5900df4e7361e703560cd2f0884226f1e671"
+    },
+    {
+      "path": "backend/tests/test_change_ingestion.py",
+      "group": "run15_preserved",
+      "bytes": 50805,
+      "lines": 1425,
+      "sha256": "94c8ed82bbf4eabdbb3b88f74532d706ffc6ae5bdd27dc5e282d7246693229dd"
+    },
+    {
+      "path": "backend/tests/test_observability_phase46.py",
+      "group": "run15_preserved",
+      "bytes": 61972,
+      "lines": 1629,
+      "sha256": "993b81b9ebdb0b3110497fdf2c84aec0efc481b4b9f11fec2c926e3efb2824da"
+    }
+  ],
+  "protected_files_verified_untouched": [
+    {
+      "path": "package.json",
+      "bytes": 1173,
+      "sha256": "1c48998d80c03b9c877318ccdfb8c8881878e2a6f06de795586eb3e101b73293"
+    },
+    {
+      "path": "bun.lock",
+      "bytes": 85069,
+      "sha256": "c1450161ff69461171ef880dadba936ede9eb5420d550d9621443a6985411fce"
+    },
+    {
+      "path": ".github/workflows/backend-postgres-ci.yml",
+      "bytes": 11089,
+      "sha256": "19d53da11a96263f9798cdc0c49d08c7eebb969a141c2f2d0ed593543a81e873"
+    }
+  ]
+}

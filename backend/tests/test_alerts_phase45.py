@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
 import pytest
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import connection
+from django.db import IntegrityError, connection, connections, transaction
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.test import APIClient
 
 from apps.accounts.models import User as AccountUser
@@ -23,7 +26,9 @@ from apps.alerts.models import (
     AlertSuppressionRule,
 )
 from apps.alerts.services import (
+    assign_alert,
     create_alert_rule,
+    escalate_alert,
     evaluate_alerts_for_log_event,
     evaluate_alerts_for_metric_series,
     evaluate_organization_alert_rules,
@@ -1047,10 +1052,6 @@ def test_rbac_filtered_alert_grouping_and_n_plus_one_query_bounds() -> None:
 @pytest.mark.django_db
 def test_alert_routing_and_assignment_enforce_account_eligibility_and_verification() -> None:
     """Alert rule routing and alert assignment use is_account_eligible_for_auth consistently."""
-    import uuid
-    from rest_framework.exceptions import ValidationError as DRFValidationError
-    from apps.alerts.services import assign_alert
-
     sync_permission_catalog()
     owner = _create_verified_user(email="route.owner@example.com")
     eligible_user = _create_verified_user(email="route.eligible@example.com")
@@ -1202,8 +1203,6 @@ def test_alert_routing_and_assignment_enforce_account_eligibility_and_verificati
     assert cleared.assigned_membership_id is None
 
     # Escalation skips membership that later becomes ineligible while still advancing team/level
-    from apps.alerts.services import escalate_alert
-
     esc_team = create_team(organization=org, name="SRE Escalation")
     esc_target = _create_verified_user(email="route.esctarget@example.com")
     esc_target_mem = _add_member(org, esc_target)
@@ -1354,17 +1353,30 @@ def test_alert_to_incident_correlation_identity_and_isolation() -> None:
     assert inc1_repeat is not None and inc1_repeat.id == inc1.id
     assert inc1_repeat.occurrence_count == 2
 
-    # 2) Different environment -> distinct Incident
+    # Alert active uniqueness is scoped to (organization, service, fingerprint);
+    # resolve the active Alert while keeping inc1 ACTIVE before testing a second
+    # environment with the same fingerprint.
+    alert_same.status = Alert.Status.RESOLVED
+    alert_same.resolved_at = now
+    alert_same.save(update_fields=["status", "resolved_at", "updated_at"])
+
+    # 2) Different environment (same org/service/rule/fingerprint) -> distinct Incident
     alert_diff_env = _mk_alert(org_a, svc_a1, prod_a1, rule_a1, fp_shared)
     inc_env = correlate_alert_to_incident(alert=alert_diff_env, rule=rule_a1, triggered_at=now)
     assert inc_env is not None and inc_env.id != inc1.id
+
+    # Resolve the second active Alert while keeping inc_env ACTIVE before testing
+    # a different rule on the same org/service/environment/fingerprint.
+    alert_diff_env.status = Alert.Status.RESOLVED
+    alert_diff_env.resolved_at = now
+    alert_diff_env.save(update_fields=["status", "resolved_at", "updated_at"])
 
     # 3) Different rule / correlation key -> distinct Incident
     alert_diff_rule = _mk_alert(org_a, svc_a1, stg_a1, rule_a2, fp_shared)
     inc_rule = correlate_alert_to_incident(alert=alert_diff_rule, rule=rule_a2, triggered_at=now)
     assert inc_rule is not None and inc_rule.id not in {inc1.id, inc_env.id}
 
-    # 4) Different service -> distinct Incident
+    # 4) Different service (allowed concurrently with same fingerprint) -> distinct Incident
     alert_diff_svc = _mk_alert(org_a, svc_a2, stg_a2, rule_svc2, fp_shared)
     inc_svc = correlate_alert_to_incident(alert=alert_diff_svc, rule=rule_svc2, triggered_at=now)
     assert inc_svc is not None and inc_svc.id not in {inc1.id, inc_env.id, inc_rule.id}
@@ -1373,16 +1385,103 @@ def test_alert_to_incident_correlation_identity_and_isolation() -> None:
     alert_org_b = _mk_alert(org_b, svc_b1, stg_b1, rule_b1, fp_shared)
     inc_b = correlate_alert_to_incident(alert=alert_org_b, rule=rule_b1, triggered_at=now)
     assert inc_b is not None and inc_b.organization_id == org_b.id
-    assert Incident.objects.filter(organization=org_a).count() == 4
-    assert Incident.objects.filter(organization=org_b).count() == 1
+
+    for inc_obj in (inc1, inc_env, inc_rule, inc_svc, inc_b):
+        inc_obj.refresh_from_db()
+        assert inc_obj.status in Incident.ACTIVE_STATUSES
+    assert Incident.objects.filter(organization=org_a, status__in=Incident.ACTIVE_STATUSES).count() == 4
+    assert Incident.objects.filter(organization=org_b, status__in=Incident.ACTIVE_STATUSES).count() == 1
+
+
+@pytest.mark.django_db
+def test_active_alert_uniqueness_constraint_rejects_duplicate_active_fp() -> None:
+    """uniq_active_alert_correlation_fp rejects two simultaneously active Alerts on (org, service, fp)."""
+    sync_permission_catalog()
+    owner = _create_verified_user(email="uniq.alert@example.com")
+    client = _auth_client(owner)
+    org = _create_org_via_api(client, name="Unique Alert Org", slug="uniq-alert-org")
+    svc, stg, prod, _, _, _, _ = _setup_service_with_envs(
+        owner=owner,
+        org=org,
+        service_name="Edge API",
+    )
+    rule_1 = create_alert_rule(
+        organization=org,
+        actor=owner,
+        service_id=svc.id,
+        name="Unique Rule One",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={"event_type": "uniq_evt_1"},
+        severity=LogEvent.Severity.ERROR,
+    )
+    rule_2 = create_alert_rule(
+        organization=org,
+        actor=owner,
+        service_id=svc.id,
+        name="Unique Rule Two",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={"event_type": "uniq_evt_2"},
+        severity=LogEvent.Severity.ERROR,
+    )
+    now = timezone.now()
+    fp = hashlib.sha256(b"active-uniq-fp").hexdigest()
+
+    first_alert = Alert.objects.create(
+        organization=org,
+        service=svc,
+        environment=stg,
+        rule=rule_1,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="First Active Alert",
+        severity=LogEvent.Severity.ERROR,
+        status=Alert.Status.OPEN,
+        first_detected_at=now,
+        last_detected_at=now,
+        fingerprint=fp,
+    )
+
+    # Even with a different environment and rule, a second active Alert with the
+    # same (organization, service, fingerprint) must violate uniq_active_alert_correlation_fp.
+    with pytest.raises(IntegrityError, match="uniq_active_alert_correlation_fp"):
+        with transaction.atomic():
+            Alert.objects.create(
+                organization=org,
+                service=svc,
+                environment=prod,
+                rule=rule_2,
+                monitoring_module=CanonicalModule.SOFTWARE,
+                title="Duplicate Active Alert",
+                severity=LogEvent.Severity.ERROR,
+                status=Alert.Status.OPEN,
+                first_detected_at=now,
+                last_detected_at=now,
+                fingerprint=fp,
+            )
+
+    # Resolving the first Alert allows a new active Alert with the same fingerprint.
+    first_alert.status = Alert.Status.RESOLVED
+    first_alert.resolved_at = now
+    first_alert.save(update_fields=["status", "resolved_at", "updated_at"])
+    second_alert = Alert.objects.create(
+        organization=org,
+        service=svc,
+        environment=prod,
+        rule=rule_2,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Sequential Active Alert",
+        severity=LogEvent.Severity.ERROR,
+        status=Alert.Status.OPEN,
+        first_detected_at=now,
+        last_detected_at=now,
+        fingerprint=fp,
+    )
+    assert second_alert.status == Alert.Status.OPEN
+    assert Alert.objects.filter(organization=org, service=svc, fingerprint=fp).count() == 2
 
 
 @pytest.mark.django_db(transaction=True)
 def test_alert_to_incident_correlation_concurrent_creation() -> None:
     """Concurrent correlation calls for the same correlation key yield exactly one active Incident."""
-    from concurrent.futures import ThreadPoolExecutor
-    from django.db import connections, transaction
-
     sync_permission_catalog()
     owner = _create_verified_user(email="corr.conc@example.com")
     client = _auth_client(owner)
