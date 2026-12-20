@@ -553,8 +553,8 @@ export const BusinessDossierPage: React.FC = () => {
 
           <DemoNotice
             text={t(
-              'شفافیت علمی: وضعیت ۳ مؤلفه (استقرار عمومی P1-16، درگاه پرداخت زنده P2-19 و اجرای CI روی PostgreSQL 16 در P4-17) به صورت صادقانه «وابستگی خارجی / در انتظار تأیید» ثبت شده است.',
-              'Academic honesty notice: 3 items (P1-16 external hosting deployment, P2-19 live payment gateway, and P4-17 external PostgreSQL 16 CI runner) are truthfully marked blocked/pending rather than fabricated.'
+              'شفافیت علمی (۶۹/۷۱ تأییدشده): پس از عبور موفق GitHub Actions Run #19 (P4-17)، تنها ۲ مؤلفه خارجی (استقرار عمومی P1-16 و درگاه پرداخت امانی زنده P2-19) صادقانه با وضعیت «وابستگی خارجی» ثبت شده‌اند.',
+              'Academic honesty notice (69/71 verified): Following green GitHub Actions Run #19 (P4-17), only 2 items (P1-16 external hosting deployment and P2-19 live licensed PSP escrow settlement) remain honestly marked blocked_external.'
             )}
           />
         </div>

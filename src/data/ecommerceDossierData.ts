@@ -1067,13 +1067,13 @@ export const PHASE4_UNCERTAINTY_NARRATIVE: UncertaintyEntry[] = [
   {
     id: 'unc-6',
     kind: 'limitation',
-    title: { fa: 'محدودیت بیرونی: درگاه پرداخت زنده و CI پایگاه‌داده PostgreSQL 16', en: 'External Limitation: Live Payment Gateway & PostgreSQL 16 CI' },
+    title: { fa: 'محدودیت بیرونی: استقرار عمومی و درگاه پرداخت امانی زنده', en: 'External Limitation: Public Deployment & Live Escrow PSP' },
     detail: {
-      fa: 'اتصال واقعی درگاه پرداخت/تسویه امانی و اجرای GitHub Actions Run #17 روی PostgreSQL 16 نیازمند اعتبارنامه و محیط اجرایی خارجی هستند که در این کانتینر در دسترس نیست.',
-      en: 'Live escrow payment processing and GitHub Actions PostgreSQL 16 verification (pytest/Ruff/migrations) require external credentials and runner access unavailable in this sandbox.',
+      fa: 'پس از پاس شدن کامل GitHub Actions Run #19 (کمیت 3f10efd3) روی PostgreSQL 16، تنها ۲ مؤلفه خارجی باقی مانده است: استقرار عمومی (P1-16) و تسویه امانی واقعی از طریق درگاه مجاز (P2-19).',
+      en: 'Following green GitHub Actions Run #19 (commit 3f10efd3e05a949400dccec5d4bf9abfef9d23ae) on PostgreSQL 16, exactly 2 external blockers remain: public hosting deployment (P1-16) and live licensed PSP escrow settlement (P2-19).',
     },
-    impact: { fa: 'مؤلفه‌های متکی بر این دو مورد صادقانه به عنوان «وابستگی خارجی / در انتظار تأیید» ثبت شده‌اند.', en: 'Dependent rubric items are honestly labeled pending/blocked rather than fabricated.' },
-    actionTaken: { fa: 'بسته انتقال بررسی‌شده (logbridge_l0_ci_handoff.zip) و قراردادهای مالی شبیه‌سازی‌شده شفاف آماده تحویل‌اند.', en: 'Verified handoff archive and clearly disclosed simulated billing are ready for external run.' },
+    impact: { fa: 'این ۲ مؤلفه صادقانه با وضعیت blocked_external ثبت شده‌اند (۶۹/۷۱ تأییدشده).', en: 'Both items remain honestly marked blocked_external (69/71 verified).' },
+    actionTaken: { fa: 'اسکریپت بررسی استقرار (verify_deployment_config.py) و قرارداد مستقل از درگاه (escrow_contract.py) با ۶ تست واحد پاس شده آماده اتصال خارجی‌اند.', en: 'Deployment preflight script (verify_deployment_config.py) and provider-agnostic escrow contract (escrow_contract.py with 6 passing unit tests) are ready for external credentials.' },
   },
 ];
 
@@ -1204,7 +1204,7 @@ export const ASSESSMENT_CHECKLIST_71: AssessmentComponentItem[] = [
     title: { fa: 'آماده‌سازی و تأیید استقرار عمومی (Public Deployment)', en: 'Public deployment verification' },
     acceptance: { fa: 'بیلد تولیدی آماده استقرار و تأیید نشانی عمومی مستقرشده.', en: 'Production build verified; live external URL deployment verified with credentials.' },
     status: 'blocked_external',
-    evidenceNote: { fa: 'بیلد Vite تولیدی و vercel.json تأیید شده‌اند؛ استقرار و تأیید بیرونی نیازمند اعتبارنامه/دسترسی پلتفرم میزبان است.', en: 'Vite production build & vercel.json pass; publishing live to external host requires authorized deployment credentials/action.' },
+    evidenceNote: { fa: 'بیلد Vite تولیدی، vercel.json و اسکریپت backend/scripts/verify_deployment_config.py پاس شده‌اند؛ استقرار و تأیید نشانی عمومی نیازمند دسترسی و اعتبارنامه پلتفرم میزبان است.', en: 'Vite production build, vercel.json, and backend/scripts/verify_deployment_config.py pass; live external URL deployment requires authorized hosting credentials.' },
     route: '/dossier/phase-4',
   },
 
@@ -1358,7 +1358,7 @@ export const ASSESSMENT_CHECKLIST_71: AssessmentComponentItem[] = [
     title: { fa: 'اتصال به درگاه پرداخت و تسویه امانی واقعی', en: 'Live escrow payment gateway settlement' },
     acceptance: { fa: 'پرداخت واقعی بانکی و نگهداری امانی وجه خارج از شبیه‌ساز.', en: 'Real payment processor integration with live escrow API.' },
     status: 'blocked_external',
-    evidenceNote: { fa: 'مدل مایلستون و فاکتور نمایشی پیاده‌سازی شده است؛ اتصال درگاه واقعی نیازمند مجوز مالی و API Key خارجی است.', en: 'Simulated milestone escrow implemented; live settlement requires external payment credentials.' },
+    evidenceNote: { fa: 'قرارداد مستقل از درگاه (backend/apps/collaboration/escrow_contract.py) شامل محاسبه عددصحیح، ماشین وضعیت، تأیید HMAC-SHA256، idempotency و audit log با ۶ تست واحد تأیید شد؛ تسویه واقعی بانکی نیازمند درگاه مجاز و API Key است.', en: 'Provider-agnostic contract (backend/apps/collaboration/escrow_contract.py) with integer minor-unit math, state machine, HMAC-SHA256 verification, idempotency & audit log passes 6 unit tests; live settlement requires licensed PSP credentials.' },
     route: '/org/hypershop/billing',
   },
 
@@ -1640,9 +1640,9 @@ export const ASSESSMENT_CHECKLIST_71: AssessmentComponentItem[] = [
   {
     id: 'P4-17', phase: 4, order: 17,
     title: { fa: 'تأیید رگرسیون بکند روی PostgreSQL 16 و Ruff در CI', en: 'Backend PostgreSQL 16 migration, pytest & Ruff CI' },
-    acceptance: { fa: 'اجرای موفق GitHub Actions Run #17 روی PostgreSQL 16.', en: 'Green GitHub Actions Run #17 on PostgreSQL 16.' },
-    status: 'implemented_pending',
-    evidenceNote: { fa: 'بررسی استاتیک Python/AST و بسته تحویل انجام شده؛ اجرای واقعی pytest/PG16/Ruff نیازمند رانر CI خارجی است.', en: 'Static Python/AST checks pass; real PG16/pytest/Ruff require external CI runner.' },
+    acceptance: { fa: 'اجرای موفق GitHub Actions Run #19 روی PostgreSQL 16 (مهاجرت، اسکیما، pytest کامل و Ruff).', en: 'Green GitHub Actions Run #19 on PostgreSQL 16 (migrations, schema, full pytest, and Ruff).' },
+    status: 'implemented_verified',
+    evidenceNote: { fa: 'تأییدشده در GitHub Actions Run #19 روی کمیت 3f10efd3e05a949400dccec5d4bf9abfef9d23ae (تمامی جاب‌ها Passed).', en: 'Verified green in GitHub Actions Run #19 at commit 3f10efd3e05a949400dccec5d4bf9abfef9d23ae (all jobs PASSED).' },
     route: '/dossier/phase-4',
   },
   {

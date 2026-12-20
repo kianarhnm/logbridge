@@ -135,13 +135,14 @@ The Django/DRF backend lives under `backend/` (Python `>=3.11`, CI pinned to `3.
   - **Live Logs & Real-Time Telemetry Foundation (L0)** (`backend/apps/telemetry`, `/org/:orgSlug/logs`), **Alerts & Suppression** (`backend/apps/alerts`), **Incidents & Correlation/RCA** (`backend/apps/incidents`), **SLOs** (`backend/apps/slos`), **Dependencies** (`backend/apps/services`), **Change Impact Analysis & HMAC Webhooks** (`backend/apps/changes`), **OTLP Ingestion** (`backend/apps/integrations`), **Analytics** (`backend/apps/analytics`), **Expert Collaboration & Marketplace** (`backend/apps/collaboration`), and **Platform Admin Observability/Governance** (`backend/apps/platform_admin`).
   - Bilingual localization (Persian/English) with RTL/LTR layout transitions, Light/Dark semantic theme engine, and Three.js WebGL hero visualization.
   - Deterministic client-side policy preview, multi-pattern heuristic sanitization engine, and 4-factor expert matching score calculator.
-  - University of Yazd 4-phase e-commerce project dossier (`/dossier`, `68/71` verified; remaining 3 items tracked under external blockers and pending CI).
+  - University of Yazd 4-phase e-commerce project dossier (`/dossier`, `69/71` verified after GitHub Actions Run #19; remaining 2 items are external blockers `P1-16` and `P2-19`).
+  - Provider-agnostic escrow settlement & HMAC-SHA256 webhook verification contract (`backend/apps/collaboration/escrow_contract.py` + `backend/tests/test_escrow_contract.py`, `LIVE_SETTLEMENT_ENABLED = False`) and deployment preflight validator (`backend/scripts/verify_deployment_config.py`).
 - **Hybrid / Demo Sandbox**:
   - Browser Demo Sandbox mode provides simulated continuous log/metric previews and local `localStorage` state for offline walkthroughs, explicitly labeled via `DemoNotice` banners and `DataModeToggle`.
   - Financial billing/escrow UI (`OrgBillingPage`, `AdminRevenueAnalyticsPage`, `ExpertEarningsPage`) and external outbound notification delivery (Slack/PagerDuty/SMS) remain **simulated** until live merchant/provider credentials are configured.
 
 ### Outstanding / Future Production Hardening:
-1. **PostgreSQL 16 CI Verification**: Run `.github/workflows/backend-postgres-ci.yml` against PostgreSQL 16 to verify fresh migrations, Run #18 throttle/concurrency fixes, full `pytest` regression, and `ruff`.
+1. **PostgreSQL 16 CI Verification (`P4-17`)**: Passed in GitHub Actions Run #19 at commit `3f10efd3e05a949400dccec5d4bf9abfef9d23ae` (migrations, schema, full pytest, and Ruff).
 2. **Database-Level Row-Level Security (RLS)**: Not yet implemented; add PostgreSQL RLS policies if defense-in-depth beyond Django queryset/RBAC enforcement is required.
 3. **Public Deployment & Live Integrations**: Hosting credentials/domain setup (including Vercel Root Directory = `backend`, required runtime/build env vars, and `VITE_API_BASE_URL` for decoupled SPA hosting), live escrow payment provider credentials, and outbound async notification workers (Celery/Redis) remain external milestones.
 4. **Telemetry Scale-Out**: Optional ClickHouse/OpenSearch archival pipeline and ephemeral diagnostic enclaves for high-volume production deployments.
