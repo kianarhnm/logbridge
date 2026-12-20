@@ -251,7 +251,7 @@ def _parse_utc_timestamp(raw_value: str) -> datetime:
         except ValueError as exc:
             raise EscrowSignatureError("Invalid webhook timestamp format.") from exc
         if parsed.tzinfo is None:
-            raise EscrowSignatureError("Webhook timestamp must include timezone offset.")
+            raise EscrowSignatureError("Webhook timestamp must include timezone offset.") from None
         return parsed.astimezone(UTC)
     if not math.isfinite(numeric):
         raise EscrowSignatureError("Invalid numeric webhook timestamp.")
