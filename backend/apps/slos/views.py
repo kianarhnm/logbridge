@@ -36,12 +36,12 @@ from apps.slos.serializers import (
     ReliabilityPolicyReviewItemSerializer,
     ReliabilityPolicySerializer,
     ReliabilityPolicyUpdateSerializer,
+    ServiceLevelObjectiveSerializer,
     SLOBulkEvaluateRequestSerializer,
     SLOCreateRequestSerializer,
     SLOPauseResumeRequestSerializer,
     SLOPolicyRevisionSerializer,
     SLOUpdateRequestSerializer,
-    ServiceLevelObjectiveSerializer,
     serialize_slo_bundle,
 )
 from apps.slos.services import (

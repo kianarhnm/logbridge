@@ -645,6 +645,30 @@ def stream_log_events(
         until=None,
     )
 
+    min_tail_created_at = now - timedelta(minutes=MAX_TAIL_LOOKBACK_MINUTES)
+    history_anchor: tuple[datetime, uuid.UUID] | None = None
+    incoming_state: TailCursorState | None = None
+
+    if cursor:
+        if normalized_mode == "history":
+            history_anchor = decode_log_cursor(
+                cursor,
+                organization_id=organization.id,
+                expected_mode="history",
+                expected_filter_hash=filter_hash,
+            )
+        else:
+            incoming_state = decode_tail_cursor_state(
+                cursor,
+                organization_id=organization.id,
+                expected_filter_hash=tail_filter_hash,
+            )
+            if incoming_state.timestamp < min_tail_created_at:
+                raise ValidationError(
+                    {"cursor": ["Tail cursor is too old. Restart from a fresh history snapshot."]},
+                    code="cursor_expired",
+                )
+
     if not allowed_env_ids:
         empty_window = {
             "mode": normalized_mode,
@@ -706,13 +730,8 @@ def stream_log_events(
         hist_qs = filtered_qs.filter(occurred_at__gte=effective_since)
         if until is not None:
             hist_qs = hist_qs.filter(occurred_at__lte=until)
-        if cursor:
-            anchor_ts, anchor_id = decode_log_cursor(
-                cursor,
-                organization_id=organization.id,
-                expected_mode="history",
-                expected_filter_hash=filter_hash,
-            )
+        if history_anchor is not None:
+            anchor_ts, anchor_id = history_anchor
             hist_qs = hist_qs.filter(
                 Q(occurred_at__lt=anchor_ts)
                 | (Q(occurred_at=anchor_ts) & Q(id__lt=anchor_id))
@@ -803,21 +822,7 @@ def stream_log_events(
     # -------------------------------------------------------------------------
     # mode == "tail": L1 composite cursor + burst recovery + bounded overlap
     # -------------------------------------------------------------------------
-    min_tail_created_at = now - timedelta(minutes=MAX_TAIL_LOOKBACK_MINUTES)
     tail_qs = filtered_qs
-    incoming_state: TailCursorState | None = None
-
-    if cursor:
-        incoming_state = decode_tail_cursor_state(
-            cursor,
-            organization_id=organization.id,
-            expected_filter_hash=tail_filter_hash,
-        )
-        if incoming_state.timestamp < min_tail_created_at:
-            raise ValidationError(
-                {"cursor": ["Tail cursor is too old. Restart from a fresh history snapshot."]},
-                code="cursor_expired",
-            )
 
     if incoming_state is None:
         # Initial cursor-less tail poll: scan bounded overlap window from `now`.

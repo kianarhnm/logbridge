@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import datetime, timedelta, timezone as dt_timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -5533,13 +5533,13 @@ def compute_action_item_due_state(
 
     due_at = item.due_at
     if timezone.is_naive(due_at):
-        due_at = timezone.make_aware(due_at, dt_timezone.utc)
+        due_at = timezone.make_aware(due_at, UTC)
 
     if item.status == IncidentActionItem.Status.COMPLETED:
         if item.completed_at is not None:
             completed_at = item.completed_at
             if timezone.is_naive(completed_at):
-                completed_at = timezone.make_aware(completed_at, dt_timezone.utc)
+                completed_at = timezone.make_aware(completed_at, UTC)
             if completed_at > due_at:
                 return {"is_overdue": False, "due_timing": "completed_late"}
         return {"is_overdue": False, "due_timing": "completed_on_time"}
@@ -5567,7 +5567,7 @@ def _normalize_due_at(raw_due_at: datetime | None) -> datetime | None:
             {"due_at": ["due_at must include a timezone offset (UTC recommended)."]},
             code="naive_due_at",
         )
-    return raw_due_at.astimezone(dt_timezone.utc)
+    return raw_due_at.astimezone(UTC)
 
 
 def _assert_action_item_write_permission(

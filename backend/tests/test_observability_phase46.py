@@ -1675,7 +1675,7 @@ def test_l2_trace_correlation_metadata_orphans_validation_and_bounds() -> None:
         environment=fx.staging,
         integration=fx.stg_integration,
         trace_id=mixed_tid,
-        span_id="span-root-1",
+        span_id="1111111100000001",
         parent_span_id="",
         name="POST /checkout",
         kind=TraceSpan.SpanKind.SERVER,
@@ -1692,8 +1692,8 @@ def test_l2_trace_correlation_metadata_orphans_validation_and_bounds() -> None:
         environment=fx.staging,
         integration=fx.stg_integration,
         trace_id=mixed_tid,
-        span_id="span-child-err",
-        parent_span_id="span-root-1",
+        span_id="2222222200000002",
+        parent_span_id="1111111100000001",
         name="db.charge",
         kind=TraceSpan.SpanKind.CLIENT,
         status_code=TraceSpan.StatusCode.ERROR,
@@ -1710,8 +1710,8 @@ def test_l2_trace_correlation_metadata_orphans_validation_and_bounds() -> None:
         environment=fx.staging,
         integration=fx.stg_integration,
         trace_id=mixed_tid,
-        span_id="span-orphan-1",
-        parent_span_id="span-missing-parent",
+        span_id="3333333300000003",
+        parent_span_id="9999999900000009",
         name="async.worker",
         kind=TraceSpan.SpanKind.CONSUMER,
         status_code=TraceSpan.StatusCode.OK,
@@ -1735,7 +1735,7 @@ def test_l2_trace_correlation_metadata_orphans_validation_and_bounds() -> None:
         occurred_at=now - timedelta(minutes=5) + timedelta(milliseconds=300),
         attributes={
             "otel.trace_id": mixed_tid,
-            "otel.span_id": "span-child-err",
+            "otel.span_id": "2222222200000002",
             "request_id": "req-l2-shared-01",
         },
     )
@@ -1785,11 +1785,11 @@ def test_l2_trace_correlation_metadata_orphans_validation_and_bounds() -> None:
     assert body["requested_context"]["request_id"] == "req-l2-shared-01"
 
     spans_by_id = {sp["span_id"]: sp for sp in body["spans"]}
-    assert spans_by_id["span-root-1"]["depth"] == 0
-    assert spans_by_id["span-root-1"]["is_missing_parent"] is False
-    assert spans_by_id["span-child-err"]["depth"] == 1
-    assert spans_by_id["span-child-err"]["is_slow"] is True
-    assert spans_by_id["span-orphan-1"]["is_missing_parent"] is True
+    assert spans_by_id["1111111100000001"]["depth"] == 0
+    assert spans_by_id["1111111100000001"]["is_missing_parent"] is False
+    assert spans_by_id["2222222200000002"]["depth"] == 1
+    assert spans_by_id["2222222200000002"]["is_slow"] is True
+    assert spans_by_id["3333333300000003"]["is_missing_parent"] is True
 
     logs_by_key_src = {lg["event_type"]: lg["correlation_key_source"] for lg in body["logs"]}
     assert logs_by_key_src["http.error"] == "otel.trace_id"
@@ -1820,7 +1820,7 @@ def test_l2_trace_correlation_metadata_orphans_validation_and_bounds() -> None:
         environment=fx.staging,
         integration=fx.stg_integration,
         trace_id=span_only_tid,
-        span_id="span-only-1",
+        span_id="4444444400000004",
         parent_span_id="",
         name="GET /healthz",
         kind=TraceSpan.SpanKind.SERVER,

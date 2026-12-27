@@ -16,36 +16,33 @@ from __future__ import annotations
 
 import statistics
 import uuid
-from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Count, F, prefetch_related_objects
+from django.db.models import prefetch_related_objects
 from django.http import Http404
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
 from apps.accounts.models import User
-from apps.alerts.advanced_services import ALERT_SEVERITY_RANK, max_alert_severity
+from apps.alerts.advanced_services import max_alert_severity
 from apps.alerts.models import (
     Alert,
     AlertDuplicateLink,
     AlertGroup,
     AlertGroupMembership,
-    AlertRule,
     AlertRuleEvaluation,
     AlertStateTransition,
 )
 from apps.incidents.models import Incident, IncidentAlert, IncidentTimelineEvent
 from apps.incidents.services import default_priority_for_severity
-from apps.organizations.models import Organization, OrganizationMembership, Team
+from apps.organizations.models import Organization, OrganizationMembership
 from apps.rbac.engine import has_permission, require_permission
 from apps.rbac.resource_access import ResourceAccessPolicy
 from apps.rbac.services import (
     _raise_drf_validation,
-    _record_denied_if_active_member,
     record_authorization_audit,
 )
 from apps.telemetry.models import LogEvent
@@ -114,7 +111,9 @@ def compute_alert_escalation_state(
         if getattr(alert, "rule_id", None) is not None and isinstance(alert.rule.routing_config, dict)
         else {}
     )
-    configured_sla = routing_cfg.get("ack_sla_minutes")
+    configured_sla = routing_cfg.get("escalate_after_minutes")
+    if configured_sla is None:
+        configured_sla = routing_cfg.get("ack_sla_minutes")
     if isinstance(configured_sla, int) and not isinstance(configured_sla, bool) and 1 <= configured_sla <= 10080:
         ack_sla_minutes = configured_sla
     else:

@@ -69,6 +69,7 @@ def _make_org_context(slug_prefix: str = "l8org"):
         user=owner,
         is_owner=True,
         status=OrganizationMembership.Status.ACTIVE,
+        joined_at=verified_at,
     )
     service = Service.objects.create(
         organization=org,
@@ -98,6 +99,7 @@ def _seed_logs(ctx, *, total: int, errors: int):
         service=ctx["service"],
         environment=ctx["env"],
         name=f"cred-{uuid.uuid4().hex[:6]}",
+        key_id=f"lbi_{uuid.uuid4().hex[:24]}",
         secret_hash=hashlib.sha256(b"test-secret").hexdigest(),
         created_by=ctx["owner"],
     )
@@ -113,7 +115,7 @@ def _seed_logs(ctx, *, total: int, errors: int):
     now = datetime.now(tz=UTC)
     for i in range(total):
         sev = LogEvent.Severity.ERROR if i < errors else LogEvent.Severity.INFO
-        fp = hashlib.sha256(f"{uuid.uuid4().hex}:{i}".encode("utf-8")).hexdigest()
+        fp = hashlib.sha256(f"{uuid.uuid4().hex}:{i}".encode()).hexdigest()
         LogEvent.objects.create(
             organization=ctx["org"],
             service=ctx["service"],
@@ -467,7 +469,7 @@ def test_l7_escalation_key_integration_and_uuid_validation():
         rule_type=AlertRule.RuleType.EVENT_MATCH,
         condition_config={"severity_in": ["critical"]},
         severity=LogEvent.Severity.CRITICAL,
-        routing_config={"ack_sla_minutes": 5, "max_escalation_level": 3},
+        routing_config={"escalate_after_minutes": 5, "max_escalation_level": 3},
         created_by=ctx["owner"],
     )
     now = datetime.now(tz=UTC)

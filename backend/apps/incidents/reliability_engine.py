@@ -17,7 +17,7 @@ from __future__ import annotations
 import statistics
 import uuid
 from collections import Counter, defaultdict
-from datetime import datetime, timedelta, timezone as dt_timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from django.db import transaction
@@ -89,8 +89,8 @@ METRIC_DEFINITIONS: dict[str, str] = {
 
 def _to_utc(dt: datetime) -> datetime:
     if timezone.is_naive(dt):
-        return timezone.make_aware(dt, dt_timezone.utc)
-    return dt.astimezone(dt_timezone.utc)
+        return timezone.make_aware(dt, UTC)
+    return dt.astimezone(UTC)
 
 
 def _clamp_window_days(raw: int | None, default: int = DEFAULT_WINDOW_DAYS) -> int:

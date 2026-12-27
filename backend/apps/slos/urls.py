@@ -8,6 +8,7 @@ from apps.slos.views import (
     ReliabilityPolicyListCreateView,
     ReliabilityPolicyReviewDecisionView,
     ReliabilityPolicyReviewListView,
+    ServiceReliabilityDetailView,
     SLOArchiveView,
     SLOBulkEvaluateView,
     SLODetailView,
@@ -20,7 +21,6 @@ from apps.slos.views import (
     SLOResumeView,
     SLORevisionsView,
     SLOTelemetryCapabilitiesView,
-    ServiceReliabilityDetailView,
 )
 
 urlpatterns = [

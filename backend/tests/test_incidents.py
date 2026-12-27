@@ -1727,7 +1727,7 @@ def test_l3_evidence_attach_duplicate_remove_and_audit_trail() -> None:
     from apps.incidents.models import IncidentEvidenceItem
     from apps.telemetry.models import TraceSpan
 
-    owner, owner_client, org, svc, staging, _, _ = _setup_org_stack(prefix="l3-ev")
+    _, owner_client, org, svc, staging, _, _ = _setup_org_stack(prefix="l3-ev")
     staging_cred = org.ingestion_credentials.filter(environment=staging).first()
     raw_rec = RawTelemetryRecord.objects.create(
         organization=org,
@@ -1752,7 +1752,7 @@ def test_l3_evidence_attach_duplicate_remove_and_audit_trail() -> None:
         event_type="checkout.error",
         severity=LogEvent.Severity.ERROR,
         message="Payment timeout",
-        attributes={"trace_id": "trace_l3_alpha_0001", "request_id": "req-l3-001"},
+        attributes={"trace_id": "a1b2c3d4e5f60718293a4b5c6d7e8f90", "request_id": "req-l3-001"},
         occurred_at=now - timedelta(seconds=30),
         received_at=now,
         fingerprint="a" * 64,
@@ -1780,8 +1780,8 @@ def test_l3_evidence_attach_duplicate_remove_and_audit_trail() -> None:
         raw_record=raw_rec,
         monitoring_module=CanonicalModule.SOFTWARE,
         source="opentelemetry_otlp",
-        trace_id="trace_l3_alpha_0001",
-        span_id="span_l3_0001",
+        trace_id="a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        span_id="0123456789abcdef",
         parent_span_id="",
         name="POST /checkout",
         kind=TraceSpan.SpanKind.SERVER,
@@ -1842,7 +1842,7 @@ def test_l3_evidence_attach_duplicate_remove_and_audit_trail() -> None:
         f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/evidence/items/",
         {
             "source_type": "trace",
-            "source_identifier": "trace_l3_alpha_0001",
+            "source_identifier": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
             "evidence_note": "Correlated checkout trace",
         },
         format="json",
@@ -1921,7 +1921,7 @@ def test_l3_evidence_attach_duplicate_remove_and_audit_trail() -> None:
 @pytest.mark.django_db
 def test_l3_evidence_tenant_isolation_rbac_and_validation() -> None:
     """L3: cross-org anti-enumeration (404), viewer denied (403), invalid source rejected (400/404)."""
-    owner_a, client_a, org_a, svc_a, staging_a, prod_a, _ = _setup_org_stack(prefix="l3-iso-a")
+    owner_a, client_a, org_a, svc_a, staging_a, _, _ = _setup_org_stack(prefix="l3-iso-a")
     _, _, org_b, svc_b, staging_b, _, _ = _setup_org_stack(prefix="l3-iso-b")
 
     cred_b = org_b.ingestion_credentials.filter(environment=staging_b).first()
@@ -1991,13 +1991,19 @@ def test_l3_evidence_tenant_isolation_rbac_and_validation() -> None:
         actor=owner_a,
         name="L3 Staging Viewer",
         slug="l3-staging-viewer",
-        permission_codes=["incident.view", "incident.timeline.view", "service.view"],
+        scope_type=ScopeType.ENVIRONMENT,
+        permission_codes=["incident.view", "incident.timeline.view"],
+    )
+    grant_service_access(
+        organization=org_a,
+        actor=owner_a,
+        organization_membership_id=viewer_mem.id,
+        service_id=svc_a.id,
     )
     stg_grant = grant_environment_access(
         organization=org_a,
         actor=owner_a,
         organization_membership_id=viewer_mem.id,
-        service_id=svc_a.id,
         environment_id=staging_a.id,
     )
     assign_role_to_environment_grant(
@@ -2019,7 +2025,7 @@ def test_l3_evidence_tenant_isolation_rbac_and_validation() -> None:
 @pytest.mark.django_db
 def test_l3_timeline_pagination_ordering_and_postmortem_refs() -> None:
     """L3: deterministic timeline pagination, actor_kind, group filter, and PIR evidence refs."""
-    owner, owner_client, org, svc, staging, _, _ = _setup_org_stack(prefix="l3-tl")
+    _, owner_client, org, svc, staging, _, _ = _setup_org_stack(prefix="l3-tl")
     cred = org.ingestion_credentials.filter(environment=staging).first()
     raw_rec = RawTelemetryRecord.objects.create(
         organization=org,
@@ -2119,8 +2125,8 @@ def test_l3_investigation_context_validation() -> None:
         environment=staging,
         monitoring_module=CanonicalModule.SOFTWARE,
         source="opentelemetry_otlp",
-        trace_id="trace_valid_ctx_01",
-        span_id="span_valid_ctx_01",
+        trace_id="aaaa1111bbbb2222cccc3333dddd0001",
+        span_id="1111222233330001",
         name="GET /health",
         started_at=now - timedelta(seconds=5),
         ended_at=now,
@@ -2133,8 +2139,8 @@ def test_l3_investigation_context_validation() -> None:
         environment=staging_b,
         monitoring_module=CanonicalModule.SOFTWARE,
         source="opentelemetry_otlp",
-        trace_id="trace_foreign_ctx_01",
-        span_id="span_foreign_ctx_01",
+        trace_id="eeee5555ffff6666aaaa7777bbbb0002",
+        span_id="5555666677770002",
         name="GET /secret",
         started_at=now - timedelta(seconds=5),
         ended_at=now,
@@ -2150,7 +2156,7 @@ def test_l3_investigation_context_validation() -> None:
 
     ok_ctx = owner_client.get(
         f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/investigation-context/"
-        f"?traceId=trace_valid_ctx_01&requestId=req-123&serviceId={svc.id}&environmentId={staging.id}&range=1h"
+        f"?traceId=aaaa1111bbbb2222cccc3333dddd0001&requestId=req-123&serviceId={svc.id}&environmentId={staging.id}&range=1h"
     )
     assert ok_ctx.status_code == 200
     assert ok_ctx.json()["is_complete"] is True
@@ -2158,7 +2164,7 @@ def test_l3_investigation_context_validation() -> None:
 
     bad_ctx = owner_client.get(
         f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/investigation-context/"
-        f"?traceId=trace_foreign_ctx_01&serviceId=bad-uuid&range=99y&evidenceId=00000000-0000-0000-0000-000000000001"
+        f"?traceId=eeee5555ffff6666aaaa7777bbbb0002&serviceId=bad-uuid&range=99y&evidenceId=00000000-0000-0000-0000-000000000001"
     )
     assert bad_ctx.status_code == 200
     body = bad_ctx.json()
@@ -2183,29 +2189,28 @@ def _add_active_member_with_role(
     permissions: list[str],
 ):
     from apps.organizations.models import OrganizationMembership
-    from apps.rbac.models import Role, RoleAssignment, RolePermission
 
     user = _create_verified_user(email=email)
     membership = OrganizationMembership.objects.create(
         organization=org,
         user=user,
         status=OrganizationMembership.Status.ACTIVE,
-        invited_by=owner,
+        is_owner=False,
+        joined_at=timezone.now(),
     )
-    role = Role.objects.create(
+    role = create_custom_role(
         organization=org,
+        actor=owner,
         name=f"Role {email.split('@')[0]}",
         slug=f"role-{email.split('@')[0]}".replace(".", "-")[:60],
         description="Scoped test role for L4 action items.",
-        created_by=owner,
+        permission_codes=permissions,
     )
-    for code in permissions:
-        RolePermission.objects.create(role=role, permission_code=code)
-    RoleAssignment.objects.create(
+    assign_role_to_membership(
         organization=org,
-        membership=membership,
-        role=role,
-        assigned_by=owner,
+        actor=owner,
+        membership_id=membership.id,
+        role_id=role.id,
     )
     return user, membership, _auth_client(user)
 
@@ -2216,7 +2221,7 @@ def test_l4_action_item_lifecycle_completion_verification_sod_and_reopen() -> No
     from apps.incidents.models import Incident, IncidentActionItem, IncidentTimelineEvent
 
     owner, owner_client, org, svc, staging, _, _ = _setup_org_stack(prefix="l4-life")
-    reviewer, reviewer_mem, reviewer_client = _add_active_member_with_role(
+    _, reviewer_mem, reviewer_client = _add_active_member_with_role(
         org=org,
         owner=owner,
         email="l4.life.reviewer@logbridge.dev",
@@ -2401,7 +2406,7 @@ def test_l4_action_item_lifecycle_completion_verification_sod_and_reopen() -> No
         assert expected in ev_types
 
     # Hard deletion is blocked
-    with pytest.raises(Exception):
+    with pytest.raises(DjangoValidationError):
         IncidentActionItem.objects.filter(pk=act_id).delete()
 
     # Keep viewer referenced cleanly
@@ -2441,26 +2446,44 @@ def test_l4_cross_org_isolation_evidence_validation_and_overdue_summary() -> Non
     assert cross_assign.status_code == 400
 
     # Create log evidence on inc_a and soft-remove one item
+    cred_a = org_a.ingestion_credentials.filter(environment=staging_a).first()
+    raw_a = RawTelemetryRecord.objects.create(
+        organization=org_a,
+        service=svc_a,
+        environment=staging_a,
+        credential=cred_a,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        source_identifier="opentelemetry_otlp",
+        payload_bytes=16,
+        payload={"ok": True},
+        payload_hash="c" * 64,
+    )
     le1 = LogEvent.objects.create(
         organization=org_a,
         service=svc_a,
         environment=staging_a,
+        raw_record=raw_a,
         monitoring_module=CanonicalModule.SOFTWARE,
         source="opentelemetry_otlp",
-        timestamp=now,
-        severity_text="ERROR",
-        body="Timeout A1",
+        event_type="checkout.error",
+        severity=LogEvent.Severity.ERROR,
+        message="Timeout A1",
+        occurred_at=now,
+        received_at=now,
         fingerprint="a" * 64,
     )
     le2 = LogEvent.objects.create(
         organization=org_a,
         service=svc_a,
         environment=staging_a,
+        raw_record=raw_a,
         monitoring_module=CanonicalModule.SOFTWARE,
         source="opentelemetry_otlp",
-        timestamp=now,
-        severity_text="ERROR",
-        body="Timeout A2",
+        event_type="checkout.error",
+        severity=LogEvent.Severity.ERROR,
+        message="Timeout A2",
+        occurred_at=now,
+        received_at=now,
         fingerprint="b" * 64,
     )
     ev1 = owner_a.post(
@@ -2565,7 +2588,9 @@ def test_l4_cross_org_isolation_evidence_validation_and_overdue_summary() -> Non
 def test_l4_legacy_follow_up_migration_is_idempotent_and_safe() -> None:
     """L4: data migration handles malformed JSON safely and is strictly idempotent."""
     import importlib
+
     from django.apps import apps as django_apps
+
     from apps.incidents.models import Incident, IncidentActionItem, PostIncidentReview
 
     mig = importlib.import_module("apps.incidents.migrations.0005_l4_incident_action_items")
@@ -2715,7 +2740,7 @@ def test_l5_recurrence_title_similarity_not_sufficient_and_operator_decision() -
     assert confirmed["is_human_confirmed"] is True
 
     # Hard deletion of recurrence links is blocked
-    with pytest.raises(Exception):
+    with pytest.raises(DjangoValidationError):
         IncidentRecurrenceLink.objects.filter(incident_id=inc2_id).delete()
 
 

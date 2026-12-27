@@ -741,7 +741,7 @@ def update_reliability_policy(
     with transaction.atomic():
         locked_org = Organization.objects.select_for_update(no_key=True).get(pk=organization.pk)
         policy = (
-            ReliabilityPolicy.objects.select_for_update(no_key=True)
+            ReliabilityPolicy.objects.select_for_update(of=("self",), no_key=True)
             .select_related("service", "environment")
             .filter(organization=locked_org, pk=policy_id, archived_at__isnull=True)
             .first()
@@ -1223,7 +1223,7 @@ def decide_policy_review_item(
     with transaction.atomic():
         locked_org = Organization.objects.select_for_update(no_key=True).get(pk=organization.pk)
         item = (
-            ReliabilityPolicyReviewItem.objects.select_for_update(no_key=True)
+            ReliabilityPolicyReviewItem.objects.select_for_update(of=("self",), no_key=True)
             .select_related("service", "environment", "policy", "slo")
             .filter(organization=locked_org, pk=item_id)
             .first()

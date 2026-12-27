@@ -888,12 +888,12 @@ def test_rbac_filtered_alert_grouping_and_n_plus_one_query_bounds() -> None:
     org = _create_org_via_api(owner_client, name="Group Ops", slug="group-ops")
     stg_mem = _add_member(org, stg_user)
 
-    svc_a, stg_a, prod_a, key_stg_a, sec_stg_a, key_prd_a, sec_prd_a = _setup_service_with_envs(
+    svc_a, stg_a, _, key_stg_a, sec_stg_a, key_prd_a, sec_prd_a = _setup_service_with_envs(
         owner=owner,
         org=org,
         service_name="Frontend Gateway",
     )
-    svc_b, stg_b, _, key_stg_b, sec_stg_b, _, _ = _setup_service_with_envs(
+    svc_b, _, _, key_stg_b, sec_stg_b, _, _ = _setup_service_with_envs(
         owner=owner,
         org=org,
         service_name="Hidden Ledger",
@@ -1555,10 +1555,10 @@ def test_l7_alert_transition_history_preserved_on_reopen_and_resolve_never_close
     from apps.alerts.models import AlertStateTransition
     from apps.alerts.services import acknowledge_alert, reopen_alert, resolve_alert
 
-    org = _make_org("l7-lifecycle")
-    owner = _make_verified_user("l7-owner@example.com")
-    _add_member(org, owner, role_slug="owner")
-    svc = _make_service(org, "payments", "Payments")
+    owner = _create_verified_user(email="l7-owner@example.com")
+    owner_client = _auth_client(owner)
+    org = _create_org_via_api(owner_client, name="L7 Lifecycle", slug="l7-lifecycle")
+    svc = create_service(organization=org, actor=owner, name="Payments", slug="payments")
     now = timezone.now()
     rule = AlertRule.objects.create(
         organization=org,
@@ -1568,6 +1568,7 @@ def test_l7_alert_transition_history_preserved_on_reopen_and_resolve_never_close
         rule_type=AlertRule.RuleType.EVENT_MATCH,
         condition_config={"severity_in": ["error", "critical"]},
         severity=LogEvent.Severity.ERROR,
+        created_by=owner,
     )
     alert = Alert.objects.create(
         organization=org,
@@ -1623,17 +1624,18 @@ def test_l7_alert_transition_history_preserved_on_reopen_and_resolve_never_close
 @pytest.mark.django_db
 def test_l7_correlation_never_confirms_from_title_only_and_dedup_fp_requires_rationale() -> None:
     from django.core.exceptions import ValidationError as DjangoValidationError
+
     from apps.alerts.intelligence import (
         compute_alert_correlation_signals,
         record_duplicate_or_fp_decision,
     )
     from apps.alerts.models import AlertDuplicateLink, AlertGroupMembership
 
-    org = _make_org("l7-corr")
-    owner = _make_verified_user("l7-corr-owner@example.com")
-    _add_member(org, owner, role_slug="owner")
-    svc_a = _make_service(org, "checkout", "Checkout")
-    svc_b = _make_service(org, "billing", "Billing")
+    owner = _create_verified_user(email="l7-corr-owner@example.com")
+    owner_client = _auth_client(owner)
+    org = _create_org_via_api(owner_client, name="L7 Corr", slug="l7-corr")
+    svc_a = create_service(organization=org, actor=owner, name="Checkout", slug="checkout")
+    svc_b = create_service(organization=org, actor=owner, name="Billing", slug="billing")
     now = timezone.now()
     rule_a = AlertRule.objects.create(
         organization=org,
@@ -1643,6 +1645,7 @@ def test_l7_correlation_never_confirms_from_title_only_and_dedup_fp_requires_rat
         rule_type=AlertRule.RuleType.EVENT_MATCH,
         condition_config={"severity_in": ["error"]},
         severity=LogEvent.Severity.ERROR,
+        created_by=owner,
     )
     rule_b = AlertRule.objects.create(
         organization=org,
@@ -1652,6 +1655,7 @@ def test_l7_correlation_never_confirms_from_title_only_and_dedup_fp_requires_rat
         rule_type=AlertRule.RuleType.EVENT_MATCH,
         condition_config={"severity_in": ["error"]},
         severity=LogEvent.Severity.ERROR,
+        created_by=owner,
     )
     alert_a = Alert.objects.create(
         organization=org,
@@ -1714,9 +1718,9 @@ def test_l7_correlation_never_confirms_from_title_only_and_dedup_fp_requires_rat
 def test_l7_dashboard_zero_denominators_and_on_demand_overdue_escalation() -> None:
     from apps.alerts.intelligence import get_alert_intelligence_dashboard
 
-    org = _make_org("l7-dash")
-    owner = _make_verified_user("l7-dash-owner@example.com")
-    _add_member(org, owner, role_slug="owner")
+    owner = _create_verified_user(email="l7-dash-owner@example.com")
+    owner_client = _auth_client(owner)
+    org = _create_org_via_api(owner_client, name="L7 Dash", slug="l7-dash")
 
     empty = get_alert_intelligence_dashboard(organization=org, actor=owner, window_days=30)
     assert empty["summary"]["total_alerts"] == 0
@@ -1726,7 +1730,7 @@ def test_l7_dashboard_zero_denominators_and_on_demand_overdue_escalation() -> No
     assert empty["on_demand_calculated"] is True
     assert empty["external_notification_delivered"] is False
 
-    svc = _make_service(org, "auth", "Auth")
+    svc = create_service(organization=org, actor=owner, name="Auth", slug="auth")
     rule = AlertRule.objects.create(
         organization=org,
         service=svc,
@@ -1735,6 +1739,7 @@ def test_l7_dashboard_zero_denominators_and_on_demand_overdue_escalation() -> No
         rule_type=AlertRule.RuleType.EVENT_MATCH,
         condition_config={"severity_in": ["critical"]},
         severity=LogEvent.Severity.CRITICAL,
+        created_by=owner,
     )
     Alert.objects.create(
         organization=org,

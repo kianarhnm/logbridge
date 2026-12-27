@@ -848,7 +848,7 @@ def test_scenario_e_f_g_and_circular_trace_missing_telemetry_rbac_isolation() ->
     _, inc_x = _create_direct_alert_and_correlate(
         org=org1, owner=owner1, service=svc_x, environment=env_x, title="Cycle X failure", detected_at=now
     )
-    _, inc_y = _create_direct_alert_and_correlate(
+    _, _ = _create_direct_alert_and_correlate(
         org=org1, owner=owner1, service=svc_y, environment=env_y, title="Cycle Y failure", detected_at=now
     )
     x_corr = client1.get(f"/api/v1/organizations/{org1.slug}/incidents/{inc_x.id}/correlation/").json()

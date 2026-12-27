@@ -30,7 +30,7 @@ from rest_framework.exceptions import PermissionDenied, ValidationError
 from apps.accounts.models import User
 from apps.alerts.intelligence import create_incident_from_alert, link_alert_to_incident
 from apps.alerts.models import Alert, AlertRule
-from apps.incidents.models import Incident, IncidentActionItem
+from apps.incidents.models import IncidentActionItem
 from apps.incidents.services import create_action_item
 from apps.organizations.models import Organization, OrganizationMembership
 from apps.policies.models import (
@@ -205,7 +205,7 @@ def _execution_idempotency_key(
     action_type: str,
 ) -> str:
     raw = f"{policy_id}:{evaluation_id}:{action_index}:{action_type}"
-    return f"polx_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:40]}"
+    return f"polx_{hashlib.sha256(raw.encode()).hexdigest()[:40]}"
 
 
 # ---------------------------------------------------------------------------
@@ -999,7 +999,7 @@ def _execute_controlled_action(
         )
         if rule is None:
             raise ValueError("Configured AlertRule was not found or is archived in this organization.")
-        fp = hashlib.sha256(f"policy_alert:{policy.id}:{execution.idempotency_key}".encode("utf-8")).hexdigest()
+        fp = hashlib.sha256(f"policy_alert:{policy.id}:{execution.idempotency_key}".encode()).hexdigest()
         existing = Alert.objects.filter(organization=organization, fingerprint=fp).first()
         if existing is not None:
             alert = existing
