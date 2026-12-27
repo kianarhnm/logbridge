@@ -8,6 +8,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
+  ArrowLeft,
   BarChart3,
   Clock,
   GitBranch,
@@ -83,6 +84,27 @@ function normalizeInitialTab(raw: string | null): ObservabilityTabId {
   return 'golden';
 }
 
+function normalizeInitialRange(raw: string | null): ObservabilityRange {
+  if (raw === '1h' || raw === '6h' || raw === '24h' || raw === '7d' || raw === '30d') {
+    return raw;
+  }
+  return '24h';
+}
+
+function mapObservabilityRangeToLogRange(range: ObservabilityRange): '1h' | '6h' | '24h' | '7d' {
+  if (range === '1h' || range === '6h' || range === '24h' || range === '7d') {
+    return range;
+  }
+  return '7d';
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
+}
+
 function formatNumber(val: number | null | undefined, suffix = ''): string {
   if (val === null || val === undefined || Number.isNaN(val)) return '—';
   return `${val}${suffix}`;
@@ -105,11 +127,15 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
   const [activeTab, setActiveTab] = useState<ObservabilityTabId>(() =>
     normalizeInitialTab(searchParams.get('tab'))
   );
-  const [range, setRange] = useState<ObservabilityRange>('24h');
+  const [range, setRange] = useState<ObservabilityRange>(() =>
+    normalizeInitialRange(searchParams.get('range'))
+  );
   const [selectedServiceId, setSelectedServiceId] = useState<string>(
     initialServiceId || searchParams.get('serviceId') || ''
   );
-  const [selectedEnvironmentId, setSelectedEnvironmentId] = useState<string>('');
+  const [selectedEnvironmentId, setSelectedEnvironmentId] = useState<string>(
+    searchParams.get('environmentId') || ''
+  );
 
   const [services, setServices] = useState<ApiServiceSummary[]>([]);
   const [environments, setEnvironments] = useState<ApiEnvironmentSummary[]>([]);
@@ -131,11 +157,15 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
   // Tab 3: Log Intelligence
   const [logSeverity, setLogSeverity] = useState<string>('');
   const [logEventType, setLogEventType] = useState<string>('');
-  const [logTraceFilter, setLogTraceFilter] = useState<string>('');
+  const [logTraceFilter, setLogTraceFilter] = useState<string>(
+    searchParams.get('trace_id') || ''
+  );
   const [logSearch, setLogSearch] = useState<string>('');
   const [logIntel, setLogIntel] = useState<LogIntelligenceResponseDto | null>(null);
   const [inspectedLog, setInspectedLog] = useState<LogIntelligenceItemDto | null>(null);
-  const [logsViewMode, setLogsViewMode] = useState<'intelligence' | 'live_tail'>('intelligence');
+  const [logsViewMode, setLogsViewMode] = useState<'intelligence' | 'live_tail'>(() =>
+    searchParams.get('logsView') === 'live_tail' ? 'live_tail' : 'intelligence'
+  );
 
   // Tab 4: Distributed Traces
   const [traceStatusFilter, setTraceStatusFilter] = useState<'error' | 'ok' | ''>('');
@@ -147,6 +177,13 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
   );
   const [traceDetail, setTraceDetail] = useState<TraceDetailResponseDto | null>(null);
   const [traceLoading, setTraceLoading] = useState<boolean>(false);
+  const [traceError, setTraceError] = useState<{ status: number | null; message: string } | null>(null);
+  const [highlightedSpanId, setHighlightedSpanId] = useState<string>('');
+
+  const traceDetailAbortRef = React.useRef<AbortController | null>(null);
+  const traceDetailSeqRef = React.useRef<number>(0);
+  const tracesListAbortRef = React.useRef<AbortController | null>(null);
+  const tracesListSeqRef = React.useRef<number>(0);
 
   const [loading, setLoading] = useState<boolean>(true);
   const [tabLoading, setTabLoading] = useState<boolean>(false);
@@ -154,6 +191,17 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [tabError, setTabError] = useState<{ status: number | null; message: string } | null>(null);
   const [anomaliesLoadFailed, setAnomaliesLoadFailed] = useState<boolean>(false);
+
+  const originFrom = searchParams.get('from');
+  const originIncidentId = searchParams.get('incidentId');
+  const contextRequestId = searchParams.get('requestId') || '';
+
+  useEffect(() => {
+    return () => {
+      traceDetailAbortRef.current?.abort();
+      tracesListAbortRef.current?.abort();
+    };
+  }, []);
 
   const handleSelectService = useCallback((nextServiceId: string) => {
     setSelectedServiceId(nextServiceId);
@@ -166,11 +214,19 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
   useEffect(() => {
     if (prevOrgSlugRef.current !== orgSlug) {
       prevOrgSlugRef.current = orgSlug;
+      traceDetailAbortRef.current?.abort();
+      tracesListAbortRef.current?.abort();
+      traceDetailSeqRef.current += 1;
+      tracesListSeqRef.current += 1;
       setSelectedServiceId(initialServiceId || '');
       setSelectedEnvironmentId('');
       setSelectedSeriesId('');
       setSelectedTraceId('');
       setTraceDetail(null);
+      setTraceError(null);
+      setTraceLoading(false);
+      setHighlightedSpanId('');
+      setLogTraceFilter('');
       setTabError(null);
     }
   }, [orgSlug, initialServiceId]);
@@ -180,7 +236,7 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
     if (prevInitialServiceIdRef.current !== initialServiceId) {
       prevInitialServiceIdRef.current = initialServiceId;
       setSelectedServiceId(initialServiceId || searchParams.get('serviceId') || '');
-      setSelectedEnvironmentId('');
+      setSelectedEnvironmentId(searchParams.get('environmentId') || '');
       setSelectedSeriesId('');
       setTabError(null);
     }
@@ -188,7 +244,23 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
 
   useEffect(() => {
     const paramTrace = searchParams.get('traceId');
+    const paramLogTrace = searchParams.get('trace_id');
     const paramTab = searchParams.get('tab');
+    const paramLogsView = searchParams.get('logsView');
+    const paramEnv = searchParams.get('environmentId');
+    const paramRange = searchParams.get('range');
+    if (paramRange) {
+      setRange(normalizeInitialRange(paramRange));
+    }
+    if (paramEnv !== null && paramEnv !== '') {
+      setSelectedEnvironmentId(paramEnv);
+    }
+    if (paramLogTrace !== null) {
+      setLogTraceFilter(paramLogTrace);
+    }
+    if (paramLogsView === 'live_tail' || paramLogsView === 'intelligence') {
+      setLogsViewMode(paramLogsView);
+    }
     if (paramTab && paramTab !== 'traces') {
       setActiveTab(normalizeInitialTab(paramTab));
     } else if (paramTrace) {
@@ -423,6 +495,11 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
   ]);
 
   const loadTraces = useCallback(async () => {
+    tracesListAbortRef.current?.abort();
+    const controller = new AbortController();
+    tracesListAbortRef.current = controller;
+    const seq = ++tracesListSeqRef.current;
+
     setTabLoading(true);
     setTabError(null);
     try {
@@ -441,10 +518,12 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
           range,
           limit: 50,
         },
-        clientOptions
+        { ...clientOptions, signal: controller.signal }
       );
+      if (seq !== tracesListSeqRef.current) return;
       setTracesList(res.traces);
     } catch (err) {
+      if (isAbortError(err) || seq !== tracesListSeqRef.current) return;
       setTracesList([]);
       if (err instanceof ObservabilityApiError && err.status === 401) {
         setErrorStatus(401);
@@ -455,7 +534,9 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
         setTabError({ status: null, message: err instanceof Error ? err.message : String(err) });
       }
     } finally {
-      setTabLoading(false);
+      if (seq === tracesListSeqRef.current) {
+        setTabLoading(false);
+      }
     }
   }, [
     orgSlug,
@@ -470,25 +551,59 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
 
   const loadTraceWaterfall = useCallback(
     async (traceId: string) => {
-      if (!traceId.trim()) {
+      traceDetailAbortRef.current?.abort();
+      const cleaned = traceId.trim();
+      if (!cleaned) {
+        traceDetailSeqRef.current += 1;
         setTraceDetail(null);
+        setTraceError(null);
+        setTraceLoading(false);
         return;
       }
+      const controller = new AbortController();
+      traceDetailAbortRef.current = controller;
+      const seq = ++traceDetailSeqRef.current;
+
       setTraceLoading(true);
+      setTraceError(null);
+      setHighlightedSpanId('');
       try {
-        const detail = await getObservabilityTraceDetail(orgSlug, traceId.trim(), clientOptions);
+        const detail = await getObservabilityTraceDetail(
+          orgSlug,
+          cleaned,
+          { ...clientOptions, signal: controller.signal },
+          {
+            service_id: selectedServiceId || undefined,
+            environment_id: selectedEnvironmentId || undefined,
+            request_id: contextRequestId || undefined,
+          }
+        );
+        if (seq !== traceDetailSeqRef.current) return;
         setTraceDetail(detail);
+        setTraceError(null);
       } catch (err) {
+        if (isAbortError(err) || seq !== traceDetailSeqRef.current) return;
         setTraceDetail(null);
         if (err instanceof ObservabilityApiError && err.status === 401) {
           setErrorStatus(401);
           setErrorMessage(err.message);
+          return;
+        }
+        if (err instanceof ObservabilityApiError) {
+          setTraceError({ status: err.status, message: err.message });
+        } else {
+          setTraceError({
+            status: null,
+            message: err instanceof Error ? err.message : String(err),
+          });
         }
       } finally {
-        setTraceLoading(false);
+        if (seq === traceDetailSeqRef.current) {
+          setTraceLoading(false);
+        }
       }
     },
-    [orgSlug, clientOptions]
+    [orgSlug, clientOptions, selectedServiceId, selectedEnvironmentId, contextRequestId]
   );
 
   useEffect(() => {
@@ -527,17 +642,66 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
     selectedTraceId,
   ]);
 
-  const handleOpenTraceFromElsewhere = (traceId: string) => {
-    setSelectedTraceId(traceId);
-    setTabError(null);
-    setActiveTab('traces');
-    setSearchParams((prev) => {
-      const next = new URLSearchParams(prev);
-      next.set('tab', 'traces');
-      next.set('traceId', traceId);
-      return next;
-    });
-  };
+  const handleSelectTrace = useCallback(
+    (traceId: string) => {
+      setSelectedTraceId(traceId);
+      setTraceError(null);
+      setHighlightedSpanId('');
+      setSearchParams((prev) => {
+        const next = new URLSearchParams(prev);
+        next.set('tab', 'traces');
+        next.set('traceId', traceId);
+        next.set('range', range);
+        if (selectedServiceId) next.set('serviceId', selectedServiceId);
+        if (selectedEnvironmentId) next.set('environmentId', selectedEnvironmentId);
+        return next;
+      });
+    },
+    [range, selectedServiceId, selectedEnvironmentId, setSearchParams]
+  );
+
+  const handleOpenTraceFromElsewhere = useCallback(
+    (traceId: string, source: 'logs' | 'incident' = 'logs') => {
+      setSelectedTraceId(traceId);
+      setTabError(null);
+      setTraceError(null);
+      setHighlightedSpanId('');
+      setActiveTab('traces');
+      setSearchParams((prev) => {
+        const next = new URLSearchParams(prev);
+        next.set('tab', 'traces');
+        next.set('traceId', traceId);
+        next.set('from', source);
+        next.set('range', range);
+        if (selectedServiceId) next.set('serviceId', selectedServiceId);
+        if (selectedEnvironmentId) next.set('environmentId', selectedEnvironmentId);
+        return next;
+      });
+    },
+    [range, selectedServiceId, selectedEnvironmentId, setSearchParams]
+  );
+
+  const handleOpenLogsForTrace = useCallback(
+    (traceId: string, mode: 'intelligence' | 'live_tail' = 'intelligence') => {
+      setLogTraceFilter(traceId);
+      setLogsViewMode(mode);
+      setTabError(null);
+      setActiveTab('logs');
+      setSearchParams((prev) => {
+        const next = new URLSearchParams(prev);
+        next.set('tab', 'logs');
+        next.set('trace_id', traceId);
+        next.set('logsView', mode);
+        next.set('from', 'trace');
+        next.set('traceId', traceId);
+        next.set('range', range);
+        if (selectedServiceId) next.set('serviceId', selectedServiceId);
+        if (selectedEnvironmentId) next.set('environmentId', selectedEnvironmentId);
+        return next;
+      });
+    },
+    [range, selectedServiceId, selectedEnvironmentId, setSearchParams]
+  );
 
   if (errorMessage) {
     return (
@@ -1390,6 +1554,9 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
               enabled={activeTab === 'logs' && logsViewMode === 'live_tail'}
               initialServiceId={selectedServiceId}
               initialEnvironmentId={selectedEnvironmentId}
+              initialTraceId={logTraceFilter}
+              initialRequestId={contextRequestId}
+              initialTimeRange={mapObservabilityRangeToLogRange(range)}
               hideIntelligenceLink
               onSwitchToDemo={onSwitchToDemo}
             />
@@ -1737,7 +1904,7 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
                     <button
                       key={tr.trace_id}
                       type="button"
-                      onClick={() => setSelectedTraceId(tr.trace_id)}
+                      onClick={() => handleSelectTrace(tr.trace_id)}
                       className={`w-full text-start p-3.5 rounded-xl border transition space-y-1.5 cursor-pointer ${
                         selected
                           ? 'bg-emerald-500/8 border-emerald-500'
@@ -1775,6 +1942,34 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
 
             {/* Trace Waterfall Inspector */}
             <div className="lg:col-span-7 p-4 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-4">
+              {(originFrom === 'logs' || (originFrom === 'incident' && originIncidentId)) && (
+                <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[11px]">
+                  <span className="text-[var(--text-secondary)]">
+                    {originFrom === 'incident'
+                      ? t('بازشده از صفحه بررسی رخداد', 'Opened from Incident Investigation')
+                      : t('بازشده از جریان یا هوشمندی لاگ‌ها', 'Opened from Log Investigation')}
+                  </span>
+                  {originFrom === 'incident' && originIncidentId ? (
+                    <Link
+                      to={`${base}/incidents/${encodeURIComponent(originIncidentId)}`}
+                      className="inline-flex items-center gap-1 font-bold text-emerald-700 dark:text-emerald-300 hover:underline"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{t('بازگشت به رخداد', 'Back to Incident')}</span>
+                    </Link>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenLogsForTrace(selectedTraceId || '', logsViewMode)}
+                      className="inline-flex items-center gap-1 font-bold text-emerald-700 dark:text-emerald-300 hover:underline cursor-pointer"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{t('بازگشت به لاگ‌ها', 'Back to Logs')}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
               {!selectedTraceId ? (
                 <EmptyState
                   icon={Radar}
@@ -1785,12 +1980,50 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
                   )}
                 />
               ) : traceLoading ? (
-                <div className="p-8 text-center text-xs text-[var(--text-muted)]">
+                <div
+                  className="p-8 text-center text-xs text-[var(--text-muted)]"
+                  role="status"
+                  aria-live="polite"
+                >
                   {t('در حال بارگذاری آبشار Trace...', 'Loading trace span waterfall...')}
                 </div>
-              ) : !traceDetail ? (
+              ) : traceError && traceError.status === 403 ? (
                 <EmptyState
                   icon={Lock}
+                  title={t('دسترسی به این Trace مجاز نیست', 'Trace Access Restricted')}
+                  description={t(
+                    'این Trace در سرویس یا محیطی قرار دارد که خارج از مجوزهای RBAC شماست.',
+                    'This trace belongs to a service or environment outside your RBAC permissions.'
+                  )}
+                />
+              ) : traceError && traceError.status === 404 ? (
+                <EmptyState
+                  icon={Radar}
+                  title={t('این Trace یافت نشد', 'Trace Not Found')}
+                  description={t(
+                    'هیچ اسپن یا لاگ هم‌بسته‌ای برای این شناسه در این سازمان ثبت نشده است.',
+                    'No OTLP spans or correlated logs were found for this trace_id in this organization.'
+                  )}
+                />
+              ) : traceError ? (
+                <EmptyState
+                  icon={AlertTriangle}
+                  title={t('خطا در بارگذاری جزئیات Trace', 'Unable to Load Trace Details')}
+                  description={traceError.message}
+                  action={
+                    <button
+                      type="button"
+                      onClick={() => void loadTraceWaterfall(selectedTraceId)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs font-bold cursor-pointer hover:border-emerald-500"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{t('تلاش مجدد', 'Retry')}</span>
+                    </button>
+                  }
+                />
+              ) : !traceDetail ? (
+                <EmptyState
+                  icon={Radar}
                   title={t('جزئیات این Trace در دسترس نیست', 'Trace Details Unavailable')}
                   description={t(
                     'ممکن است این Trace وجود نداشته باشد یا در محیطی باشد که دسترسی مشاهده آن را ندارید.',
@@ -1799,18 +2032,96 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
                 />
               ) : (
                 <div className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--border-subtle)]">
-                    <div>
-                      <p className="font-mono text-xs font-extrabold">{traceDetail.trace_id}</p>
+                  <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-[var(--border-subtle)]">
+                    <div className="space-y-1 min-w-0">
+                      <p dir="ltr" className="font-mono text-xs font-extrabold break-all text-left">
+                        {traceDetail.trace_id}
+                      </p>
                       <p className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
                         total {traceDetail.duration_ms} ms · {traceDetail.span_count} spans ·{' '}
                         {traceDetail.log_count} logs · slow ≥ {traceDetail.slow_threshold_ms} ms
                       </p>
+                      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                        {traceDetail.correlation_source && (
+                          <span className="px-2 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                            {traceDetail.correlation_source}
+                          </span>
+                        )}
+                        <span className="text-[var(--text-muted)]">
+                          {traceDetail.services_involved.map((s) => s.service_slug).join(' → ')}
+                        </span>
+                      </div>
                     </div>
-                    <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                      {traceDetail.services_involved.map((s) => s.service_slug).join(' → ')}
-                    </span>
+
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenLogsForTrace(traceDetail.trace_id, 'intelligence')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-emerald-500 text-[11px] font-bold cursor-pointer"
+                      >
+                        <Terminal className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                        <span>{t('مشاهده لاگ‌های این Trace', 'View Trace Logs')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenLogsForTrace(traceDetail.trace_id, 'live_tail')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-[11px] font-bold cursor-pointer hover:bg-emerald-700"
+                      >
+                        <Activity className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>{t('باز کردن در Live Tail', 'Open in Live Tail')}</span>
+                      </button>
+                    </div>
                   </div>
+
+                  {/* Shared Request IDs */}
+                  {traceDetail.shared_request_ids && traceDetail.shared_request_ids.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                      <span className="font-sans font-bold text-[var(--text-secondary)]">
+                        {t('شناسه‌های درخواست مشترک:', 'Shared request_id:')}
+                      </span>
+                      {traceDetail.shared_request_ids.map((rid) => (
+                        <span
+                          key={rid}
+                          dir="ltr"
+                          className="px-2 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-primary)]"
+                        >
+                          {rid}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Honest Data Integrity / Truncation / Missing-Parent Notices */}
+                  {(traceDetail.has_missing_parents ||
+                    traceDetail.spans_truncated ||
+                    traceDetail.logs_truncated) && (
+                    <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/35 text-[11px] text-amber-800 dark:text-amber-200 space-y-1">
+                      {traceDetail.has_missing_parents && (
+                        <p>
+                          {t(
+                            `${traceDetail.orphan_span_count ?? 1} اسپن والد ناموجود دارد (Missing Parent Span) و به‌عنوان ریشه موقت نمایش داده شده است.`,
+                            `${traceDetail.orphan_span_count ?? 1} orphan span(s) reference a missing parent_span_id and are shown at root depth.`
+                          )}
+                        </p>
+                      )}
+                      {traceDetail.spans_truncated && (
+                        <p>
+                          {t(
+                            `تعداد اسپن‌ها به سقف ${traceDetail.span_limit ?? 500} محدود شده است.`,
+                            `Span waterfall truncated at ${traceDetail.span_limit ?? 500} spans.`
+                          )}
+                        </p>
+                      )}
+                      {traceDetail.logs_truncated && (
+                        <p>
+                          {t(
+                            `تعداد لاگ‌های هم‌بسته به سقف ${traceDetail.log_limit ?? 300} محدود شده است.`,
+                            `Correlated logs truncated at ${traceDetail.log_limit ?? 300} events.`
+                          )}
+                        </p>
+                      )}
+                    </div>
+                  )}
 
                   {/* Service Hops */}
                   {traceDetail.service_hops.length > 0 && (
@@ -1818,7 +2129,7 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
                       <h4 className="font-bold text-[11px] text-[var(--text-secondary)]">
                         {t('مسیر فراخوانی بین سرویس‌ها (Service Hops)', 'Cross-Service Span Hops')}
                       </h4>
-                      <div className="flex flex-wrap gap-2 font-mono text-[10px]">
+                      <div dir="ltr" className="flex flex-wrap gap-2 font-mono text-[10px]">
                         {traceDetail.service_hops.map((hop, idx) => (
                           <span
                             key={`${hop.source_service_id}-${hop.target_service_id}-${idx}`}
@@ -1834,26 +2145,40 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
                   )}
 
                   {/* Span Waterfall Bars */}
-                  {traceDetail.spans.length > 0 && (
+                  {traceDetail.spans.length === 0 ? (
+                    <div className="p-3 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[11px] text-[var(--text-secondary)]">
+                      {t(
+                        'اسپن OTLP برای این Trace ثبت نشده است؛ تنها لاگ‌های هم‌بسته نمایش داده می‌شوند.',
+                        'No OTLP spans recorded for this trace; displaying correlated log events only.'
+                      )}
+                    </div>
+                  ) : (
                     <div className="space-y-1.5">
                       <h4 className="font-bold text-[11px] text-[var(--text-secondary)]">
                         {t('نمودار آبشاری اسپن‌ها (Span Waterfall)', 'Span Timing Waterfall')}
                       </h4>
-                      <div className="space-y-1.5">
+                      <div dir="ltr" className="space-y-1.5 text-left">
                         {traceDetail.spans.map((sp) => {
                           const total = Math.max(traceDetail.duration_ms, 1);
                           const leftPct = Math.min(92, (sp.offset_ms / total) * 100);
                           const widthPct = Math.max(4, Math.min(100 - leftPct, (sp.duration_ms / total) * 100));
+                          const isHighlighted = highlightedSpanId === sp.span_id;
+                          const hasAttrs = sp.attributes && Object.keys(sp.attributes).length > 0;
                           return (
                             <div
                               key={sp.id}
-                              className="p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-1"
+                              data-span-id={sp.span_id}
+                              className={`p-2 rounded-lg border space-y-1 transition ${
+                                isHighlighted
+                                  ? 'bg-sky-500/10 border-sky-500'
+                                  : 'bg-[var(--bg-surface)] border-[var(--border-subtle)]'
+                              }`}
                             >
                               <div
                                 className="flex items-center justify-between gap-2 font-mono text-[11px]"
-                                style={{ paddingInlineStart: `${Math.min(sp.depth, 5) * 14}px` }}
+                                style={{ paddingLeft: `${Math.min(sp.depth, 5) * 14}px` }}
                               >
-                                <div className="flex items-center gap-1.5 min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                                   <span className="font-bold truncate">{sp.name}</span>
                                   <span className="text-[10px] text-[var(--text-muted)]">
                                     ({sp.service_slug})
@@ -1866,6 +2191,11 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
                                   {sp.is_slow && (
                                     <span className="px-1 py-0.2 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[9px] font-bold">
                                       SLOW
+                                    </span>
+                                  )}
+                                  {sp.is_missing_parent && (
+                                    <span className="px-1 py-0.2 rounded bg-purple-500/15 text-purple-700 dark:text-purple-300 text-[9px] font-bold">
+                                      ORPHAN
                                     </span>
                                   )}
                                 </div>
@@ -1885,6 +2215,20 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
                                   style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
                                 />
                               </div>
+                              {(sp.status_message || hasAttrs) && (
+                                <details className="text-[10px] text-[var(--text-muted)] font-mono">
+                                  <summary className="cursor-pointer select-none hover:text-[var(--text-primary)]">
+                                    span:{sp.span_id.slice(0, 12)}
+                                    {sp.parent_span_id ? ` · parent:${sp.parent_span_id.slice(0, 12)}` : ' · root'}
+                                    {sp.status_message ? ` · ${sp.status_message}` : ''}
+                                  </summary>
+                                  {hasAttrs && (
+                                    <pre className="mt-1 p-2 rounded bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-x-auto whitespace-pre-wrap">
+                                      {JSON.stringify(sp.attributes, null, 2)}
+                                    </pre>
+                                  )}
+                                </details>
+                              )}
                             </div>
                           );
                         })}
@@ -1893,52 +2237,94 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
                   )}
 
                   {/* Correlated Trace Logs */}
-                  {traceDetail.logs.length > 0 && (
-                    <div className="space-y-1.5 pt-2 border-t border-[var(--border-subtle)]">
-                      <h4 className="font-bold text-[11px] text-[var(--text-secondary)]">
-                        {t('لاگ‌های هم‌بسته با این Trace', 'Correlated Trace Logs')} ({traceDetail.logs.length})
-                      </h4>
+                  <div className="space-y-1.5 pt-2 border-t border-[var(--border-subtle)]">
+                    <h4 className="font-bold text-[11px] text-[var(--text-secondary)]">
+                      {t('لاگ‌های هم‌بسته با این Trace', 'Correlated Trace Logs')} ({traceDetail.logs.length})
+                    </h4>
+                    {traceDetail.logs.length === 0 ? (
+                      <p className="p-3 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[11px] text-[var(--text-muted)]">
+                        {t(
+                          'هیچ لاگ هم‌بسته‌ای برای این Trace در محدوده مجاز شما ثبت نشده است.',
+                          'No correlated logs recorded for this trace in your permitted scope.'
+                        )}
+                      </p>
+                    ) : (
                       <div className="space-y-1.5 font-mono text-[11px]">
                         {traceDetail.logs.map((lg) => (
                           <div
                             key={lg.id}
-                            className="p-2.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-0.5"
+                            className="p-2.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-1"
                           >
-                            <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--text-muted)]">
-                              <span>
-                                {lg.severity.toUpperCase()} · {lg.service_slug}/{lg.environment_slug}
-                              </span>
-                              <span>{lg.occurred_at}</span>
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-[var(--text-muted)]">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`font-bold uppercase ${
+                                    lg.severity === 'critical' || lg.severity === 'error'
+                                      ? 'text-rose-600 dark:text-rose-400'
+                                      : lg.severity === 'warning'
+                                      ? 'text-amber-600 dark:text-amber-400'
+                                      : 'text-emerald-600 dark:text-emerald-400'
+                                  }`}
+                                >
+                                  {lg.severity}
+                                </span>
+                                <span>
+                                  · {lg.service_slug}/{lg.environment_slug}
+                                </span>
+                                {lg.span_id && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setHighlightedSpanId(lg.span_id!)}
+                                    className="px-1.5 py-0.5 rounded bg-sky-500/10 border border-sky-500/35 text-sky-700 dark:text-sky-300 cursor-pointer hover:underline"
+                                  >
+                                    span:{lg.span_id.slice(0, 12)}
+                                  </button>
+                                )}
+                                {lg.correlation_key_source === 'correlation_id' && (
+                                  <span className="px-1.5 py-0.5 rounded bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[9px]">
+                                    via correlation_id
+                                  </span>
+                                )}
+                              </div>
+                              <span className="tabular-nums">{lg.occurred_at}</span>
                             </div>
                             <p className="text-[var(--text-primary)] break-all">{lg.message}</p>
                           </div>
                         ))}
                       </div>
-                    </div>
-                  )}
+                    )}
+                  </div>
 
                   {/* Correlated Alerts & Incidents */}
                   {(traceDetail.correlated_incidents.length > 0 ||
                     traceDetail.correlated_alerts.length > 0) && (
-                    <div className="pt-2 border-t border-[var(--border-subtle)] flex flex-wrap gap-2 text-[10px] font-mono">
-                      {traceDetail.correlated_incidents.map((inc) => (
-                        <Link
-                          key={inc.id}
-                          to={`${base}/incidents/${inc.id}`}
-                          className="px-2 py-1 rounded border border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:underline"
-                        >
-                          INC ({inc.priority}): {inc.title}
-                        </Link>
-                      ))}
-                      {traceDetail.correlated_alerts.map((al) => (
-                        <Link
-                          key={al.id}
-                          to={`${base}/alerts`}
-                          className="px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:underline"
-                        >
-                          ALERT: {al.title}
-                        </Link>
-                      ))}
+                    <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2">
+                      <p className="text-[10px] text-[var(--text-muted)]">
+                        {t(
+                          'هم‌بستگی رخدادها و هشدارها بر اساس هم‌پوشانی سرویس و بازه زمانی (±۳۰ دقیقه) است:',
+                          'Incidents and alerts correlated by service and time-window overlap (±30m):'
+                        )}
+                      </p>
+                      <div className="flex flex-wrap gap-2 text-[10px] font-mono">
+                        {traceDetail.correlated_incidents.map((inc) => (
+                          <Link
+                            key={inc.id}
+                            to={`${base}/incidents/${inc.id}?from=trace&traceId=${encodeURIComponent(traceDetail.trace_id)}`}
+                            className="px-2 py-1 rounded border border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:underline"
+                          >
+                            INC ({inc.priority}): {inc.title}
+                          </Link>
+                        ))}
+                        {traceDetail.correlated_alerts.map((al) => (
+                          <Link
+                            key={al.id}
+                            to={`${base}/alerts`}
+                            className="px-2 py-1 rounded border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:underline"
+                          >
+                            ALERT: {al.title}
+                          </Link>
+                        ))}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -2146,9 +2532,22 @@ export const LiveOrgObservabilityConsole: React.FC<LiveOrgObservabilityConsolePr
         }
       >
         {inspectedLog && (
-          <pre className="p-3 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono text-[11px] overflow-x-auto whitespace-pre-wrap">
-            {JSON.stringify(inspectedLog, null, 2)}
-          </pre>
+          <div className="space-y-3">
+            {!inspectedLog.trace_id && (
+              <div className="p-2.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)]">
+                {t(
+                  'شناسه trace_id برای این لاگ ثبت نشده است؛ امکان پرش مستقیم به آبشار Trace وجود ندارد.',
+                  'No trace_id attached to this log event. Direct trace waterfall navigation is unavailable.'
+                )}
+              </div>
+            )}
+            <pre
+              dir="ltr"
+              className="p-3 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono text-[11px] overflow-x-auto whitespace-pre-wrap text-left"
+            >
+              {JSON.stringify(inspectedLog, null, 2)}
+            </pre>
+          </div>
         )}
       </Modal>
     </div>

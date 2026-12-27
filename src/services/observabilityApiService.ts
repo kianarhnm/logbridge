@@ -11,6 +11,7 @@ export type MetricAggregation = 'avg' | 'min' | 'max' | 'sum' | 'count' | 'last'
 export interface ObservabilityClientOptions {
   apiBaseUrl?: string;
   bearerToken?: string;
+  signal?: AbortSignal;
 }
 
 export class ObservabilityApiError extends Error {
@@ -40,7 +41,11 @@ async function requestJson<T>(
   path: string,
   options: ObservabilityClientOptions = {}
 ): Promise<T> {
-  const { response, parsed } = await executeApiRequest(path, options, {});
+  const { response, parsed } = await executeApiRequest(
+    path,
+    options,
+    options.signal ? { signal: options.signal } : {}
+  );
   if (!response.ok) {
     throw new ObservabilityApiError(
       response.status,
@@ -284,6 +289,7 @@ export interface TraceWaterfallSpanDto {
   trace_id: string;
   span_id: string;
   parent_span_id: string | null;
+  is_missing_parent?: boolean;
   name: string;
   kind: string;
   status_code: 'unset' | 'ok' | 'error';
@@ -304,13 +310,31 @@ export interface TraceWaterfallSpanDto {
 
 export interface TraceDetailResponseDto {
   trace_id: string;
+  correlation_source?: 'otlp_traces' | 'log_correlation' | 'mixed';
   started_at: string;
   ended_at: string;
   duration_ms: number;
   slow_threshold_ms: number;
   span_count: number;
+  span_limit?: number;
+  spans_truncated?: boolean;
+  slow_span_count?: number;
+  error_span_count?: number;
+  has_missing_parents?: boolean;
+  orphan_span_count?: number;
   log_count: number;
+  log_limit?: number;
+  logs_truncated?: boolean;
+  error_log_count?: number;
   error_count: number;
+  shared_request_ids?: string[];
+  requested_context?: {
+    service_id: string | null;
+    environment_id: string | null;
+    request_id: string | null;
+    since: string | null;
+    until: string | null;
+  };
   services_involved: Array<{
     service_id: string;
     service_slug: string;
@@ -330,11 +354,14 @@ export interface TraceDetailResponseDto {
     id: string;
     service_id: string;
     service_slug: string;
+    environment_id?: string;
     environment_slug: string;
     severity: string;
     event_type: string;
     message: string;
     span_id: string | null;
+    request_id?: string | null;
+    correlation_key_source?: 'otel.trace_id' | 'trace_id' | 'correlation_id' | 'none';
     occurred_at: string;
     attributes: Record<string, unknown>;
   }>;
@@ -343,8 +370,11 @@ export interface TraceDetailResponseDto {
     title: string;
     severity: string;
     status: string;
+    service_id?: string;
     service_slug: string;
+    environment_slug?: string | null;
     last_detected_at: string;
+    correlation_reason?: string;
   }>;
   correlated_incidents: Array<{
     id: string;
@@ -352,8 +382,12 @@ export interface TraceDetailResponseDto {
     severity: string;
     priority: string;
     status: string;
+    service_id?: string;
     service_slug: string;
+    environment_id?: string | null;
+    environment_slug?: string | null;
     first_detected_at: string;
+    correlation_reason?: string;
   }>;
 }
 
@@ -637,10 +671,24 @@ export async function listObservabilityTraces(
 export async function getObservabilityTraceDetail(
   orgSlug: string,
   traceId: string,
-  options: ObservabilityClientOptions = {}
+  options: ObservabilityClientOptions = {},
+  context: {
+    service_id?: string;
+    environment_id?: string;
+    request_id?: string;
+    since?: string;
+    until?: string;
+  } = {}
 ): Promise<TraceDetailResponseDto> {
+  const query = buildQuery({
+    service_id: context.service_id,
+    environment_id: context.environment_id,
+    request_id: context.request_id,
+    since: context.since,
+    until: context.until,
+  });
   return requestJson<TraceDetailResponseDto>(
-    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/observability/traces/${encodeURIComponent(traceId)}/`,
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/observability/traces/${encodeURIComponent(traceId)}/${query}`,
     options
   );
 }

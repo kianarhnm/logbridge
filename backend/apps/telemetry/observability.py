@@ -1705,11 +1705,40 @@ def list_traces(
     }
 
 
+_INVALID_TRACE_ID_RE = re.compile(r"[\s\x00-\x1f\x7f/\\]")
+_REQUEST_ID_ATTR_KEYS: tuple[str, ...] = ("request_id", "http.request_id", "x_request_id")
+
+
+def _extract_trace_key_and_source(attrs: Any) -> tuple[str, str]:
+    if not isinstance(attrs, dict):
+        return "", "none"
+    for key in _TRACE_ATTR_KEYS:
+        val = attrs.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().lower()[:64], key
+    return "", "none"
+
+
+def _extract_request_id_from_attrs(attrs: Any) -> str | None:
+    if not isinstance(attrs, dict):
+        return None
+    for key in _REQUEST_ID_ATTR_KEYS:
+        val = attrs.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()[:128]
+    return None
+
+
 def get_trace_detail(
     *,
     organization: Organization,
     actor: Any,
     trace_id: str,
+    service_id: uuid.UUID | None = None,
+    environment_id: uuid.UUID | None = None,
+    request_id: str | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
     resource_access_policy: ResourceAccessPolicy | None = None,
 ) -> dict[str, Any]:
     """Return full trace waterfall, slow-span highlights, service hops, correlated logs & incidents."""
@@ -1722,8 +1751,30 @@ def get_trace_detail(
         raise Http404("Organization not found.")
 
     cleaned_trace = (trace_id or "").strip().lower()
-    if not cleaned_trace or len(cleaned_trace) > 64:
-        raise ValidationError({"trace_id": ["trace_id is required and must be <= 64 characters."]})
+    if not cleaned_trace or len(cleaned_trace) > 64 or _INVALID_TRACE_ID_RE.search(cleaned_trace):
+        raise ValidationError(
+            {"trace_id": ["trace_id is required, must be <= 64 characters, and cannot contain whitespace or slashes."]}
+        )
+
+    # Validate optional navigation context without restricting cross-service waterfall hops.
+    if service_id is not None or environment_id is not None:
+        _resolve_optional_telemetry_scope_filter(
+            organization=organization,
+            actor=actor,
+            service_id=service_id,
+            environment_id=environment_id,
+        )
+
+    cleaned_request_id = (request_id or "").strip()[:128] or None
+    validated_since: datetime | None = None
+    validated_until: datetime | None = None
+    if since is not None or until is not None:
+        if since is not None:
+            validated_since = ensure_utc_aware(since)
+        if until is not None:
+            validated_until = ensure_utc_aware(until)
+        if validated_since is not None and validated_until is not None and validated_since >= validated_until:
+            raise ValidationError({"since": ["'since' must be earlier than 'until'."]})
 
     logs_allowed, logs_env_ids = _permitted_signal_env_ids(
         organization=organization,
@@ -1747,8 +1798,10 @@ def get_trace_detail(
             code="permission_denied",
         )
 
+    span_limit = 500
+    log_limit = 300
     trace_env_ids = sorted(set(logs_env_ids if logs_allowed else []) | set(metrics_env_ids if metrics_allowed else []))
-    spans = (
+    raw_spans = (
         list(
             TraceSpan.objects.select_related("service", "environment")
             .filter(
@@ -1756,12 +1809,15 @@ def get_trace_detail(
                 environment_id__in=trace_env_ids,
                 trace_id__iexact=cleaned_trace,
             )
-            .order_by("started_at", "created_at")[:500]
+            .order_by("started_at", "created_at", "id")[: span_limit + 1]
         )
         if trace_env_ids
         else []
     )
-    logs = (
+    spans_truncated = len(raw_spans) > span_limit
+    spans = raw_spans[:span_limit]
+
+    raw_logs = (
         list(
             LogEvent.objects.select_related("service", "environment")
             .filter(
@@ -1773,11 +1829,13 @@ def get_trace_detail(
                 | Q(attributes__trace_id__iexact=cleaned_trace)
                 | Q(attributes__correlation_id__iexact=cleaned_trace)
             )
-            .order_by("occurred_at", "created_at")[:300]
+            .order_by("occurred_at", "created_at", "id")[: log_limit + 1]
         )
         if (logs_allowed and logs_env_ids)
         else []
     )
+    logs_truncated = len(raw_logs) > log_limit
+    logs = raw_logs[:log_limit]
 
     if not spans and not logs:
         # Check if trace exists in a restricted environment -> 403 vs 404
@@ -1809,10 +1867,13 @@ def get_trace_detail(
     span_by_sid: dict[str, TraceSpan] = {sp.span_id: sp for sp in spans}
     children_by_parent: dict[str, list[TraceSpan]] = defaultdict(list)
     roots: list[TraceSpan] = []
+    missing_parent_span_ids: set[str] = set()
     for sp in spans:
         if sp.parent_span_id and sp.parent_span_id in span_by_sid and sp.parent_span_id != sp.span_id:
             children_by_parent[sp.parent_span_id].append(sp)
         else:
+            if sp.parent_span_id and sp.parent_span_id != sp.span_id:
+                missing_parent_span_ids.add(sp.span_id)
             roots.append(sp)
 
     # Order waterfall deterministically via DFS from roots
@@ -1831,6 +1892,7 @@ def get_trace_detail(
                 "trace_id": node.trace_id,
                 "span_id": node.span_id,
                 "parent_span_id": node.parent_span_id or None,
+                "is_missing_parent": node.span_id in missing_parent_span_ids,
                 "name": node.name,
                 "kind": node.kind,
                 "status_code": node.status_code,
@@ -1849,10 +1911,10 @@ def get_trace_detail(
                 "attributes": node.attributes,
             }
         )
-        for child in sorted(children_by_parent.get(node.span_id, []), key=lambda s: s.started_at):
+        for child in sorted(children_by_parent.get(node.span_id, []), key=lambda s: (s.started_at, s.span_id)):
             _visit(child, depth + 1)
 
-    for root in sorted(roots, key=lambda s: s.started_at):
+    for root in sorted(roots, key=lambda s: (s.started_at, s.span_id)):
         _visit(root, 0)
     for sp in spans:
         if sp.span_id not in visited_span_ids:
@@ -1894,6 +1956,12 @@ def get_trace_detail(
         key=lambda item: item["service_slug"],
     )
 
+    shared_request_ids_set: set[str] = set()
+    for obj in [*spans, *logs]:
+        rid = _extract_request_id_from_attrs(obj.attributes)
+        if rid and len(shared_request_ids_set) < 10:
+            shared_request_ids_set.add(rid)
+
     correlated_alerts: list[dict[str, Any]] = []
     correlated_incidents: list[dict[str, Any]] = []
     if involved_svc_ids:
@@ -1925,8 +1993,11 @@ def get_trace_detail(
                         "title": al.title,
                         "severity": al.severity,
                         "status": al.status,
+                        "service_id": str(al.service_id),
                         "service_slug": al.service.slug,
+                        "environment_slug": al.environment.slug if al.environment_id else None,
                         "last_detected_at": al.last_detected_at.isoformat(),
+                        "correlation_reason": "time_window_service_overlap",
                     }
                 )
         incidents_scope_q = _build_permitted_scope_q(
@@ -1956,39 +2027,81 @@ def get_trace_detail(
                         "severity": inc.severity,
                         "priority": inc.priority,
                         "status": inc.status,
+                        "service_id": str(inc.service_id),
                         "service_slug": inc.service.slug,
+                        "environment_id": str(inc.environment_id) if inc.environment_id else None,
+                        "environment_slug": inc.environment.slug if inc.environment_id else None,
                         "first_detected_at": inc.first_detected_at.isoformat(),
+                        "correlation_reason": "time_window_service_overlap",
                     }
                 )
 
+    if spans and logs:
+        correlation_source = "mixed"
+    elif spans:
+        correlation_source = "otlp_traces"
+    else:
+        correlation_source = "log_correlation"
+
+    error_span_count = sum(1 for sp in spans if sp.status_code == TraceSpan.StatusCode.ERROR)
+    error_log_count = sum(
+        1 for ev in logs if ev.severity in {LogEvent.Severity.ERROR, LogEvent.Severity.CRITICAL}
+    )
+    slow_span_count = sum(1 for sp in spans if sp.duration_ms >= slow_threshold_ms)
+
+    serialized_logs: list[dict[str, Any]] = []
+    for ev in logs:
+        attrs = ev.attributes if isinstance(ev.attributes, dict) else {}
+        _, corr_key_source = _extract_trace_key_and_source(attrs)
+        serialized_logs.append(
+            {
+                "id": str(ev.id),
+                "service_id": str(ev.service_id),
+                "service_slug": ev.service.slug,
+                "environment_id": str(ev.environment_id),
+                "environment_slug": ev.environment.slug,
+                "severity": ev.severity,
+                "event_type": ev.event_type,
+                "message": ev.message,
+                "span_id": attrs.get("otel.span_id") or attrs.get("span_id"),
+                "request_id": _extract_request_id_from_attrs(attrs),
+                "correlation_key_source": corr_key_source,
+                "occurred_at": ev.occurred_at.isoformat(),
+                "attributes": ev.attributes,
+            }
+        )
+
     return {
         "trace_id": cleaned_trace,
+        "correlation_source": correlation_source,
         "started_at": trace_start.isoformat(),
         "ended_at": trace_end.isoformat(),
         "duration_ms": total_duration_ms,
         "slow_threshold_ms": slow_threshold_ms,
         "span_count": len(spans),
+        "span_limit": span_limit,
+        "spans_truncated": spans_truncated,
+        "slow_span_count": slow_span_count,
+        "error_span_count": error_span_count,
+        "has_missing_parents": bool(missing_parent_span_ids),
+        "orphan_span_count": len(missing_parent_span_ids),
         "log_count": len(logs),
-        "error_count": sum(1 for sp in spans if sp.status_code == TraceSpan.StatusCode.ERROR)
-        + sum(1 for ev in logs if ev.severity in {LogEvent.Severity.ERROR, LogEvent.Severity.CRITICAL}),
+        "log_limit": log_limit,
+        "logs_truncated": logs_truncated,
+        "error_log_count": error_log_count,
+        "error_count": error_span_count + error_log_count,
+        "shared_request_ids": sorted(shared_request_ids_set),
+        "requested_context": {
+            "service_id": str(service_id) if service_id else None,
+            "environment_id": str(environment_id) if environment_id else None,
+            "request_id": cleaned_request_id,
+            "since": validated_since.isoformat() if validated_since else None,
+            "until": validated_until.isoformat() if validated_until else None,
+        },
         "services_involved": services_involved,
         "service_hops": list(hop_stats.values()),
         "spans": waterfall,
-        "logs": [
-            {
-                "id": str(ev.id),
-                "service_id": str(ev.service_id),
-                "service_slug": ev.service.slug,
-                "environment_slug": ev.environment.slug,
-                "severity": ev.severity,
-                "event_type": ev.event_type,
-                "message": ev.message,
-                "span_id": (ev.attributes or {}).get("otel.span_id") or (ev.attributes or {}).get("span_id"),
-                "occurred_at": ev.occurred_at.isoformat(),
-                "attributes": ev.attributes,
-            }
-            for ev in logs
-        ],
+        "logs": serialized_logs,
         "correlated_alerts": correlated_alerts,
         "correlated_incidents": correlated_incidents,
     }

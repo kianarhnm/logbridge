@@ -3,7 +3,14 @@
 from django.urls import path
 
 from apps.incidents.views import (
+    ActionItemAssignView,
+    ActionItemCompleteView,
+    ActionItemDetailView,
+    ActionItemReopenView,
+    ActionItemStatusView,
+    ActionItemVerifyView,
     IncidentAcknowledgeView,
+    IncidentActionItemsView,
     IncidentAffectedServiceRemoveView,
     IncidentAffectedServicesView,
     IncidentAlertLinkView,
@@ -16,17 +23,27 @@ from apps.incidents.views import (
     IncidentCorrelationOverviewView,
     IncidentCorrelationReevaluateView,
     IncidentDetailView,
+    IncidentEvidenceItemDetailView,
+    IncidentEvidenceItemsView,
     IncidentEvidenceView,
     IncidentInvestigateView,
+    IncidentInvestigationContextView,
     IncidentListCreateView,
     IncidentNotesCreateView,
     IncidentPostmortemPublishView,
     IncidentPostmortemView,
     IncidentPriorityView,
+    IncidentRecurrenceDecisionView,
+    IncidentRecurrenceDetailView,
     IncidentReopenView,
     IncidentResolveView,
     IncidentSeverityView,
     IncidentTimelineView,
+    OrgActionEffectivenessListView,
+    OrgActionItemsListView,
+    OrgActionItemsSummaryView,
+    OrgReliabilityOverviewView,
+    OrgReliabilityReviewView,
 )
 
 urlpatterns = [
@@ -106,6 +123,21 @@ urlpatterns = [
         name="org-incident-evidence",
     ),
     path(
+        "incidents/<uuid:incident_id>/evidence/items/",
+        IncidentEvidenceItemsView.as_view(),
+        name="org-incident-evidence-items",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/evidence/items/<uuid:evidence_id>/",
+        IncidentEvidenceItemDetailView.as_view(),
+        name="org-incident-evidence-item-detail",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/investigation-context/",
+        IncidentInvestigationContextView.as_view(),
+        name="org-incident-investigation-context",
+    ),
+    path(
         "incidents/<uuid:incident_id>/acknowledge/",
         IncidentAcknowledgeView.as_view(),
         name="org-incident-acknowledge",
@@ -149,5 +181,75 @@ urlpatterns = [
         "incidents/<uuid:incident_id>/reopen/",
         IncidentReopenView.as_view(),
         name="org-incident-reopen",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/action-items/",
+        IncidentActionItemsView.as_view(),
+        name="org-incident-action-items",
+    ),
+    path(
+        "action-items/",
+        OrgActionItemsListView.as_view(),
+        name="org-action-items-list",
+    ),
+    path(
+        "action-items/summary/",
+        OrgActionItemsSummaryView.as_view(),
+        name="org-action-items-summary",
+    ),
+    path(
+        "action-items/<uuid:action_item_id>/",
+        ActionItemDetailView.as_view(),
+        name="org-action-item-detail",
+    ),
+    path(
+        "action-items/<uuid:action_item_id>/assign/",
+        ActionItemAssignView.as_view(),
+        name="org-action-item-assign",
+    ),
+    path(
+        "action-items/<uuid:action_item_id>/status/",
+        ActionItemStatusView.as_view(),
+        name="org-action-item-status",
+    ),
+    path(
+        "action-items/<uuid:action_item_id>/complete/",
+        ActionItemCompleteView.as_view(),
+        name="org-action-item-complete",
+    ),
+    path(
+        "action-items/<uuid:action_item_id>/verify/",
+        ActionItemVerifyView.as_view(),
+        name="org-action-item-verify",
+    ),
+    path(
+        "action-items/<uuid:action_item_id>/reopen/",
+        ActionItemReopenView.as_view(),
+        name="org-action-item-reopen",
+    ),
+    path(
+        "reliability/overview/",
+        OrgReliabilityOverviewView.as_view(),
+        name="org-reliability-overview",
+    ),
+    path(
+        "reliability/review/",
+        OrgReliabilityReviewView.as_view(),
+        name="org-reliability-review",
+    ),
+    path(
+        "reliability/action-effectiveness/",
+        OrgActionEffectivenessListView.as_view(),
+        name="org-reliability-action-effectiveness",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/recurrence/",
+        IncidentRecurrenceDetailView.as_view(),
+        name="org-incident-recurrence-detail",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/recurrence/decisions/",
+        IncidentRecurrenceDecisionView.as_view(),
+        name="org-incident-recurrence-decisions",
     ),
 ]

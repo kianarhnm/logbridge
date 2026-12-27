@@ -12,6 +12,13 @@ import {
   ApiClientOptions,
   listAlertEvaluations,
 } from '../../services/operationsApiService';
+import {
+  AlertCorrelationCandidateDto,
+  AlertEscalationStateDto,
+  AlertTimelineEntryDto,
+  getAlertHistoryTimeline,
+  listAlertCorrelationCandidates,
+} from '../../services/alertIntelligenceApiService';
 import { Modal } from '../ui/Modal';
 
 interface AlertDetailModalProps {
@@ -49,11 +56,17 @@ export const AlertDetailModal: React.FC<AlertDetailModalProps> = ({
   const [evaluations, setEvaluations] = useState<AlertRuleEvaluationDto[]>([]);
   const [loadingEvals, setLoadingEvals] = useState(false);
   const [evalError, setEvalError] = useState<string | null>(null);
+  const [escalation, setEscalation] = useState<AlertEscalationStateDto | null>(null);
+  const [timeline, setTimeline] = useState<AlertTimelineEntryDto[]>([]);
+  const [candidates, setCandidates] = useState<AlertCorrelationCandidateDto[]>([]);
 
   useEffect(() => {
     if (!alert) {
       setEvaluations([]);
       setEvalError(null);
+      setEscalation(null);
+      setTimeline([]);
+      setCandidates([]);
       return;
     }
     let cancelled = false;
@@ -68,6 +81,30 @@ export const AlertDetailModal: React.FC<AlertDetailModalProps> = ({
       })
       .finally(() => {
         if (!cancelled) setLoadingEvals(false);
+      });
+    getAlertHistoryTimeline(orgSlug, alert.id, 40, clientOptions)
+      .then((res) => {
+        if (!cancelled) {
+          setEscalation(res.escalation);
+          setTimeline(Array.isArray(res.timeline) ? res.timeline : []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setTimeline([]);
+        }
+      });
+    listAlertCorrelationCandidates(orgSlug, alert.id, 10, clientOptions)
+      .then((res) => {
+        if (!cancelled) {
+          if (res.escalation) setEscalation(res.escalation);
+          setCandidates(Array.isArray(res.candidates) ? res.candidates : []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCandidates([]);
+        }
       });
     return () => {
       cancelled = true;
@@ -221,6 +258,85 @@ export const AlertDetailModal: React.FC<AlertDetailModalProps> = ({
               </div>
             )}
           </div>
+
+          {escalation && (
+            <div className="p-3 rounded-lg border border-amber-500/30 bg-amber-500/5 space-y-1">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="font-bold text-[var(--text-primary)]">
+                  {t('وضعیت ارجاع و SLA (محاسبه درخواستی)', 'On-Demand Escalation & Ack SLA')}
+                </h4>
+                <span className="font-mono text-[10px] text-amber-700 dark:text-amber-300" dir="ltr">
+                  SLA {escalation.ack_sla_minutes}m · L{escalation.current_escalation_level}/{escalation.max_escalation_level}
+                  {escalation.is_ack_overdue ? ` · +${escalation.overdue_minutes}m overdue` : ' · on-track'}
+                </span>
+              </div>
+              <p className="text-[11px] text-[var(--text-secondary)]">{escalation.recommendation}</p>
+              <p className="text-[10px] text-[var(--text-muted)]">
+                {t(
+                  'بدون اعلان خارجی (SMS/Slack/PagerDuty)؛ صرفاً ارزیابی درخواستی.',
+                  'Calculated on demand; no external notification delivery is performed.'
+                )}
+              </p>
+            </div>
+          )}
+
+          {timeline.length > 0 && (
+            <div className="space-y-2">
+              <h4 className="font-bold text-[var(--text-primary)]">
+                {t('تاریخچه تغییرات و ممیزی هشدار', 'Lifecycle Transition & Audit Timeline')}
+              </h4>
+              <div className="divide-y divide-[var(--border-subtle)] border border-[var(--border-subtle)] rounded-lg overflow-hidden max-h-52 overflow-y-auto">
+                {timeline.map((item) => (
+                  <div key={item.id} className="p-2.5 bg-[var(--bg-surface)] space-y-0.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono font-bold text-[var(--text-primary)]" dir="ltr">
+                        {item.action}
+                        {item.from_status || item.to_status
+                          ? ` (${item.from_status || '—'} → ${item.to_status || '—'})`
+                          : ''}
+                      </span>
+                      <span className="font-mono text-[10px] text-[var(--text-muted)] tabular-nums" dir="ltr">
+                        {item.occurred_at}
+                      </span>
+                    </div>
+                    {(item.actor_email || item.reason) && (
+                      <div className="text-[11px] text-[var(--text-secondary)]">
+                        {item.actor_email ? `${item.actor_email} — ` : ''}
+                        {item.reason}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {candidates.length > 0 && (
+            <div className="space-y-2">
+              <h4 className="font-bold text-[var(--text-primary)]">
+                {t('هشدارهای همبسته و تکراری پیشنهادی', 'Explainable Correlation & Duplicate Candidates')}
+              </h4>
+              <div className="space-y-2">
+                {candidates.map((cand) => (
+                  <div
+                    key={cand.alert_id}
+                    className="p-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] space-y-1"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold text-[var(--text-primary)]">{cand.title}</span>
+                      <span className="font-mono text-[10px] uppercase px-1.5 py-0.5 rounded border border-[var(--border-subtle)]" dir="ltr">
+                        {cand.correlation_classification}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[var(--text-secondary)]">{cand.explanation}</p>
+                    <div className="font-mono text-[10px] text-[var(--text-muted)]" dir="ltr">
+                      dup: {cand.duplicate_classification} · origin: {cand.decision_origin}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </Modal>

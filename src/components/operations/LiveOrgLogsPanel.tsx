@@ -48,15 +48,23 @@ interface LiveOrgLogsPanelProps {
   onPausedChange?: (paused: boolean) => void;
   initialServiceId?: string;
   initialEnvironmentId?: string;
+  initialTraceId?: string;
+  initialRequestId?: string;
+  initialTimeRange?: LogTimeRangeKey;
   hideIntelligenceLink?: boolean;
 }
 
-function extractTraceId(attributes: Record<string, unknown> | undefined): string | null {
+interface TraceLinkMeta {
+  id: string;
+  source: 'otel.trace_id' | 'trace_id' | 'correlation_id';
+}
+
+function extractTraceLinkMeta(attributes: Record<string, unknown> | undefined): TraceLinkMeta | null {
   if (!attributes) return null;
-  for (const key of ['otel.trace_id', 'trace_id', 'correlation_id']) {
+  for (const key of ['otel.trace_id', 'trace_id', 'correlation_id'] as const) {
     const val = attributes[key];
     if (typeof val === 'string' && val.trim()) {
-      return val.trim();
+      return { id: val.trim(), source: key };
     }
   }
   return null;
@@ -75,6 +83,12 @@ function extractCorrelationOrRequestId(
   return null;
 }
 
+function mapLogRangeToObservabilityRange(key: LogTimeRangeKey): string {
+  if (key === '15m' || key === '1h') return '1h';
+  if (key === '6h' || key === '24h' || key === '7d') return key;
+  return '24h';
+}
+
 export const LiveOrgLogsPanel: React.FC<LiveOrgLogsPanelProps> = ({
   orgSlug,
   onSwitchToDemo,
@@ -83,6 +97,9 @@ export const LiveOrgLogsPanel: React.FC<LiveOrgLogsPanelProps> = ({
   onPausedChange,
   initialServiceId = '',
   initialEnvironmentId = '',
+  initialTraceId = '',
+  initialRequestId = '',
+  initialTimeRange = '24h',
   hideIntelligenceLink = false,
 }) => {
   const { t } = useUiPreferences();
@@ -101,10 +118,48 @@ export const LiveOrgLogsPanel: React.FC<LiveOrgLogsPanelProps> = ({
   const [environmentFilter, setEnvironmentFilter] = useState(initialEnvironmentId);
   const [severityFilter, setSeverityFilter] = useState('');
   const [eventTypeFilter, setEventTypeFilter] = useState('');
-  const [traceIdFilter, setTraceIdFilter] = useState('');
-  const [requestIdFilter, setRequestIdFilter] = useState('');
-  const [timeRange, setTimeRange] = useState<LogTimeRangeKey>('24h');
+  const [traceIdFilter, setTraceIdFilter] = useState(initialTraceId);
+  const [requestIdFilter, setRequestIdFilter] = useState(initialRequestId);
+  const [timeRange, setTimeRange] = useState<LogTimeRangeKey>(initialTimeRange);
   const [inspectedLog, setInspectedLog] = useState<LogEventDto | null>(null);
+
+  useEffect(() => {
+    setTraceIdFilter(initialTraceId);
+  }, [initialTraceId]);
+
+  useEffect(() => {
+    setRequestIdFilter(initialRequestId);
+  }, [initialRequestId]);
+
+  useEffect(() => {
+    setServiceFilter(initialServiceId);
+  }, [initialServiceId]);
+
+  useEffect(() => {
+    setEnvironmentFilter(initialEnvironmentId);
+  }, [initialEnvironmentId]);
+
+  useEffect(() => {
+    setTimeRange(initialTimeRange);
+  }, [initialTimeRange]);
+
+  const buildTraceLink = useCallback(
+    (traceId: string, logServiceId?: string, logEnvironmentId?: string, reqId?: string | null) => {
+      const sp = new URLSearchParams();
+      sp.set('tab', 'traces');
+      sp.set('traceId', traceId);
+      sp.set('from', 'logs');
+      sp.set('range', mapLogRangeToObservabilityRange(timeRange));
+      const svc = serviceFilter || logServiceId || '';
+      const env = environmentFilter || logEnvironmentId || '';
+      const req = requestIdFilter.trim() || reqId || '';
+      if (svc) sp.set('serviceId', svc);
+      if (env) sp.set('environmentId', env);
+      if (req) sp.set('requestId', req);
+      return `/org/${orgSlug}/observability?${sp.toString()}`;
+    },
+    [orgSlug, serviceFilter, environmentFilter, requestIdFilter, timeRange]
+  );
 
   // Compute bounded `since` only when user selects a finite window (stabilized per range selection).
   const [rangeAnchorMs, setRangeAnchorMs] = useState<number>(() => Date.now());
@@ -148,6 +203,18 @@ export const LiveOrgLogsPanel: React.FC<LiveOrgLogsPanelProps> = ({
     loading,
     loadingOlder,
     hasMore,
+    truncated,
+    tailTruncated,
+    tailState,
+    backlogRemaining,
+    scanBudgetExhausted,
+    cursorExpiredReset,
+    scanLimit,
+    dataCompleteness,
+    retrievalWindow,
+    requestId,
+    isStale,
+    currentPollIntervalMs,
     errorStatus,
     errorMessage,
     isAuthError,
@@ -167,6 +234,35 @@ export const LiveOrgLogsPanel: React.FC<LiveOrgLogsPanelProps> = ({
     paused,
     maxEvents: MAX_VISIBLE_LOG_EVENTS,
   });
+
+  const handleManualRefresh = useCallback(() => {
+    if (timeRange !== 'all') {
+      // Updating rangeAnchorMs changes filtersKey and triggers a single history fetch.
+      setRangeAnchorMs(Date.now());
+      return;
+    }
+    void refresh();
+  }, [timeRange, refresh]);
+
+  const hasActiveFilters = Boolean(
+    search.trim() ||
+      serviceFilter ||
+      environmentFilter ||
+      severityFilter ||
+      eventTypeFilter.trim() ||
+      traceIdFilter.trim() ||
+      requestIdFilter.trim()
+  );
+
+  const handleClearFilters = useCallback(() => {
+    setSearch('');
+    setServiceFilter('');
+    setEnvironmentFilter('');
+    setSeverityFilter('');
+    setEventTypeFilter('');
+    setTraceIdFilter('');
+    setRequestIdFilter('');
+  }, []);
 
   const handleTogglePause = useCallback(() => {
     if (onPausedChange) {
@@ -267,7 +363,8 @@ export const LiveOrgLogsPanel: React.FC<LiveOrgLogsPanelProps> = ({
     );
   }
 
-  const inspectedTraceId = inspectedLog ? extractTraceId(inspectedLog.attributes) : null;
+  const inspectedTraceMeta = inspectedLog ? extractTraceLinkMeta(inspectedLog.attributes) : null;
+  const inspectedReqId = inspectedLog ? extractCorrelationOrRequestId(inspectedLog.attributes) : null;
 
   return (
     <div className="space-y-4">
@@ -282,12 +379,42 @@ export const LiveOrgLogsPanel: React.FC<LiveOrgLogsPanelProps> = ({
         isPaused={isPaused}
         loading={loading}
         deliveryNote={deliveryNote}
+        truncated={truncated}
+        tailTruncated={tailTruncated}
+        tailState={tailState}
+        backlogRemaining={backlogRemaining}
+        scanBudgetExhausted={scanBudgetExhausted}
+        cursorExpiredReset={cursorExpiredReset}
+        scanLimit={scanLimit}
+        dataCompleteness={dataCompleteness}
+        retrievalWindow={retrievalWindow}
+        requestId={requestId}
+        isStale={isStale}
+        currentPollIntervalMs={currentPollIntervalMs}
         onTogglePause={handleTogglePause}
-        onRefresh={() => {
-          setRangeAnchorMs(Date.now());
-          void refresh();
-        }}
+        onRefresh={handleManualRefresh}
       />
+
+      {errorMessage && logs.length > 0 && !isAuthError && errorStatus !== 404 && (
+        <div
+          role="alert"
+          className="px-3.5 py-2.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300 text-xs flex flex-wrap items-center justify-between gap-2"
+        >
+          <span>
+            {t(
+              `بروزرسانی زنده با خطا مواجه شد؛ رویدادهای قبلی نمایش داده می‌شوند (${errorStatus ?? 'شبکه'}): ${errorMessage}`,
+              `Live update failed; showing cached events (${errorStatus ?? 'network'}): ${errorMessage}`
+            )}
+          </span>
+          <button
+            type="button"
+            onClick={handleManualRefresh}
+            className="px-2.5 py-1 rounded-lg border border-rose-500/40 bg-[var(--bg-card)] text-xs font-bold cursor-pointer hover:border-rose-500 whitespace-nowrap"
+          >
+            {t('تلاش مجدد', 'Retry now')}
+          </button>
+        </div>
+      )}
 
       <FilterBar
         searchValue={search}
@@ -392,6 +519,16 @@ export const LiveOrgLogsPanel: React.FC<LiveOrgLogsPanelProps> = ({
           className="px-2.5 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs font-mono w-32"
         />
 
+        {hasActiveFilters && (
+          <button
+            type="button"
+            onClick={handleClearFilters}
+            className="px-2.5 py-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs font-bold cursor-pointer hover:border-emerald-500 whitespace-nowrap shrink-0"
+          >
+            {t('پاک کردن فیلترها', 'Clear Filters')}
+          </button>
+        )}
+
         {!hideIntelligenceLink && (
           <Link
             to={`/org/${orgSlug}/observability?tab=logs`}
@@ -474,8 +611,9 @@ export const LiveOrgLogsPanel: React.FC<LiveOrgLogsPanelProps> = ({
       ) : (
         <div className="space-y-2 font-mono text-xs">
           {logs.map((l) => {
-            const traceId = extractTraceId(l.attributes);
+            const traceMeta = extractTraceLinkMeta(l.attributes);
             const reqId = extractCorrelationOrRequestId(l.attributes);
+            const isExactTrace = traceMeta && traceMeta.source !== 'correlation_id';
             return (
               <div
                 key={l.id}
@@ -509,13 +647,18 @@ export const LiveOrgLogsPanel: React.FC<LiveOrgLogsPanelProps> = ({
                     </span>
                     <span aria-hidden="true">·</span>
                     <span className="text-[var(--text-muted)]">{l.event_type}</span>
-                    {traceId && (
+                    {traceMeta && (
                       <Link
-                        to={`/org/${orgSlug}/observability?tab=traces&traceId=${encodeURIComponent(traceId)}`}
+                        to={buildTraceLink(traceMeta.id, l.service, l.environment, reqId)}
                         onClick={(e) => e.stopPropagation()}
+                        title={
+                          isExactTrace
+                            ? t('مشاهده Trace مرتبط', 'View correlated trace waterfall')
+                            : t('جستجو بر اساس شناسه همبستگی', 'Open correlation_id in traces')
+                        }
                         className="px-1.5 py-0.5 rounded border border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 text-[10px] font-bold hover:underline"
                       >
-                        trace:{traceId.slice(0, 12)}
+                        {isExactTrace ? 'trace' : 'corr'}:{traceMeta.id.slice(0, 12)}
                       </Link>
                     )}
                     {reqId && (
@@ -556,20 +699,47 @@ export const LiveOrgLogsPanel: React.FC<LiveOrgLogsPanelProps> = ({
         onClose={() => setInspectedLog(null)}
         title={inspectedLog ? `${inspectedLog.source_event_id} · Log Event` : ''}
         footer={
-          inspectedTraceId ? (
+          inspectedTraceMeta && inspectedLog ? (
             <Link
-              to={`/org/${orgSlug}/observability?tab=traces&traceId=${encodeURIComponent(inspectedTraceId)}`}
+              to={buildTraceLink(
+                inspectedTraceMeta.id,
+                inspectedLog.service,
+                inspectedLog.environment,
+                inspectedReqId
+              )}
               className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold"
             >
-              {t('باز کردن آبشار Trace', 'Open Trace Waterfall')}
+              {inspectedTraceMeta.source === 'correlation_id'
+                ? t('باز کردن بر اساس correlation_id در Traces', 'Open Correlation ID in Traces')
+                : t('باز کردن آبشار Trace', 'Open Trace Waterfall')}
             </Link>
           ) : undefined
         }
       >
         {inspectedLog && (
-          <pre className="p-3 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono text-[11px] overflow-x-auto whitespace-pre-wrap">
-            {JSON.stringify(inspectedLog, null, 2)}
-          </pre>
+          <div className="space-y-3">
+            {!inspectedTraceMeta ? (
+              <div className="p-2.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)]">
+                {t(
+                  'شناسه trace_id برای این لاگ ثبت نشده است؛ امکان پرش مستقیم به آبشار Trace وجود ندارد.',
+                  'No trace_id attached to this log event. Direct trace waterfall navigation is unavailable.'
+                )}
+              </div>
+            ) : inspectedTraceMeta.source === 'correlation_id' ? (
+              <div className="p-2.5 rounded-lg bg-sky-500/10 border border-sky-500/30 text-xs text-sky-800 dark:text-sky-200">
+                {t(
+                  'این رویداد trace_id ندارد و از شناسه جایگزین correlation_id برای همبستگی استفاده می‌شود.',
+                  'No exact trace_id attached; falling back to correlation_id for trace lookup.'
+                )}
+              </div>
+            ) : null}
+            <pre
+              dir="ltr"
+              className="p-3 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono text-[11px] overflow-x-auto whitespace-pre-wrap text-left"
+            >
+              {JSON.stringify(inspectedLog, null, 2)}
+            </pre>
+          </div>
         )}
       </Modal>
     </div>

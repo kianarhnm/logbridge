@@ -627,6 +627,20 @@ class IncidentTimelineEvent(UUIDTimestampedModel):
         ROOT_CAUSE_DECISION = "root_cause_decision", "Root Cause Decision"
         AFFECTED_SERVICE_UPDATED = "affected_service_updated", "Affected Service Updated"
         POSTMORTEM_UPDATED = "postmortem_updated", "Post-Incident Review Updated"
+        EVIDENCE_ATTACHED = "evidence_attached", "Evidence Attached"
+        EVIDENCE_REMOVED = "evidence_removed", "Evidence Removed"
+        ACTION_ITEM_CREATED = "action_item_created", "Action Item Created"
+        ACTION_ITEM_UPDATED = "action_item_updated", "Action Item Updated"
+        ACTION_ITEM_ASSIGNED = "action_item_assigned", "Action Item Assigned"
+        ACTION_ITEM_STATUS_CHANGED = "action_item_status_changed", "Action Item Status Changed"
+        ACTION_ITEM_COMPLETED = "action_item_completed", "Action Item Completed"
+        ACTION_ITEM_VERIFIED = "action_item_verified", "Action Item Verified"
+        ACTION_ITEM_VERIFICATION_FAILED = (
+            "action_item_verification_failed",
+            "Action Item Verification Failed",
+        )
+        ACTION_ITEM_REOPENED = "action_item_reopened", "Action Item Reopened"
+        ACTION_ITEM_CANCELLED = "action_item_cancelled", "Action Item Cancelled"
         NOTE_ADDED = "note_added", "Note Added"
         RESOLUTION_RECORDED = "resolution_recorded", "Resolution Recorded"
         INCIDENT_CLOSED = "incident_closed", "Incident Closed"
@@ -668,7 +682,7 @@ class IncidentTimelineEvent(UUIDTimestampedModel):
 
     class Meta:
         db_table = "incidents_timeline_event"
-        ordering = ["occurred_at", "created_at"]
+        ordering = ["occurred_at", "created_at", "id"]
         verbose_name = "Incident Timeline Event"
         verbose_name_plural = "Incident Timeline Events"
         constraints = [
@@ -685,6 +699,17 @@ class IncidentTimelineEvent(UUIDTimestampedModel):
                         "root_cause_decision",
                         "affected_service_updated",
                         "postmortem_updated",
+                        "evidence_attached",
+                        "evidence_removed",
+                        "action_item_created",
+                        "action_item_updated",
+                        "action_item_assigned",
+                        "action_item_status_changed",
+                        "action_item_completed",
+                        "action_item_verified",
+                        "action_item_verification_failed",
+                        "action_item_reopened",
+                        "action_item_cancelled",
                         "note_added",
                         "resolution_recorded",
                         "incident_closed",
@@ -1548,4 +1573,719 @@ class PostIncidentReview(UUIDTimestampedModel):
 
     def __str__(self) -> str:
         return f"postmortem({self.incident_id} [{self.status}])"
+
+
+class IncidentEvidenceItemQuerySet(models.QuerySet["IncidentEvidenceItem"]):
+    """Prevent hard-deletion of incident evidence links; use soft removal instead."""
+
+    def delete(self) -> tuple[int, dict[str, int]]:
+        raise ValidationError(
+            "Incident evidence items cannot be hard-deleted; soft-remove them with a reason instead."
+        )
+
+
+class IncidentEvidenceItem(UUIDTimestampedModel):
+    """Explicitly confirmed evidence item attached by an authorized operator to an Incident.
+
+    Distinct from dynamically discovered correlation candidates returned by the
+    evidence context endpoint. Supports soft removal to preserve audit history.
+    """
+
+    class SourceType(models.TextChoices):
+        LOG_EVENT = "log_event", "Log Event"
+        TRACE = "trace", "Distributed Trace"
+        TRACE_SPAN = "trace_span", "Trace Span"
+        ALERT = "alert", "Alert"
+        METRIC_SERIES = "metric_series", "Metric Series"
+
+    class ConfidenceClass(models.TextChoices):
+        EXPLICIT_CONFIRMED = "explicit_confirmed", "Explicitly Confirmed"
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="incident_evidence_items",
+    )
+    incident = models.ForeignKey(
+        Incident,
+        on_delete=models.PROTECT,
+        related_name="evidence_items",
+    )
+    source_type = models.CharField(
+        max_length=24,
+        choices=SourceType.choices,
+        db_index=True,
+    )
+    source_identifier = models.CharField(max_length=128, db_index=True)
+    source_label = models.CharField(max_length=255, blank=True, default="")
+    confidence_class = models.CharField(
+        max_length=24,
+        choices=ConfidenceClass.choices,
+        default=ConfidenceClass.EXPLICIT_CONFIRMED,
+    )
+    source_service = models.ForeignKey(
+        "services.Service",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="incident_evidence_items",
+    )
+    source_environment = models.ForeignKey(
+        "services.Environment",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="incident_evidence_items",
+    )
+    evidence_note = models.CharField(max_length=500, blank=True, default="")
+    snapshot_summary = models.JSONField(default=dict, blank=True)
+    attached_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="attached_incident_evidence_items",
+    )
+    attached_by_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="attached_incident_evidence_items",
+    )
+    removed_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    removed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="removed_incident_evidence_items",
+    )
+    removed_reason = models.CharField(max_length=300, blank=True, default="")
+
+    objects = IncidentEvidenceItemQuerySet.as_manager()
+
+    class Meta:
+        db_table = "incidents_evidence_item"
+        ordering = ["-created_at", "-id"]
+        verbose_name = "Incident Evidence Item"
+        verbose_name_plural = "Incident Evidence Items"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["incident", "source_type", "source_identifier"],
+                condition=Q(removed_at__isnull=True),
+                name="uniq_active_incident_evidence_ref",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    source_type__in=[
+                        "log_event",
+                        "trace",
+                        "trace_span",
+                        "alert",
+                        "metric_series",
+                    ]
+                ),
+                name="chk_inc_evidence_valid_type",
+            ),
+            models.CheckConstraint(
+                condition=Q(confidence_class__in=["explicit_confirmed"]),
+                name="chk_inc_evidence_valid_conf",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["incident", "removed_at", "-created_at"],
+                name="idx_inc_evid_inc_rm_ts",
+            ),
+            models.Index(
+                fields=["organization", "source_type", "source_identifier"],
+                name="idx_inc_evid_org_ref",
+            ),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        self.source_identifier = (self.source_identifier or "").strip()
+        self.source_label = (self.source_label or "").strip()[:255]
+        self.evidence_note = (self.evidence_note or "").strip()[:500]
+        self.removed_reason = (self.removed_reason or "").strip()[:300]
+
+        if not self.source_identifier:
+            raise ValidationError({"source_identifier": "Evidence source_identifier cannot be blank."})
+        if self.source_type not in self.SourceType.values:
+            raise ValidationError({"source_type": f"Unsupported evidence source_type '{self.source_type}'."})
+        if self.confidence_class not in self.ConfidenceClass.values:
+            raise ValidationError({"confidence_class": f"Unsupported confidence_class '{self.confidence_class}'."})
+
+        if self.snapshot_summary is None:
+            self.snapshot_summary = {}
+        _validate_timeline_metadata_safe(self.snapshot_summary, path="snapshot_summary")
+
+        if self.incident_id is not None and self.organization_id is not None:
+            if self.incident.organization_id != self.organization_id:
+                raise ValidationError(
+                    {"incident": "Evidence item organization must match incident organization."}
+                )
+        if self.source_service_id is not None and self.organization_id is not None:
+            if self.source_service.organization_id != self.organization_id:
+                raise ValidationError(
+                    {"source_service": "Evidence source_service must belong to the same organization."}
+                )
+        if self.source_environment_id is not None:
+            if self.source_service_id is None:
+                raise ValidationError(
+                    {"source_environment": "source_environment requires source_service."}
+                )
+            if self.source_environment.service_id != self.source_service_id:
+                raise ValidationError(
+                    {"source_environment": "source_environment must belong to source_service."}
+                )
+        if self.attached_by_membership_id is not None:
+            if (
+                self.organization_id is not None
+                and self.attached_by_membership.organization_id != self.organization_id
+            ):
+                raise ValidationError(
+                    {"attached_by_membership": "Attached membership must belong to the same organization."}
+                )
+            if self.attached_by_id is not None and self.attached_by_membership.user_id != self.attached_by_id:
+                raise ValidationError(
+                    {"attached_by_membership": "Attached membership must match attached_by user."}
+                )
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
+        raise ValidationError(
+            "Incident evidence items cannot be hard-deleted; soft-remove them with a reason instead."
+        )
+
+    def __str__(self) -> str:
+        return f"evidence({self.incident_id} {self.source_type}:{self.source_identifier})"
+
+
+class IncidentActionItemQuerySet(models.QuerySet["IncidentActionItem"]):
+    """Prevent hard-deletion of corrective action items; cancel them for audit preservation."""
+
+    def delete(self) -> tuple[int, dict[str, int]]:
+        raise ValidationError(
+            "Incident action items cannot be hard-deleted; cancel them instead."
+        )
+
+
+class IncidentActionItem(UUIDTimestampedModel):
+    """Structured corrective action item attached to an Incident and optionally its PIR."""
+
+    class Status(models.TextChoices):
+        OPEN = "open", "Open"
+        IN_PROGRESS = "in_progress", "In Progress"
+        BLOCKED = "blocked", "Blocked"
+        COMPLETED = "completed", "Completed"
+        CANCELLED = "cancelled", "Cancelled"
+
+    class Priority(models.TextChoices):
+        LOW = "low", "Low"
+        MEDIUM = "medium", "Medium"
+        HIGH = "high", "High"
+        CRITICAL = "critical", "Critical"
+
+    class Category(models.TextChoices):
+        RELIABILITY = "reliability", "Reliability"
+        PERFORMANCE = "performance", "Performance"
+        SECURITY = "security", "Security"
+        INFRASTRUCTURE = "infrastructure", "Infrastructure"
+        OBSERVABILITY = "observability", "Observability"
+        PROCESS_IMPROVEMENT = "process_improvement", "Process Improvement"
+
+    class VerificationStatus(models.TextChoices):
+        NOT_REQUIRED = "not_required", "Not Required"
+        PENDING = "pending", "Pending Verification"
+        VERIFIED = "verified", "Verified"
+        FAILED = "failed", "Verification Failed"
+        REOPENED = "reopened", "Reopened"
+
+    ACTIVE_STATUSES = frozenset(
+        {Status.OPEN, Status.IN_PROGRESS, Status.BLOCKED}
+    )
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="incident_action_items",
+    )
+    incident = models.ForeignKey(
+        Incident,
+        on_delete=models.PROTECT,
+        related_name="action_items",
+    )
+    post_incident_review = models.ForeignKey(
+        PostIncidentReview,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="structured_action_items",
+    )
+    legacy_task_id = models.CharField(
+        max_length=128,
+        blank=True,
+        default="",
+        db_index=True,
+    )
+    title = models.CharField(max_length=240)
+    description = models.TextField(blank=True, default="")
+    status = models.CharField(
+        max_length=24,
+        choices=Status.choices,
+        default=Status.OPEN,
+        db_index=True,
+    )
+    priority = models.CharField(
+        max_length=16,
+        choices=Priority.choices,
+        default=Priority.MEDIUM,
+        db_index=True,
+    )
+    category = models.CharField(
+        max_length=32,
+        choices=Category.choices,
+        default=Category.RELIABILITY,
+        db_index=True,
+    )
+    assignee = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="assigned_incident_action_items",
+    )
+    assignee_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="assigned_incident_action_items",
+    )
+    due_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    completed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="completed_incident_action_items",
+    )
+    completion_summary = models.TextField(blank=True, default="")
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    cancelled_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="cancelled_incident_action_items",
+    )
+    cancellation_reason = models.CharField(max_length=500, blank=True, default="")
+    requires_verification = models.BooleanField(default=True)
+    verification_status = models.CharField(
+        max_length=24,
+        choices=VerificationStatus.choices,
+        default=VerificationStatus.PENDING,
+        db_index=True,
+    )
+    verified_at = models.DateTimeField(null=True, blank=True)
+    verified_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="verified_incident_action_items",
+    )
+    verification_notes = models.TextField(blank=True, default="")
+    reopened_at = models.DateTimeField(null=True, blank=True)
+    reopen_reason = models.CharField(max_length=500, blank=True, default="")
+    last_completion_snapshot = models.JSONField(default=dict, blank=True)
+    linked_evidence = models.ManyToManyField(
+        IncidentEvidenceItem,
+        blank=True,
+        related_name="action_items",
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="created_incident_action_items",
+    )
+    created_by_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="created_incident_action_items",
+    )
+
+    objects = IncidentActionItemQuerySet.as_manager()
+
+    class Meta:
+        db_table = "incidents_action_item"
+        ordering = ["-created_at", "-id"]
+        verbose_name = "Incident Action Item"
+        verbose_name_plural = "Incident Action Items"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["incident", "legacy_task_id"],
+                condition=~Q(legacy_task_id=""),
+                name="uniq_incident_action_legacy_task",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    status__in=[
+                        "open",
+                        "in_progress",
+                        "blocked",
+                        "completed",
+                        "cancelled",
+                    ]
+                ),
+                name="chk_inc_act_valid_status",
+            ),
+            models.CheckConstraint(
+                condition=Q(priority__in=["low", "medium", "high", "critical"]),
+                name="chk_inc_act_valid_priority",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    category__in=[
+                        "reliability",
+                        "performance",
+                        "security",
+                        "infrastructure",
+                        "observability",
+                        "process_improvement",
+                    ]
+                ),
+                name="chk_inc_act_valid_category",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    verification_status__in=[
+                        "not_required",
+                        "pending",
+                        "verified",
+                        "failed",
+                        "reopened",
+                    ]
+                ),
+                name="chk_inc_act_valid_verif_status",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["organization", "status", "due_at"],
+                name="idx_inc_act_org_status_due",
+            ),
+            models.Index(
+                fields=["incident", "status", "-created_at"],
+                name="idx_inc_act_inc_status_ts",
+            ),
+            models.Index(
+                fields=["organization", "assignee_membership", "status"],
+                name="idx_inc_act_org_assignee",
+            ),
+            models.Index(
+                fields=["organization", "verification_status", "status"],
+                name="idx_inc_act_org_verif",
+            ),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        self.title = (self.title or "").strip()[:240]
+        self.description = (self.description or "").strip()[:4000]
+        self.legacy_task_id = (self.legacy_task_id or "").strip()[:128]
+        self.completion_summary = (self.completion_summary or "").strip()[:2000]
+        self.cancellation_reason = (self.cancellation_reason or "").strip()[:500]
+        self.verification_notes = (self.verification_notes or "").strip()[:2000]
+        self.reopen_reason = (self.reopen_reason or "").strip()[:500]
+
+        if not self.title:
+            raise ValidationError({"title": "Action item title cannot be blank."})
+        if self.status not in self.Status.values:
+            raise ValidationError({"status": f"Unsupported action item status '{self.status}'."})
+        if self.priority not in self.Priority.values:
+            raise ValidationError({"priority": f"Unsupported action item priority '{self.priority}'."})
+        if self.category not in self.Category.values:
+            raise ValidationError({"category": f"Unsupported action item category '{self.category}'."})
+        if self.verification_status not in self.VerificationStatus.values:
+            raise ValidationError(
+                {
+                    "verification_status": (
+                        f"Unsupported verification_status '{self.verification_status}'."
+                    )
+                }
+            )
+        if self.status == self.Status.COMPLETED and not self.completion_summary:
+            raise ValidationError(
+                {"completion_summary": "Completed action items require a completion summary."}
+            )
+        if self.last_completion_snapshot is None:
+            self.last_completion_snapshot = {}
+        _validate_timeline_metadata_safe(
+            self.last_completion_snapshot,
+            path="last_completion_snapshot",
+        )
+        if self.incident_id is not None and self.organization_id is not None:
+            if self.incident.organization_id != self.organization_id:
+                raise ValidationError(
+                    {"incident": "Action item incident must belong to the same organization."}
+                )
+        if self.post_incident_review_id is not None:
+            if (
+                self.organization_id is not None
+                and self.post_incident_review.organization_id != self.organization_id
+            ):
+                raise ValidationError(
+                    {
+                        "post_incident_review": (
+                            "Post-incident review must belong to the same organization."
+                        )
+                    }
+                )
+            if (
+                self.incident_id is not None
+                and self.post_incident_review.incident_id != self.incident_id
+            ):
+                raise ValidationError(
+                    {
+                        "post_incident_review": (
+                            "Post-incident review must belong to the same incident."
+                        )
+                    }
+                )
+        if self.assignee_membership_id is not None:
+            if (
+                self.organization_id is not None
+                and self.assignee_membership.organization_id != self.organization_id
+            ):
+                raise ValidationError(
+                    {"assignee_membership": "Assignee membership must belong to the same organization."}
+                )
+            if self.assignee_id is not None and self.assignee_membership.user_id != self.assignee_id:
+                raise ValidationError(
+                    {"assignee_membership": "Assignee membership must match assignee user."}
+                )
+        if self.created_by_membership_id is not None:
+            if (
+                self.organization_id is not None
+                and self.created_by_membership.organization_id != self.organization_id
+            ):
+                raise ValidationError(
+                    {
+                        "created_by_membership": (
+                            "Creator membership must belong to the same organization."
+                        )
+                    }
+                )
+            if (
+                self.created_by_id is not None
+                and self.created_by_membership.user_id != self.created_by_id
+            ):
+                raise ValidationError(
+                    {"created_by_membership": "Creator membership must match created_by user."}
+                )
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
+        raise ValidationError(
+            "Incident action items cannot be hard-deleted; cancel them instead."
+        )
+
+    def __str__(self) -> str:
+        return f"action_item({self.incident_id} [{self.status}] {self.title[:48]})"
+
+
+class IncidentRecurrenceLinkQuerySet(models.QuerySet["IncidentRecurrenceLink"]):
+    """Prevent hard-deletion of operator-reviewed recurrence relationship records."""
+
+    def delete(self) -> tuple[int, dict[str, int]]:
+        raise ValidationError(
+            "Incident recurrence links cannot be hard-deleted; record an updated classification instead."
+        )
+
+
+class IncidentRecurrenceLink(UUIDTimestampedModel):
+    """Explicit operator-reviewed recurrence relationship between two same-org Incidents.
+
+    Deterministic system candidates are computed on-demand without writing rows
+    here, ensuring potential matches are never silently promoted to confirmed
+    relationships.
+    """
+
+    class Classification(models.TextChoices):
+        CONFIRMED_RELATIONSHIP = "confirmed_relationship", "Confirmed Relationship"
+        POTENTIAL_MATCH = "potential_match", "Potential Match"
+        UNCONFIRMED = "unconfirmed", "Unconfirmed"
+        INSUFFICIENT_DATA = "insufficient_data", "Insufficient Data"
+
+    class Origin(models.TextChoices):
+        OPERATOR_CONFIRMED = "operator_confirmed", "Operator Confirmed"
+        OPERATOR_REJECTED = "operator_rejected", "Operator Rejected"
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="incident_recurrence_links",
+    )
+    incident = models.ForeignKey(
+        Incident,
+        on_delete=models.PROTECT,
+        related_name="recurrence_links",
+    )
+    related_incident = models.ForeignKey(
+        Incident,
+        on_delete=models.PROTECT,
+        related_name="subsequent_recurrence_links",
+    )
+    classification = models.CharField(
+        max_length=32,
+        choices=Classification.choices,
+        db_index=True,
+    )
+    origin = models.CharField(
+        max_length=32,
+        choices=Origin.choices,
+        default=Origin.OPERATOR_CONFIRMED,
+    )
+    rationale = models.CharField(max_length=500, blank=True, default="")
+    evidence_summary = models.JSONField(default=dict, blank=True)
+    decided_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="incident_recurrence_decisions",
+    )
+    decided_by_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="incident_recurrence_decisions",
+    )
+    decided_at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    objects = IncidentRecurrenceLinkQuerySet.as_manager()
+
+    class Meta:
+        db_table = "incidents_recurrence_link"
+        ordering = ["-decided_at", "-created_at"]
+        verbose_name = "Incident Recurrence Link"
+        verbose_name_plural = "Incident Recurrence Links"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["incident", "related_incident"],
+                name="uniq_inc_recurrence_pair",
+            ),
+            models.CheckConstraint(
+                condition=~Q(incident=models.F("related_incident")),
+                name="chk_inc_rec_not_self",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    classification__in=[
+                        "confirmed_relationship",
+                        "potential_match",
+                        "unconfirmed",
+                        "insufficient_data",
+                    ]
+                ),
+                name="chk_inc_rec_valid_class",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    origin__in=[
+                        "operator_confirmed",
+                        "operator_rejected",
+                    ]
+                ),
+                name="chk_inc_rec_valid_origin",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["organization", "classification", "-decided_at"],
+                name="idx_inc_rec_org_class_ts",
+            ),
+            models.Index(
+                fields=["incident", "classification"],
+                name="idx_inc_rec_inc_class",
+            ),
+            models.Index(
+                fields=["related_incident", "classification"],
+                name="idx_inc_rec_rel_class",
+            ),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        self.rationale = (self.rationale or "").strip()[:500]
+        if self.classification not in self.Classification.values:
+            raise ValidationError(
+                {"classification": f"Unsupported classification '{self.classification}'."}
+            )
+        if self.origin not in self.Origin.values:
+            raise ValidationError({"origin": f"Unsupported origin '{self.origin}'."})
+        if self.incident_id is not None and self.related_incident_id is not None:
+            if self.incident_id == self.related_incident_id:
+                raise ValidationError(
+                    {"related_incident": "An incident cannot be linked as a recurrence of itself."}
+                )
+        if self.organization_id is not None:
+            if self.incident_id is not None and self.incident.organization_id != self.organization_id:
+                raise ValidationError(
+                    {"incident": "Incident must belong to the same organization."}
+                )
+            if (
+                self.related_incident_id is not None
+                and self.related_incident.organization_id != self.organization_id
+            ):
+                raise ValidationError(
+                    {"related_incident": "Related incident must belong to the same organization."}
+                )
+        if self.decided_by_membership_id is not None:
+            if (
+                self.organization_id is not None
+                and self.decided_by_membership.organization_id != self.organization_id
+            ):
+                raise ValidationError(
+                    {"decided_by_membership": "Actor membership must belong to the same organization."}
+                )
+            if (
+                self.decided_by_id is not None
+                and self.decided_by_membership.user_id != self.decided_by_id
+            ):
+                raise ValidationError(
+                    {"decided_by_membership": "Actor membership must match decided_by user."}
+                )
+        if self.evidence_summary is None:
+            self.evidence_summary = {}
+        _validate_timeline_metadata_safe(self.evidence_summary, path="evidence_summary")
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
+        raise ValidationError(
+            "Incident recurrence links cannot be hard-deleted; record an updated classification instead."
+        )
+
+    def __str__(self) -> str:
+        return f"recurrence({self.related_incident_id} -> {self.incident_id} [{self.classification}])"
 

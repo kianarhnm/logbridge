@@ -4,22 +4,27 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   CheckCircle2,
   Clock,
+  ExternalLink,
   FileText,
   ListChecks,
   Lock,
   Plus,
   Send,
+  ShieldCheck,
   Trash2,
 } from 'lucide-react';
 import { useAuthSession } from '../../context/AuthSessionContext';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
 import {
   getPostIncidentReview,
+  IncidentActionItemDto,
   IncidentApiError,
   IncidentDto,
+  IncidentEvidenceItemDto,
   IncidentPriority,
   OrgMemberSummaryDto,
   PostIncidentFollowUpTaskDto,
@@ -77,6 +82,9 @@ export const LiveIncidentPostmortemTab: React.FC<LiveIncidentPostmortemTabProps>
   const [incidentFacts, setIncidentFacts] = useState<PostIncidentReviewResponseDto['incident_facts'] | null>(
     null
   );
+  const [confirmedEvidence, setConfirmedEvidence] = useState<IncidentEvidenceItemDto[]>([]);
+  const [structuredActionItems, setStructuredActionItems] = useState<IncidentActionItemDto[]>([]);
+  const [investigationUrlPath, setInvestigationUrlPath] = useState<string>('');
 
   // Editable form fields
   const [summary, setSummary] = useState<string>('');
@@ -96,6 +104,11 @@ export const LiveIncidentPostmortemTab: React.FC<LiveIncidentPostmortemTabProps>
     (payload: PostIncidentReviewResponseDto) => {
       setReview(payload.review);
       setIncidentFacts(payload.incident_facts);
+      setConfirmedEvidence(Array.isArray(payload.confirmed_evidence) ? payload.confirmed_evidence : []);
+      setStructuredActionItems(Array.isArray(payload.action_items) ? payload.action_items : []);
+      setInvestigationUrlPath(
+        payload.investigation_url_path || `/org/${orgSlug}/incidents/${incident.id}?tab=evidence`
+      );
       if (payload.review) {
         setSummary(payload.review.summary || '');
         setRootCause(payload.review.root_cause || '');
@@ -120,7 +133,7 @@ export const LiveIncidentPostmortemTab: React.FC<LiveIncidentPostmortemTabProps>
         setSelectedServiceIds([incident.service]);
       }
     },
-    [incident.resolution_summary, incident.service]
+    [incident.id, incident.resolution_summary, incident.service, orgSlug]
   );
 
   const loadReview = useCallback(async () => {
@@ -656,13 +669,82 @@ export const LiveIncidentPostmortemTab: React.FC<LiveIncidentPostmortemTabProps>
         )}
       </div>
 
-      {/* Follow-Up Action Items */}
+      {/* Structured Corrective Action Items Reference (live, no duplication) */}
+      <div
+        className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3"
+        data-testid="pir-structured-action-items"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-extrabold flex items-center gap-2">
+            <ListChecks className="w-4 h-4 text-emerald-500" />
+            <span>
+              {t('اقدامات اصلاحی ساختاریافته (ارجاع زنده)', 'Structured Action Items')} (
+              {structuredActionItems.length})
+            </span>
+          </h3>
+          <Link
+            to={`/org/${orgSlug}/incidents/${incident.id}?tab=action_items`}
+            className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-300 hover:underline whitespace-nowrap"
+          >
+            <span>{t('مدیریت و راستی‌آزمایی اقدامات', 'Manage & Verify Action Items')}</span>
+            <ExternalLink className="w-3 h-3" />
+          </Link>
+        </div>
+        {structuredActionItems.length === 0 ? (
+          <p className="text-[var(--text-muted)]">
+            {t(
+              'هنوز اقدام اصلاحی ساختاریافته‌ای برای این رخداد ایجاد نشده است.',
+              'No structured corrective action items are linked to this incident yet.'
+            )}
+          </p>
+        ) : (
+          <ul className="space-y-2">
+            {structuredActionItems.map((item) => (
+              <li
+                key={item.id}
+                className="p-3 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+              >
+                <div className="space-y-0.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono">
+                    <span className="font-bold text-emerald-700 dark:text-emerald-300">
+                      {item.status}
+                    </span>
+                    <span className="uppercase">{item.priority}</span>
+                    {item.is_overdue && (
+                      <span className="text-rose-600 font-bold">overdue</span>
+                    )}
+                    <span className="text-[var(--text-muted)]">
+                      verification: {item.verification_status}
+                    </span>
+                  </div>
+                  <p className="font-semibold text-[var(--text-primary)] break-words">
+                    {item.title}
+                  </p>
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    {item.assignee_email || t('بدون مسئول', 'Unassigned')}
+                    {item.due_at ? ` · ${item.due_at.slice(0, 10)}` : ''}
+                  </p>
+                </div>
+                <Link
+                  to={`/org/${orgSlug}/incidents/${incident.id}?tab=action_items`}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-700 dark:text-sky-300 hover:underline shrink-0"
+                >
+                  <span>{t('مشاهده اقدام', 'Open Action Item')}</span>
+                  <ExternalLink className="w-3 h-3" />
+                </Link>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {/* Legacy Follow-Up Tasks (kept for backward compatibility) */}
       <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-extrabold flex items-center gap-2">
             <ListChecks className="w-4 h-4 text-emerald-500" />
             <span>
-              {t('اقدامات پیگیری و اصلاحی (Action Items)', 'Follow-Up Corrective Action Items')} (
+              {t('وظایف پیگیری قدیمی (سازگاری معکوس)', 'Legacy Follow-Up Tasks (Compatibility)')} (
               {followUpTasks.length})
             </span>
           </h3>
@@ -788,6 +870,79 @@ export const LiveIncidentPostmortemTab: React.FC<LiveIncidentPostmortemTabProps>
               </div>
             ))}
           </div>
+        )}
+      </div>
+
+      {/* Confirmed Investigation Evidence Reference (no duplication) */}
+      <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h4 className="text-sm font-extrabold flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-emerald-600" />
+            <span>
+              {t('شواهد تأییدشده بررسی (ارجاع مستقیم)', 'Confirmed Investigation Evidence')} ({confirmedEvidence.length})
+            </span>
+          </h4>
+          <Link
+            to={investigationUrlPath || `/org/${orgSlug}/incidents/${incident.id}?tab=evidence`}
+            className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-300 hover:underline whitespace-nowrap"
+          >
+            <span>{t('بازگشت به فضای بررسی شواهد', 'Open Evidence Workspace')}</span>
+            <ExternalLink className="w-3 h-3" />
+          </Link>
+        </div>
+        {confirmedEvidence.length === 0 ? (
+          <p className="text-[var(--text-muted)]">
+            {t(
+              'هنوز شاهد تأییدشده‌ای به این رخداد پیوست نشده است. از تب «شواهد و سلامت سرویس» می‌توانید لاگ، تریس، هشدار یا متریک مرتبط را تأیید و پیوست کنید.',
+              'No confirmed evidence items are linked yet. Attach logs, traces, alerts, or metrics from the Evidence tab.'
+            )}
+          </p>
+        ) : (
+          <ul className="space-y-2">
+            {confirmedEvidence.map((item) => (
+              <li
+                key={item.id}
+                className="p-3 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+              >
+                <div className="space-y-0.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                    <span className="font-bold text-emerald-700 dark:text-emerald-300">
+                      {item.source_type}
+                    </span>
+                    <span
+                      className={
+                        item.source_status === 'available'
+                          ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                          : 'text-amber-600 dark:text-amber-400 font-semibold'
+                      }
+                    >
+                      {item.source_status}
+                    </span>
+                    {!item.redacted && item.source_identifier && (
+                      <span dir="ltr" className="text-[var(--text-muted)]">
+                        {item.source_identifier.slice(0, 20)}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[var(--text-primary)] font-semibold break-words">
+                    {item.source_label}
+                  </p>
+                  {item.evidence_note && (
+                    <p className="text-[var(--text-secondary)] break-words">
+                      {item.evidence_note}
+                    </p>
+                  )}
+                </div>
+                <Link
+                  to={`/org/${orgSlug}/incidents/${incident.id}?tab=evidence&evidenceId=${encodeURIComponent(item.id)}`}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-700 dark:text-sky-300 hover:underline shrink-0"
+                >
+                  <span>{t('مشاهده در بررسی', 'View in Investigation')}</span>
+                  <ExternalLink className="w-3 h-3" />
+                </Link>
+              </li>
+            ))}
+          </ul>
         )}
       </div>
     </div>

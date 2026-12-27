@@ -45,6 +45,8 @@ export type IncidentTimelineEventType =
   | 'assignment_changed'
   | 'affected_service_updated'
   | 'postmortem_updated'
+  | 'evidence_attached'
+  | 'evidence_removed'
   | 'note_added'
   | 'resolved'
   | 'resolution_recorded'
@@ -126,12 +128,84 @@ export interface IncidentTimelineEventDto {
   incident: string;
   actor: string | null;
   actor_email: string | null;
+  actor_kind?: 'system' | 'user' | 'external';
   actor_membership: string | null;
   event_type: IncidentTimelineEventType;
   summary: string;
   metadata: Record<string, unknown>;
   occurred_at: string;
   created_at: string;
+}
+
+export interface IncidentTimelinePageDto {
+  results: IncidentTimelineEventDto[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}
+
+export type IncidentEvidenceSourceType =
+  | 'log_event'
+  | 'trace'
+  | 'trace_span'
+  | 'alert'
+  | 'metric_series';
+
+export interface IncidentEvidenceItemDto {
+  id: string;
+  incident: string;
+  source_type: IncidentEvidenceSourceType;
+  source_identifier: string | null;
+  source_label: string;
+  confidence_class: 'explicit_confirmed';
+  is_confirmed: boolean;
+  source_status: 'available' | 'unavailable' | 'restricted';
+  source_service_id: string | null;
+  source_service_name: string | null;
+  source_environment_id: string | null;
+  source_environment_name: string | null;
+  evidence_note: string;
+  snapshot_summary: Record<string, unknown>;
+  attached_by_email: string | null;
+  created_at: string;
+  redacted: boolean;
+}
+
+export interface IncidentCandidateClassificationDto {
+  confidence_class: 'identifier_correlation' | 'time_window_service_overlap';
+  is_confirmed: false;
+  reason: string;
+  trace_id: string | null;
+  request_id: string | null;
+  correlation_id: string | null;
+}
+
+export interface AttachIncidentEvidencePayload {
+  source_type: IncidentEvidenceSourceType;
+  source_identifier: string;
+  evidence_note?: string;
+}
+
+export interface IncidentInvestigationContextIssueDto {
+  param: string;
+  code: 'invalid_format' | 'unavailable' | 'unauthorized';
+  message: string;
+}
+
+export interface IncidentInvestigationContextDto {
+  incident_id: string;
+  validated_context: {
+    trace_id: string | null;
+    request_id: string | null;
+    correlation_id: string | null;
+    service_id: string | null;
+    environment_id: string | null;
+    evidence_id: string | null;
+    range: string | null;
+  };
+  issues: IncidentInvestigationContextIssueDto[];
+  is_complete: boolean;
 }
 
 export interface IncidentAuditLogDto {
@@ -202,6 +276,9 @@ export interface PostIncidentReviewResponseDto {
     closed_at: string | null;
     suggested_timeline: PostIncidentTimelineFactDto[];
   };
+  confirmed_evidence?: IncidentEvidenceItemDto[];
+  action_items?: IncidentActionItemDto[];
+  investigation_url_path?: string;
 }
 
 export interface PostIncidentReviewUpsertPayload {
@@ -331,6 +408,8 @@ export interface IncidentEvidenceResponseDto {
     recent_points: MetricPointDto[];
   }>;
   service_health: IncidentServiceHealthDto;
+  confirmed_evidence?: IncidentEvidenceItemDto[];
+  candidate_classifications?: Record<string, IncidentCandidateClassificationDto>;
 }
 
 export interface OrgMemberSummaryDto {
@@ -800,16 +879,56 @@ export async function publishPostIncidentReview(
   return data.review;
 }
 
+export async function listIncidentTimelinePage(
+  orgSlug: string,
+  incidentId: string,
+  params: {
+    limit?: number;
+    offset?: number;
+    event_type?: string;
+    event_group?: 'all' | 'notes' | 'evidence' | 'system' | 'user';
+    actor_kind?: 'system' | 'user' | 'external';
+  } = {},
+  options: IncidentClientOptions = {}
+): Promise<IncidentTimelinePageDto> {
+  const query = buildQuery({
+    limit: params.limit ?? 50,
+    offset: params.offset ?? 0,
+    event_type: params.event_type,
+    event_group: params.event_group && params.event_group !== 'all' ? params.event_group : undefined,
+    actor_kind: params.actor_kind,
+  });
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/timeline/${query}`,
+    options
+  );
+  if (Array.isArray(data)) {
+    return {
+      results: data as IncidentTimelineEventDto[],
+      total: data.length,
+      limit: params.limit ?? 50,
+      offset: params.offset ?? 0,
+      has_more: false,
+    };
+  }
+  const obj = (data || {}) as Partial<IncidentTimelinePageDto>;
+  const results = Array.isArray(obj.results) ? obj.results : [];
+  return {
+    results,
+    total: typeof obj.total === 'number' ? obj.total : results.length,
+    limit: typeof obj.limit === 'number' ? obj.limit : params.limit ?? 50,
+    offset: typeof obj.offset === 'number' ? obj.offset : params.offset ?? 0,
+    has_more: Boolean(obj.has_more),
+  };
+}
+
 export async function listIncidentTimeline(
   orgSlug: string,
   incidentId: string,
   options: IncidentClientOptions = {}
 ): Promise<IncidentTimelineEventDto[]> {
-  const data = await requestJson<unknown>(
-    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/timeline/`,
-    options
-  );
-  return extractResults<IncidentTimelineEventDto>(data);
+  const page = await listIncidentTimelinePage(orgSlug, incidentId, { limit: 100, offset: 0 }, options);
+  return page.results;
 }
 
 export async function addIncidentNote(
@@ -848,6 +967,80 @@ export async function getIncidentEvidence(
 ): Promise<IncidentEvidenceResponseDto> {
   return requestJson<IncidentEvidenceResponseDto>(
     `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/evidence/`,
+    options
+  );
+}
+
+export async function listIncidentEvidenceItems(
+  orgSlug: string,
+  incidentId: string,
+  options: IncidentClientOptions = {}
+): Promise<IncidentEvidenceItemDto[]> {
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/evidence/items/`,
+    options
+  );
+  return extractResults<IncidentEvidenceItemDto>(data);
+}
+
+export async function attachIncidentEvidence(
+  orgSlug: string,
+  incidentId: string,
+  payload: AttachIncidentEvidencePayload,
+  options: IncidentClientOptions = {}
+): Promise<{ evidence_item: IncidentEvidenceItemDto; created: boolean }> {
+  return requestJson<{ evidence_item: IncidentEvidenceItemDto; created: boolean }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/evidence/items/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function removeIncidentEvidence(
+  orgSlug: string,
+  incidentId: string,
+  evidenceId: string,
+  reason = '',
+  options: IncidentClientOptions = {}
+): Promise<{ id: string; removed: boolean; removed_at: string; removed_reason: string }> {
+  return requestJson<{ id: string; removed: boolean; removed_at: string; removed_reason: string }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/evidence/items/${encodeURIComponent(evidenceId)}/`,
+    options,
+    {
+      method: 'DELETE',
+      body: JSON.stringify({ reason }),
+    }
+  );
+}
+
+export async function getIncidentInvestigationContext(
+  orgSlug: string,
+  incidentId: string,
+  params: {
+    traceId?: string | null;
+    requestId?: string | null;
+    correlationId?: string | null;
+    serviceId?: string | null;
+    environmentId?: string | null;
+    evidenceId?: string | null;
+    range?: string | null;
+  },
+  options: IncidentClientOptions = {}
+): Promise<IncidentInvestigationContextDto> {
+  const query = buildQuery({
+    traceId: params.traceId,
+    requestId: params.requestId,
+    correlationId: params.correlationId,
+    serviceId: params.serviceId,
+    environmentId: params.environmentId,
+    evidenceId: params.evidenceId,
+    range: params.range,
+  });
+  return requestJson<IncidentInvestigationContextDto>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/investigation-context/${query}`,
     options
   );
 }
@@ -1236,3 +1429,358 @@ export async function getOrganizationCorrelationOverview(
   }
   return data as OrganizationCorrelationOverviewDto;
 }
+
+// ---------------------------------------------------------------------------
+// L4 Action Items Tracking, Ownership, Due Dates & Follow-up Verification
+// ---------------------------------------------------------------------------
+
+export type ActionItemStatus =
+  | 'open'
+  | 'in_progress'
+  | 'blocked'
+  | 'completed'
+  | 'cancelled';
+
+export type ActionItemPriority = 'low' | 'medium' | 'high' | 'critical';
+
+export type ActionItemCategory =
+  | 'reliability'
+  | 'performance'
+  | 'security'
+  | 'infrastructure'
+  | 'observability'
+  | 'process_improvement';
+
+export type ActionItemVerificationStatus =
+  | 'not_required'
+  | 'pending'
+  | 'verified'
+  | 'failed'
+  | 'reopened';
+
+export type ActionItemDueTiming =
+  | 'overdue'
+  | 'due_today'
+  | 'due_soon'
+  | 'on_track'
+  | 'completed_on_time'
+  | 'completed_late'
+  | 'none';
+
+export interface ActionItemLinkedEvidenceDto {
+  id: string;
+  source_type: string;
+  source_identifier: string | null;
+  source_label: string;
+  redacted: boolean;
+}
+
+export interface IncidentActionItemDto {
+  id: string;
+  organization: string;
+  incident: string;
+  incident_title: string;
+  incident_status: string;
+  service_id: string;
+  service_name: string;
+  environment_id: string | null;
+  environment_name: string | null;
+  post_incident_review: string | null;
+  legacy_task_id: string | null;
+  title: string;
+  description: string;
+  status: ActionItemStatus;
+  priority: ActionItemPriority;
+  category: ActionItemCategory;
+  assignee_id: string | null;
+  assignee_membership_id: string | null;
+  assignee_email: string | null;
+  due_at: string | null;
+  is_overdue: boolean;
+  due_timing: ActionItemDueTiming;
+  started_at: string | null;
+  completed_at: string | null;
+  completed_by_id: string | null;
+  completed_by_email: string | null;
+  completion_summary: string;
+  cancelled_at: string | null;
+  cancelled_by_email: string | null;
+  cancellation_reason: string;
+  requires_verification: boolean;
+  verification_status: ActionItemVerificationStatus;
+  verified_at: string | null;
+  verified_by_id: string | null;
+  verified_by_email: string | null;
+  verification_notes: string;
+  reopened_at: string | null;
+  reopen_reason: string;
+  last_completion_snapshot: Record<string, unknown>;
+  linked_evidence: ActionItemLinkedEvidenceDto[];
+  allowed_transitions: ActionItemStatus[];
+  can_verify: boolean;
+  created_by_email: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OrgActionItemsSummaryDto {
+  total_active: number;
+  open: number;
+  in_progress: number;
+  blocked: number;
+  overdue: number;
+  completed: number;
+  cancelled: number;
+  awaiting_verification: number;
+  failed_verification: number;
+}
+
+export interface OrgActionItemsListResponseDto {
+  results: IncidentActionItemDto[];
+  count: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}
+
+export interface OrgActionItemsQueryParams {
+  status?: ActionItemStatus | '';
+  priority?: ActionItemPriority | '';
+  category?: ActionItemCategory | '';
+  verification_status?: ActionItemVerificationStatus | '';
+  assignee_membership_id?: string;
+  incident_id?: string;
+  overdue?: boolean;
+  due_before?: string;
+  due_after?: string;
+  search?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface CreateActionItemPayload {
+  title: string;
+  description?: string;
+  priority?: ActionItemPriority;
+  category?: ActionItemCategory;
+  assignee_membership_id?: string | null;
+  due_at?: string | null;
+  linked_evidence_ids?: string[];
+  requires_verification?: boolean;
+  attach_to_pir?: boolean;
+}
+
+export interface UpdateActionItemPayload {
+  title?: string;
+  description?: string;
+  priority?: ActionItemPriority;
+  category?: ActionItemCategory;
+  due_at?: string | null;
+  linked_evidence_ids?: string[];
+  requires_verification?: boolean;
+}
+
+export async function listOrgActionItems(
+  orgSlug: string,
+  params: OrgActionItemsQueryParams = {},
+  options: IncidentClientOptions = {}
+): Promise<OrgActionItemsListResponseDto> {
+  const query = buildQuery({
+    status: params.status || undefined,
+    priority: params.priority || undefined,
+    category: params.category || undefined,
+    verification_status: params.verification_status || undefined,
+    assignee_membership_id: params.assignee_membership_id || undefined,
+    incident_id: params.incident_id || undefined,
+    overdue: typeof params.overdue === 'boolean' ? String(params.overdue) : undefined,
+    due_before: params.due_before || undefined,
+    due_after: params.due_after || undefined,
+    search: params.search?.trim() || undefined,
+    limit: params.limit ?? 25,
+    offset: params.offset ?? 0,
+  });
+  const data = await requestJson<Partial<OrgActionItemsListResponseDto>>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/action-items/${query}`,
+    options
+  );
+  const results = Array.isArray(data?.results) ? data.results : [];
+  return {
+    results,
+    count: typeof data?.count === 'number' ? data.count : results.length,
+    limit: typeof data?.limit === 'number' ? data.limit : params.limit ?? 25,
+    offset: typeof data?.offset === 'number' ? data.offset : params.offset ?? 0,
+    has_more: Boolean(data?.has_more),
+  };
+}
+
+export async function getOrgActionItemsSummary(
+  orgSlug: string,
+  params: Pick<
+    OrgActionItemsQueryParams,
+    'incident_id' | 'assignee_membership_id' | 'priority' | 'category' | 'due_before' | 'due_after' | 'search'
+  > = {},
+  options: IncidentClientOptions = {}
+): Promise<OrgActionItemsSummaryDto> {
+  const query = buildQuery({
+    incident_id: params.incident_id || undefined,
+    assignee_membership_id: params.assignee_membership_id || undefined,
+    priority: params.priority || undefined,
+    category: params.category || undefined,
+    due_before: params.due_before || undefined,
+    due_after: params.due_after || undefined,
+    search: params.search?.trim() || undefined,
+  });
+  const data = await requestJson<{ summary: OrgActionItemsSummaryDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/action-items/summary/${query}`,
+    options
+  );
+  return data.summary;
+}
+
+export async function listIncidentActionItems(
+  orgSlug: string,
+  incidentId: string,
+  options: IncidentClientOptions = {}
+): Promise<IncidentActionItemDto[]> {
+  const data = await requestJson<unknown>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/action-items/`,
+    options
+  );
+  return extractResults<IncidentActionItemDto>(data);
+}
+
+export async function createIncidentActionItem(
+  orgSlug: string,
+  incidentId: string,
+  payload: CreateActionItemPayload,
+  options: IncidentClientOptions = {}
+): Promise<{ action_item: IncidentActionItemDto; created: boolean }> {
+  return requestJson<{ action_item: IncidentActionItemDto; created: boolean }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/action-items/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function getActionItem(
+  orgSlug: string,
+  actionItemId: string,
+  options: IncidentClientOptions = {}
+): Promise<IncidentActionItemDto> {
+  const data = await requestJson<{ action_item: IncidentActionItemDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/action-items/${encodeURIComponent(actionItemId)}/`,
+    options
+  );
+  return data.action_item;
+}
+
+export async function updateActionItem(
+  orgSlug: string,
+  actionItemId: string,
+  payload: UpdateActionItemPayload,
+  options: IncidentClientOptions = {}
+): Promise<IncidentActionItemDto> {
+  const data = await requestJson<{ action_item: IncidentActionItemDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/action-items/${encodeURIComponent(actionItemId)}/`,
+    options,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }
+  );
+  return data.action_item;
+}
+
+export async function assignActionItem(
+  orgSlug: string,
+  actionItemId: string,
+  assigneeMembershipId: string | null,
+  options: IncidentClientOptions = {}
+): Promise<IncidentActionItemDto> {
+  const data = await requestJson<{ action_item: IncidentActionItemDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/action-items/${encodeURIComponent(actionItemId)}/assign/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify({ assignee_membership_id: assigneeMembershipId }),
+    }
+  );
+  return data.action_item;
+}
+
+export async function transitionActionItemStatus(
+  orgSlug: string,
+  actionItemId: string,
+  status: 'in_progress' | 'blocked' | 'cancelled',
+  reason = '',
+  options: IncidentClientOptions = {}
+): Promise<IncidentActionItemDto> {
+  const data = await requestJson<{ action_item: IncidentActionItemDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/action-items/${encodeURIComponent(actionItemId)}/status/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify({ status, ...(reason.trim() ? { reason: reason.trim() } : {}) }),
+    }
+  );
+  return data.action_item;
+}
+
+export async function completeActionItem(
+  orgSlug: string,
+  actionItemId: string,
+  completionSummary: string,
+  options: IncidentClientOptions = {}
+): Promise<IncidentActionItemDto> {
+  const data = await requestJson<{ action_item: IncidentActionItemDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/action-items/${encodeURIComponent(actionItemId)}/complete/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify({ completion_summary: completionSummary.trim() }),
+    }
+  );
+  return data.action_item;
+}
+
+export async function verifyActionItem(
+  orgSlug: string,
+  actionItemId: string,
+  decision: 'verified' | 'failed',
+  verificationNotes = '',
+  options: IncidentClientOptions = {}
+): Promise<IncidentActionItemDto> {
+  const data = await requestJson<{ action_item: IncidentActionItemDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/action-items/${encodeURIComponent(actionItemId)}/verify/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        decision,
+        ...(verificationNotes.trim() ? { verification_notes: verificationNotes.trim() } : {}),
+      }),
+    }
+  );
+  return data.action_item;
+}
+
+export async function reopenActionItem(
+  orgSlug: string,
+  actionItemId: string,
+  reason: string,
+  options: IncidentClientOptions = {}
+): Promise<IncidentActionItemDto> {
+  const data = await requestJson<{ action_item: IncidentActionItemDto }>(
+    `/api/v1/organizations/${encodeURIComponent(orgSlug)}/action-items/${encodeURIComponent(actionItemId)}/reopen/`,
+    options,
+    {
+      method: 'POST',
+      body: JSON.stringify({ reason: reason.trim() }),
+    }
+  );
+  return data.action_item;
+}
+

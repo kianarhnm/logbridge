@@ -1116,3 +1116,613 @@ class AlertRuleEvaluation(UUIDTimestampedModel):
 
     def __str__(self) -> str:
         return f"eval({self.rule_id}, {self.evaluation_source}) -> {self.outcome}"
+
+
+# ---------------------------------------------------------------------------
+# L7 Alert Intelligence, Transition History, Persisted Groups & Deduplication
+# ---------------------------------------------------------------------------
+
+
+class AlertStateTransitionQuerySet(models.QuerySet["AlertStateTransition"]):
+    """Enforce append-only immutability on queryset mutations."""
+
+    def update(self, **kwargs: Any) -> int:
+        raise ValidationError(
+            "AlertStateTransition records are append-only and cannot be modified."
+        )
+
+    def delete(self) -> tuple[int, dict[str, int]]:
+        raise ValidationError(
+            "AlertStateTransition records are append-only and cannot be deleted."
+        )
+
+
+class AlertStateTransition(UUIDTimestampedModel):
+    """Immutable lifecycle, assignment, escalation, and incident-link transition audit log."""
+
+    class Action(models.TextChoices):
+        CREATED = "created", "Alert Created"
+        ACKNOWLEDGED = "acknowledged", "Acknowledged"
+        RESOLVED = "resolved", "Resolved"
+        AUTO_RESOLVED = "auto_resolved", "Auto Resolved"
+        REOPENED = "reopened", "Reopened"
+        SNOOZED = "snoozed", "Snoozed"
+        UNSNOOZED = "unsnoozed", "Unsnoozed"
+        ASSIGNED = "assigned", "Assigned"
+        ESCALATED = "escalated", "Escalated"
+        INCIDENT_CREATED = "incident_created", "Incident Created"
+        INCIDENT_LINKED = "incident_linked", "Incident Linked"
+        GROUP_UPDATED = "group_updated", "Group Updated"
+        DUPLICATE_DECIDED = "duplicate_decided", "Duplicate Decision Recorded"
+        FALSE_POSITIVE_DECIDED = "false_positive_decided", "False Positive Decision Recorded"
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="alert_state_transitions",
+    )
+    alert = models.ForeignKey(
+        Alert,
+        on_delete=models.PROTECT,
+        related_name="state_transitions",
+    )
+    from_status = models.CharField(max_length=24, blank=True, default="")
+    to_status = models.CharField(max_length=24, blank=True, default="")
+    action = models.CharField(
+        max_length=32,
+        choices=Action.choices,
+        db_index=True,
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="alert_state_transitions",
+    )
+    actor_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="alert_state_transitions",
+    )
+    reason = models.TextField(blank=True, default="")
+    metadata = models.JSONField(default=dict, blank=True)
+    occurred_at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    objects = AlertStateTransitionQuerySet.as_manager()
+
+    class Meta:
+        db_table = "alerts_state_transition"
+        ordering = ["-occurred_at", "-created_at"]
+        verbose_name = "Alert State Transition"
+        verbose_name_plural = "Alert State Transitions"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(
+                    action__in=[
+                        "created",
+                        "acknowledged",
+                        "resolved",
+                        "auto_resolved",
+                        "reopened",
+                        "snoozed",
+                        "unsnoozed",
+                        "assigned",
+                        "escalated",
+                        "incident_created",
+                        "incident_linked",
+                        "group_updated",
+                        "duplicate_decided",
+                        "false_positive_decided",
+                    ]
+                ),
+                name="chk_alert_transition_action",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["organization", "alert", "-occurred_at"],
+                name="idx_alert_trans_alert_ts",
+            ),
+            models.Index(
+                fields=["organization", "action", "-occurred_at"],
+                name="idx_alert_trans_action_ts",
+            ),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        if self.alert_id is not None and self.organization_id is not None:
+            if self.alert.organization_id != self.organization_id:
+                raise ValidationError(
+                    {"alert": "Transition alert must belong to the same organization."}
+                )
+        if self.action not in self.Action.values:
+            raise ValidationError({"action": f"Unsupported transition action '{self.action}'."})
+        if self.actor_membership is not None:
+            if self.organization_id is not None and self.actor_membership.organization_id != self.organization_id:
+                raise ValidationError(
+                    {"actor_membership": "Actor membership must belong to the same organization."}
+                )
+            if self.actor_id is not None and self.actor_membership.user_id != self.actor_id:
+                raise ValidationError(
+                    {"actor_membership": "Actor membership must match actor user."}
+                )
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        if not self._state.adding:
+            raise ValidationError(
+                "AlertStateTransition records are append-only and cannot be modified."
+            )
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
+        raise ValidationError(
+            "AlertStateTransition records are append-only and cannot be deleted."
+        )
+
+    def __str__(self) -> str:
+        return f"alert({self.alert_id}): {self.action} ({self.from_status}->{self.to_status})"
+
+
+class AlertGroup(UUIDTimestampedModel):
+    """Persisted Alert Group referencing original Alerts without deleting or merging history."""
+
+    class Status(models.TextChoices):
+        OPEN = "open", "Open"
+        ACKNOWLEDGED = "acknowledged", "Acknowledged"
+        RESOLVED = "resolved", "Resolved"
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="alert_groups",
+    )
+    service = models.ForeignKey(
+        "services.Service",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="alert_groups",
+    )
+    environment = models.ForeignKey(
+        "services.Environment",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="alert_groups",
+    )
+    group_key = models.CharField(max_length=255, db_index=True)
+    title = models.CharField(max_length=240)
+    status = models.CharField(
+        max_length=24,
+        choices=Status.choices,
+        default=Status.OPEN,
+        db_index=True,
+    )
+    correlation_basis = models.CharField(max_length=64, default="structured_signals")
+    highest_severity = models.CharField(
+        max_length=16,
+        choices=LogEvent.Severity.choices,
+        default=LogEvent.Severity.WARNING,
+        db_index=True,
+    )
+    incident = models.ForeignKey(
+        "incidents.Incident",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="linked_alert_groups",
+    )
+    owner_team = models.ForeignKey(
+        "organizations.Team",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="owned_alert_groups",
+    )
+    assigned_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="assigned_alert_groups",
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="created_alert_groups",
+    )
+    created_by_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="created_alert_groups",
+    )
+    summary_notes = models.TextField(blank=True, default="")
+
+    class Meta:
+        db_table = "alerts_group"
+        ordering = ["-updated_at", "-created_at"]
+        verbose_name = "Alert Group"
+        verbose_name_plural = "Alert Groups"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["organization", "group_key"],
+                name="uniq_alert_group_org_key",
+            ),
+            models.CheckConstraint(
+                condition=Q(status__in=["open", "acknowledged", "resolved"]),
+                name="chk_alert_group_valid_status",
+            ),
+            models.CheckConstraint(
+                condition=Q(highest_severity__in=["debug", "info", "warning", "error", "critical"]),
+                name="chk_alert_group_valid_severity",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["organization", "status", "-updated_at"],
+                name="idx_alert_group_org_status",
+            ),
+            models.Index(
+                fields=["organization", "incident"],
+                name="idx_alert_group_org_inc",
+            ),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        self.group_key = (self.group_key or "").strip()
+        self.title = (self.title or "").strip()
+        if not self.group_key:
+            raise ValidationError({"group_key": "group_key is required."})
+        if not self.title:
+            raise ValidationError({"title": "title is required."})
+        if self.service is not None and self.organization_id is not None:
+            if self.service.organization_id != self.organization_id:
+                raise ValidationError({"service": "Service must belong to the same organization."})
+        if self.environment is not None:
+            if self.service_id is not None and self.environment.service_id != self.service_id:
+                raise ValidationError({"environment": "Environment must belong to the group service."})
+            if self.organization_id is not None and self.environment.service.organization_id != self.organization_id:
+                raise ValidationError({"environment": "Environment must belong to the same organization."})
+        if self.incident is not None and self.organization_id is not None:
+            if self.incident.organization_id != self.organization_id:
+                raise ValidationError({"incident": "Incident must belong to the same organization."})
+        if self.owner_team is not None and self.organization_id is not None:
+            if self.owner_team.organization_id != self.organization_id:
+                raise ValidationError({"owner_team": "Team must belong to the same organization."})
+        for field_name, membership, actor_id in (
+            ("assigned_membership", self.assigned_membership, None),
+            ("created_by_membership", self.created_by_membership, self.created_by_id),
+        ):
+            if membership is not None:
+                if self.organization_id is not None and membership.organization_id != self.organization_id:
+                    raise ValidationError({field_name: "Membership must belong to the same organization."})
+                if actor_id is not None and membership.user_id != actor_id:
+                    raise ValidationError({field_name: "Membership must match actor user."})
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
+        raise ValidationError(
+            "AlertGroup records cannot be hard-deleted; preserve group history."
+        )
+
+    def __str__(self) -> str:
+        return f"{self.organization.slug}:group[{self.group_key}]"
+
+
+class AlertGroupMembership(UUIDTimestampedModel):
+    """Explainable link between an AlertGroup and an original Alert with explicit classification."""
+
+    class RelationshipClassification(models.TextChoices):
+        CONFIRMED_RELATIONSHIP = "confirmed_relationship", "Confirmed Relationship"
+        POTENTIAL_RELATIONSHIP = "potential_relationship", "Potential Relationship"
+        UNCONFIRMED = "unconfirmed", "Unconfirmed"
+        INSUFFICIENT_DATA = "insufficient_data", "Insufficient Data"
+
+    class Origin(models.TextChoices):
+        SYSTEM_PROPOSED = "system_proposed", "System Proposed"
+        OPERATOR_CONFIRMED = "operator_confirmed", "Operator Confirmed"
+        OPERATOR_REJECTED = "operator_rejected", "Operator Rejected"
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="alert_group_memberships",
+    )
+    group = models.ForeignKey(
+        AlertGroup,
+        on_delete=models.PROTECT,
+        related_name="memberships",
+    )
+    alert = models.ForeignKey(
+        Alert,
+        on_delete=models.PROTECT,
+        related_name="group_memberships",
+    )
+    relationship_classification = models.CharField(
+        max_length=32,
+        choices=RelationshipClassification.choices,
+        default=RelationshipClassification.POTENTIAL_RELATIONSHIP,
+        db_index=True,
+    )
+    origin = models.CharField(
+        max_length=24,
+        choices=Origin.choices,
+        default=Origin.SYSTEM_PROPOSED,
+        db_index=True,
+    )
+    supporting_signals = models.JSONField(default=list, blank=True)
+    missing_information = models.JSONField(default=list, blank=True)
+    explanation = models.TextField(blank=True, default="")
+    decided_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="alert_group_decisions",
+    )
+    decided_by_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="alert_group_decisions",
+    )
+    decided_at = models.DateTimeField(null=True, blank=True)
+    operator_note = models.TextField(blank=True, default="")
+
+    class Meta:
+        db_table = "alerts_group_membership"
+        ordering = ["-created_at"]
+        verbose_name = "Alert Group Membership"
+        verbose_name_plural = "Alert Group Memberships"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["group", "alert"],
+                name="uniq_alert_group_membership",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    relationship_classification__in=[
+                        "confirmed_relationship",
+                        "potential_relationship",
+                        "unconfirmed",
+                        "insufficient_data",
+                    ]
+                ),
+                name="chk_alert_grp_mem_cls",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    origin__in=[
+                        "system_proposed",
+                        "operator_confirmed",
+                        "operator_rejected",
+                    ]
+                ),
+                name="chk_alert_grp_mem_origin",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["organization", "group", "relationship_classification"],
+                name="idx_alert_grp_mem_cls",
+            ),
+            models.Index(
+                fields=["organization", "alert"],
+                name="idx_alert_grp_mem_alert",
+            ),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        if self.group_id is not None and self.organization_id is not None:
+            if self.group.organization_id != self.organization_id:
+                raise ValidationError({"group": "Group must belong to the same organization."})
+        if self.alert_id is not None and self.organization_id is not None:
+            if self.alert.organization_id != self.organization_id:
+                raise ValidationError({"alert": "Alert must belong to the same organization."})
+        if not isinstance(self.supporting_signals, list):
+            raise ValidationError({"supporting_signals": "supporting_signals must be a list."})
+        if not isinstance(self.missing_information, list):
+            raise ValidationError({"missing_information": "missing_information must be a list."})
+        if self.decided_by_membership is not None:
+            if self.organization_id is not None and self.decided_by_membership.organization_id != self.organization_id:
+                raise ValidationError(
+                    {"decided_by_membership": "Membership must belong to the same organization."}
+                )
+            if self.decided_by_id is not None and self.decided_by_membership.user_id != self.decided_by_id:
+                raise ValidationError(
+                    {"decided_by_membership": "Membership must match deciding user."}
+                )
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
+        raise ValidationError(
+            "AlertGroupMembership records cannot be hard-deleted; mark rejected instead."
+        )
+
+    def __str__(self) -> str:
+        return f"group({self.group_id}) <-> alert({self.alert_id}) [{self.relationship_classification}]"
+
+
+class AlertDuplicateLink(UUIDTimestampedModel):
+    """Non-destructive deduplication and false-positive review link between two Alert records."""
+
+    class Classification(models.TextChoices):
+        EXACT_DUPLICATE = "exact_duplicate", "Exact Duplicate"
+        REPEATED_ALERT = "repeated_alert", "Repeated Alert"
+        RELATED_DISTINCT = "related_distinct", "Related Distinct"
+        POTENTIAL_DUPLICATE = "potential_duplicate", "Potential Duplicate"
+        INSUFFICIENT_EVIDENCE = "insufficient_evidence", "Insufficient Evidence"
+
+    class Origin(models.TextChoices):
+        SYSTEM_PROPOSED = "system_proposed", "System Proposed"
+        OPERATOR_CONFIRMED = "operator_confirmed", "Operator Confirmed"
+        OPERATOR_REJECTED = "operator_rejected", "Operator Rejected"
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="alert_duplicate_links",
+    )
+    source_alert = models.ForeignKey(
+        Alert,
+        on_delete=models.PROTECT,
+        related_name="duplicate_links_as_source",
+    )
+    target_alert = models.ForeignKey(
+        Alert,
+        on_delete=models.PROTECT,
+        related_name="duplicate_links_as_target",
+    )
+    classification = models.CharField(
+        max_length=32,
+        choices=Classification.choices,
+        default=Classification.INSUFFICIENT_EVIDENCE,
+        db_index=True,
+    )
+    origin = models.CharField(
+        max_length=24,
+        choices=Origin.choices,
+        default=Origin.SYSTEM_PROPOSED,
+        db_index=True,
+    )
+    is_false_positive_confirmed = models.BooleanField(default=False, db_index=True)
+    supporting_signals = models.JSONField(default=list, blank=True)
+    missing_information = models.JSONField(default=list, blank=True)
+    explanation = models.TextField(blank=True, default="")
+    decided_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="alert_duplicate_decisions",
+    )
+    decided_by_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="alert_duplicate_decisions",
+    )
+    decided_at = models.DateTimeField(null=True, blank=True)
+    operator_note = models.TextField(blank=True, default="")
+
+    class Meta:
+        db_table = "alerts_duplicate_link"
+        ordering = ["-updated_at", "-created_at"]
+        verbose_name = "Alert Duplicate Link"
+        verbose_name_plural = "Alert Duplicate Links"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["source_alert", "target_alert"],
+                name="uniq_alert_dup_link_pair",
+            ),
+            models.CheckConstraint(
+                condition=~Q(source_alert=F("target_alert")),
+                name="chk_alert_dup_not_self",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    classification__in=[
+                        "exact_duplicate",
+                        "repeated_alert",
+                        "related_distinct",
+                        "potential_duplicate",
+                        "insufficient_evidence",
+                    ]
+                ),
+                name="chk_alert_dup_valid_cls",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    origin__in=[
+                        "system_proposed",
+                        "operator_confirmed",
+                        "operator_rejected",
+                    ]
+                ),
+                name="chk_alert_dup_valid_origin",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["organization", "classification"],
+                name="idx_alert_dup_org_cls",
+            ),
+            models.Index(
+                fields=["organization", "source_alert"],
+                name="idx_alert_dup_org_src",
+            ),
+            models.Index(
+                fields=["organization", "target_alert"],
+                name="idx_alert_dup_org_tgt",
+            ),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        if self.source_alert_id is not None and self.target_alert_id is not None:
+            if self.source_alert_id == self.target_alert_id:
+                raise ValidationError({"target_alert": "An alert cannot be linked as a duplicate of itself."})
+        for field_name, alert_obj in (
+            ("source_alert", self.source_alert),
+            ("target_alert", self.target_alert),
+        ):
+            if alert_obj is not None and self.organization_id is not None:
+                if alert_obj.organization_id != self.organization_id:
+                    raise ValidationError({field_name: "Alert must belong to the same organization."})
+        if self.is_false_positive_confirmed and self.origin != self.Origin.OPERATOR_CONFIRMED:
+            raise ValidationError(
+                {
+                    "is_false_positive_confirmed": (
+                        "False positives can never be auto-confirmed; explicit operator confirmation is required."
+                    )
+                }
+            )
+        if self.is_false_positive_confirmed and len((self.operator_note or "").strip()) < 5:
+            raise ValidationError(
+                {"operator_note": "Confirming a false positive requires a rationale (at least 5 characters)."}
+            )
+        if not isinstance(self.supporting_signals, list):
+            raise ValidationError({"supporting_signals": "supporting_signals must be a list."})
+        if not isinstance(self.missing_information, list):
+            raise ValidationError({"missing_information": "missing_information must be a list."})
+        if self.decided_by_membership is not None:
+            if self.organization_id is not None and self.decided_by_membership.organization_id != self.organization_id:
+                raise ValidationError(
+                    {"decided_by_membership": "Membership must belong to the same organization."}
+                )
+            if self.decided_by_id is not None and self.decided_by_membership.user_id != self.decided_by_id:
+                raise ValidationError(
+                    {"decided_by_membership": "Membership must match deciding user."}
+                )
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
+        raise ValidationError(
+            "AlertDuplicateLink records cannot be hard-deleted; preserve deduplication history."
+        )
+
+    def __str__(self) -> str:
+        return f"dup({self.source_alert_id}->{self.target_alert_id}) [{self.classification}]"
+

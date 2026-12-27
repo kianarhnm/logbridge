@@ -10,6 +10,7 @@ import { useAuthSession } from '../../context/AuthSessionContext';
 import { usePlatformStore } from '../../context/PlatformStoreContext';
 import { useResolvedOrg } from '../../hooks/useResolvedWorkspace';
 import { rankExpertsForCase } from '../../services/expertService';
+import { formatDigestForDisplay } from '../../services/sanitizationService';
 import { SanitizedArtifact } from '../../types';
 import { PageHeader } from '../../components/ui/PageHeader';
 import { StatusBadge, toneFromSeverity } from '../../components/ui/StatusBadge';
@@ -536,7 +537,12 @@ export const OrgSanitizationPage: React.FC = () => {
         {activeArtifact && (
           <div className="flex items-center gap-2 flex-wrap">
             <StatusBadge label={`v${activeArtifact.version}`} tone="neutral" mono />
-            <StatusBadge label={activeArtifact.contentDigest} tone="neutral" mono />
+            <StatusBadge
+              label={formatDigestForDisplay(activeArtifact.contentDigest)}
+              title={activeArtifact.contentDigest}
+              tone="neutral"
+              mono
+            />
             <StatusBadge
               label={
                 activeArtifact.dirtySinceApproval
@@ -914,7 +920,7 @@ export const OrgExpertRequestsPage: React.FC = () => {
                     }}
                     className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold cursor-pointer shrink-0"
                   >
-                    {t('تایید پالایش و انتشار به شبکه متخصصان', 'Approve Sanitization & Publish')}
+                    {t('انتشار درخواست تاییدشده', 'Publish Approved Request')}
                   </button>
                 )}
               </div>

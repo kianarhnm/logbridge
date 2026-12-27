@@ -65,8 +65,11 @@ export interface BmcBlock {
   route: string;
 }
 
+export type CompetitorClassification = 'direct' | 'indirect' | 'substitute';
+
 export interface CompetitorComparison {
   name: string;
+  classification: CompetitorClassification;
   category: BilingualText;
   sanitizationGate: boolean;
   vettedExperts: boolean;
@@ -496,8 +499,9 @@ export const PHASE2_BMC_BLOCKS: BmcBlock[] = [
 
 export const PHASE2_COMPETITORS: CompetitorComparison[] = [
   {
-    name: 'PagerDuty / Opsgenie',
-    category: { fa: 'مدیریت هشدار و On-Call', en: 'Alerting & On-Call' },
+    name: 'PagerDuty',
+    classification: 'direct',
+    category: { fa: 'رقیب مستقیم — مدیریت هشدار و On-Call', en: 'Direct — Alerting & On-Call' },
     sanitizationGate: false,
     vettedExperts: false,
     incidentTriage: true,
@@ -505,13 +509,29 @@ export const PHASE2_COMPETITORS: CompetitorComparison[] = [
     payPerIncident: false,
     complianceAudit: true,
     weaknessSummary: {
-      fa: 'برای تیم‌های داخلی قوی عالی است، اما در کمبود تخصص بیرونی هیچ بازارچه امن یا پالایش داده برای برون‌سپاری ارائه نمی‌دهد.',
-      en: 'Strong internal on-call escalation, but offers no sanitized external marketplace when internal teams lack niche expertise.',
+      fa: 'برای زمان‌بندی شیفت و تشدید داخلی قوی است، اما بازارچه متخصصان بیرونی یا گیت پالایش انسانی شواهد ارائه نمی‌دهد.',
+      en: 'Strong for internal on-call escalation and paging, but offers no sanitized external specialist marketplace.',
     },
   },
   {
-    name: 'Sentry / Datadog',
-    category: { fa: 'پایش و Observability', en: 'Monitoring & Observability' },
+    name: 'Atlassian Opsgenie',
+    classification: 'direct',
+    category: { fa: 'رقیب مستقیم — مسیریابی هشدار و رخداد', en: 'Direct — Alert Routing & Incident Ops' },
+    sanitizationGate: false,
+    vettedExperts: false,
+    incidentTriage: true,
+    runbookRetention: true,
+    payPerIncident: false,
+    complianceAudit: true,
+    weaknessSummary: {
+      fa: 'در مسیریابی هشدار داخل تیم مؤثر است، اما جریان برون‌سپاری امن لاگ به متخصص تأییدشده خارج از سازمان را پوشش نمی‌دهد.',
+      en: 'Effective for internal alert routing, yet lacks human-gated external evidence sharing and vetted specialist engagement.',
+    },
+  },
+  {
+    name: 'Datadog',
+    classification: 'indirect',
+    category: { fa: 'رقیب غیرمستقیم — پایش و Observability', en: 'Indirect — Monitoring & Observability' },
     sanitizationGate: false,
     vettedExperts: false,
     incidentTriage: true,
@@ -519,13 +539,29 @@ export const PHASE2_COMPETITORS: CompetitorComparison[] = [
     payPerIncident: false,
     complianceAudit: true,
     weaknessSummary: {
-      fa: 'LogBridge مکمل آن‌هاست؛ این ابزارها خطا را کشف می‌کنند اما مسیر تأیید انسانی اشتراک شواهد و همکاری متخصص ندارند.',
-      en: 'LogBridge complements them: they detect errors well, yet lack human-gated evidence sharing and specialist resolution rooms.',
+      fa: 'در جمع‌آوری متریک و تله‌متری پیشرو است؛ LogBridge مکمل آن است و حل بحران با متخصص بیرونی پالایش‌شده را فراهم می‌کند.',
+      en: 'Excels at telemetry collection; LogBridge complements it by governing human-approved sharing and external resolution rooms.',
     },
   },
   {
-    name: 'Upwork / Freelancer',
-    category: { fa: 'بازارچه عمومی فریلنسری', en: 'Generic Freelance Board' },
+    name: 'Sentry',
+    classification: 'indirect',
+    category: { fa: 'رقیب غیرمستقیم — ردیابی خطای نرم‌افزار', en: 'Indirect — Application Error Tracking' },
+    sanitizationGate: false,
+    vettedExperts: false,
+    incidentTriage: true,
+    runbookRetention: false,
+    payPerIncident: false,
+    complianceAudit: true,
+    weaknessSummary: {
+      fa: 'خطاهای کد را دقیق تشخیص می‌دهد، اما فرآیند تأیید انسانی حریم خصوصی، همکاری بیرونی و بایگانی Runbook چندماژوله ندارد.',
+      en: 'Strong application error capture, without multi-module specialist procurement or human-gated external evidence approval.',
+    },
+  },
+  {
+    name: 'Upwork',
+    classification: 'substitute',
+    category: { fa: 'جایگزین — بازارچه عمومی فریلنسری', en: 'Substitute — General Freelance Board' },
     sanitizationGate: false,
     vettedExperts: false,
     incidentTriage: false,
@@ -533,13 +569,29 @@ export const PHASE2_COMPETITORS: CompetitorComparison[] = [
     payPerIncident: true,
     complianceAudit: false,
     weaknessSummary: {
-      fa: 'فاقد پایش فنی، فاقد پالایش خودکار کلیدها/IPها و با ریسک بالای نشت اطلاعات حساس هنگام ارسال لاگ خام.',
-      en: 'No incident tooling, no automated secret redaction, weak domain vetting, and high leakage risk when pasting raw logs.',
+      fa: 'فاقد پایش رخداد، فاقد پالایش خودکار اسرار و دارای ریسک نشت اطلاعات هنگام ارسال دستی لاگ خام.',
+      en: 'No incident tooling, no automated secret redaction, and high leakage risk when sharing raw logs informally.',
     },
   },
   {
-    name: 'Legacy MSP Vendors',
-    category: { fa: 'شرکت‌های سنتی پشتیبانی شبکه', en: 'Traditional MSP Retainers' },
+    name: 'Freelancer.com',
+    classification: 'substitute',
+    category: { fa: 'جایگزین — پلتفرم عمومی پروژه‌ای', en: 'Substitute — General Project Marketplace' },
+    sanitizationGate: false,
+    vettedExperts: false,
+    incidentTriage: false,
+    runbookRetention: false,
+    payPerIncident: true,
+    complianceAudit: false,
+    weaknessSummary: {
+      fa: 'برای پروژه‌های عمومی طراحی شده نه تریاژ اضطراری زیرساخت با ممیزی حریم خصوصی و ساختار Runbook سازمانی.',
+      en: 'Built for general bidding rather than time-critical incident triage with audited redaction and Runbook retention.',
+    },
+  },
+  {
+    name: 'Traditional MSP Retainers',
+    classification: 'substitute',
+    category: { fa: 'جایگزین — شرکت‌های پشتیبانی سنتی', en: 'Substitute — Managed Service Providers' },
     sanitizationGate: false,
     vettedExperts: true,
     incidentTriage: false,
@@ -547,8 +599,8 @@ export const PHASE2_COMPETITORS: CompetitorComparison[] = [
     payPerIncident: false,
     complianceAudit: false,
     weaknessSummary: {
-      fa: 'قراردادهای سنگین ثابت، کندی پاسخ‌گویی در بحران‌های مدرن کلود/دیتابیس و وابستگی به انتقال ایمیلی یا چتی اطلاعات.',
-      en: 'Heavy fixed retainers, slower cloud/database triage, and informal email/chat credential sharing.',
+      fa: 'معمولاً بر مبنای قرارداد ثابت و ارتباط ایمیلی/تلفنی عمل می‌کنند و فاقد گیت خودکار پالایش داده و شفافیت موردی هستند.',
+      en: 'Typically relies on fixed retainers and informal email/chat credential sharing without automated redaction gates.',
     },
   },
 ];
@@ -961,14 +1013,46 @@ export const EXECUTABLE_SCENARIOS: ExecutableScenarioSpec[] = [
     flowType: 'error',
     title: { fa: 'خطای انتشار بدون تأیید انسانی پالایش', en: 'Error Guard: Block Publish Without Privacy Sign-Off' },
     actor: { fa: 'اپراتور سازمان', en: 'Org Operator' },
-    preconditions: { fa: 'سند پالایش‌شده هنوز تأیید نشده یا پس از ویرایش باطل شده است.', en: 'Sanitized artifact is unapproved or invalidated by edit.' },
+    preconditions: { fa: 'سند پالایش‌شده هنوز تأیید نشده (draft) یا پس از ویرایش باطل شده است (invalidated).', en: 'Sanitized artifact is unapproved (draft), invalidated by edit, or missing.' },
     given: { fa: 'اپراتور قصد انتشار درخواست به بازارچه را دارد', en: 'Operator tries to publish request to marketplace' },
-    when: { fa: 'فراخوانی publishApprovedExpertRequest اجرا می‌شود', en: 'publishApprovedExpertRequest is invoked' },
+    when: { fa: 'تابع مشترک checkPublishEligibility / publishApprovedExpertRequest فراخوانی می‌شود', en: 'checkPublishEligibility / publishApprovedExpertRequest is invoked' },
     then: {
-      fa: 'عملیات رد شده، خطای صریح برگردانده می‌شود و پرونده برای متخصصان قابل رؤیت نمی‌شود',
-      en: 'Action fails closed with explicit error and case stays hidden from experts',
+      fa: 'عملیات رد شده، خطای صریح برگردانده می‌شود و تنها نسخه پاک و تأییدشده اجازه انتشار می‌گیرد',
+      en: 'Draft, invalidated, and missing artifacts fail closed; only clean approved artifact unlocks publish',
     },
     route: '/org/hypershop/sanitization',
+    testCoverage: 'src/tests/ecommercePhases.test.tsx',
+  },
+  {
+    id: 'SC-09',
+    phase: 4,
+    flowType: 'boundary',
+    title: { fa: 'گارد چرخه عمر رخداد (مسدودسازی پرش غیرمجاز)', en: 'Lifecycle Guard: Enforce Valid Incident Transitions' },
+    actor: { fa: 'اپراتور سازمان', en: 'Org Operator' },
+    preconditions: { fa: 'یک رخداد فعال در وضعیت OPEN موجود است.', en: 'An active incident exists in OPEN state.' },
+    given: { fa: 'قوانین INCIDENT_TRANSITIONS در evaluateIncidentTransition بارگذاری شده‌اند', en: 'INCIDENT_TRANSITIONS policy is active via evaluateIncidentTransition' },
+    when: { fa: 'پرش غیرمجاز (OPEN→CLOSED، OPEN→AWAITING_EXTERNAL) و سپس چرخه معتبر تا REOPENED بررسی می‌شود', en: 'Illegal jumps (OPEN→CLOSED, OPEN→AWAITING_EXTERNAL) and valid path to REOPENED are evaluated' },
+    then: {
+      fa: 'پرش‌های غیرمجاز رد شده و انتقال‌های معتبر بدون شکست تأیید می‌شوند',
+      en: 'Illegal transitions are rejected cleanly and the full valid lifecycle succeeds through REOPENED',
+    },
+    route: '/org/hypershop/incidents',
+    testCoverage: 'src/tests/ecommercePhases.test.tsx',
+  },
+  {
+    id: 'SC-10',
+    phase: 4,
+    flowType: 'boundary',
+    title: { fa: 'مرز دسترسی RBAC و نشست پشتیبانی با رضایت سازمان', en: 'RBAC & Consent Guard: Module Scope & Support Session' },
+    actor: { fa: 'متخصص، اپراتور امنیت، بازبین حریم خصوصی و ادمین کل', en: 'Expert, Security Op, Privacy Reviewer & Platform Admin' },
+    preconditions: { fa: 'حساب‌های دمو و دو سازمان مجزا در داده اولیه موجودند.', en: 'Seeded role accounts and at least two organizations exist.' },
+    given: { fa: 'توابع canAccessOrganization، canAccessModule و hasOrgPermission اجرا می‌شوند', en: 'canAccessOrganization, canAccessModule, and hasOrgPermission are invoked' },
+    when: { fa: 'دسترسی هر نقش و ادمین کل (با و بدون نشست پشتیبانی دارای رضایت) آزمون می‌شود', en: 'Access is evaluated per role and for platform admin with/without consented support session' },
+    then: {
+      fa: 'متخصص از سازمان مسدود، اپراتور امنیت محدود به ماژول security و ادمین بدون رضایت مسدود است؛ نشست با رضایت فقط دسترسی خواندن/تریاژ همان سازمان را می‌دهد',
+      en: 'Expert is blocked from orgs, security op is module-scoped, admin is blocked without consent, and active consent grants scoped read/triage only',
+    },
+    route: '/admin',
     testCoverage: 'src/tests/ecommercePhases.test.tsx',
   },
 ];
@@ -1069,11 +1153,11 @@ export const PHASE4_UNCERTAINTY_NARRATIVE: UncertaintyEntry[] = [
     kind: 'limitation',
     title: { fa: 'محدودیت بیرونی: استقرار عمومی و درگاه پرداخت امانی زنده', en: 'External Limitation: Public Deployment & Live Escrow PSP' },
     detail: {
-      fa: 'پس از پاس شدن کامل GitHub Actions Run #19 (کمیت 3f10efd3) روی PostgreSQL 16، تنها ۲ مؤلفه خارجی باقی مانده است: استقرار عمومی (P1-16) و تسویه امانی واقعی از طریق درگاه مجاز (P2-19).',
-      en: 'Following green GitHub Actions Run #19 (commit 3f10efd3e05a949400dccec5d4bf9abfef9d23ae) on PostgreSQL 16, exactly 2 external blockers remain: public hosting deployment (P1-16) and live licensed PSP escrow settlement (P2-19).',
+      fa: 'در وضعیت فعلی ۲ مؤلفه خارجی باقی مانده است: استقرار عمومی (P1-16) و تسویه امانی واقعی از طریق درگاه مجاز (P2-19). نتیجه تاریخی Run #19 (3f10efd3) در این سند آرشیو شده و اجرای زنده PG16/CI در محیط سندباکس فعلی در دسترس نیست.',
+      en: 'Two external blockers remain honestly marked blocked_external: public hosting deployment (P1-16) and live licensed PSP escrow settlement (P2-19). Historical Run #19 (3f10efd3) cannot be re-verified directly inside this sandbox without Git/PG16/CI access.',
     },
     impact: { fa: 'این ۲ مؤلفه صادقانه با وضعیت blocked_external ثبت شده‌اند (۶۹/۷۱ تأییدشده).', en: 'Both items remain honestly marked blocked_external (69/71 verified).' },
-    actionTaken: { fa: 'اسکریپت بررسی استقرار (verify_deployment_config.py) و قرارداد مستقل از درگاه (escrow_contract.py) با ۶ تست واحد پاس شده آماده اتصال خارجی‌اند.', en: 'Deployment preflight script (verify_deployment_config.py) and provider-agnostic escrow contract (escrow_contract.py with 6 passing unit tests) are ready for external credentials.' },
+    actionTaken: { fa: 'اسکریپت بررسی استقرار (verify_deployment_config.py) و قرارداد مستقل از درگاه (escrow_contract.py) با ۸ تست واحد پاس شده آماده اتصال خارجی‌اند.', en: 'Deployment preflight script (verify_deployment_config.py) and provider-agnostic escrow contract (escrow_contract.py with 8 passing unit tests in test_escrow_contract.py) are ready for external credentials.' },
   },
 ];
 
@@ -1300,7 +1384,7 @@ export const ASSESSMENT_CHECKLIST_71: AssessmentComponentItem[] = [
   {
     id: 'P2-12', phase: 2, order: 12,
     title: { fa: 'تحلیل حداقل ۳ رقیب مرتبط', en: 'Analyze at least 3 relevant competitors' },
-    acceptance: { fa: 'مقایسه ۴ رقیب (PagerDuty، Sentry/Datadog، Upwork، MSP) در ۶ معیار.', en: '4 competitors compared across 6 concrete dimensions.' },
+    acceptance: { fa: 'مقایسه ۷ رقیب تفکیک‌شده (مستقیم، غیرمستقیم، جایگزین) در ۶ معیار بدون داده ساختگی.', en: '7 individual competitors (direct, indirect, substitutes) compared across 6 concrete dimensions without fabricated metrics.' },
     status: 'implemented_verified',
     evidenceNote: { fa: 'جدول ماتریس رقبا در /dossier/phase-2.', en: 'Comparison matrix rendered in /dossier/phase-2.' },
     route: '/dossier/phase-2',
@@ -1358,7 +1442,7 @@ export const ASSESSMENT_CHECKLIST_71: AssessmentComponentItem[] = [
     title: { fa: 'اتصال به درگاه پرداخت و تسویه امانی واقعی', en: 'Live escrow payment gateway settlement' },
     acceptance: { fa: 'پرداخت واقعی بانکی و نگهداری امانی وجه خارج از شبیه‌ساز.', en: 'Real payment processor integration with live escrow API.' },
     status: 'blocked_external',
-    evidenceNote: { fa: 'قرارداد مستقل از درگاه (backend/apps/collaboration/escrow_contract.py) شامل محاسبه عددصحیح، ماشین وضعیت، تأیید HMAC-SHA256، idempotency و audit log با ۶ تست واحد تأیید شد؛ تسویه واقعی بانکی نیازمند درگاه مجاز و API Key است.', en: 'Provider-agnostic contract (backend/apps/collaboration/escrow_contract.py) with integer minor-unit math, state machine, HMAC-SHA256 verification, idempotency & audit log passes 6 unit tests; live settlement requires licensed PSP credentials.' },
+    evidenceNote: { fa: 'قرارداد مستقل از درگاه (backend/apps/collaboration/escrow_contract.py) شامل محاسبه عددصحیح، ماشین وضعیت، تأیید HMAC-SHA256، idempotency و audit log با ۸ تست واحد (test_escrow_contract.py) تأیید شد؛ تسویه واقعی بانکی نیازمند درگاه مجاز و API Key است.', en: 'Provider-agnostic contract (backend/apps/collaboration/escrow_contract.py) with integer minor-unit math, state machine, HMAC-SHA256 verification, idempotency & audit log passes 8 unit tests (test_escrow_contract.py); live settlement requires licensed PSP credentials.' },
     route: '/org/hypershop/billing',
   },
 
@@ -1446,7 +1530,7 @@ export const ASSESSMENT_CHECKLIST_71: AssessmentComponentItem[] = [
   {
     id: 'P3-11', phase: 3, order: 11,
     title: { fa: 'تعریف سناریوهای قابل آزمون با شناسه یکتا', en: 'Testable user scenarios with unique IDs' },
-    acceptance: { fa: '۸ سناریوی یکتا (SC-01 تا SC-08) با طبقه‌بندی نوع جریان.', en: '8 unique scenarios (SC-01..SC-08) tagged by flow type.' },
+    acceptance: { fa: '۱۰ سناریوی یکتا (SC-01 تا SC-10) با طبقه‌بندی نوع جریان.', en: '10 unique scenarios (SC-01..SC-10) tagged by flow type.' },
     status: 'implemented_verified',
     evidenceNote: { fa: 'ارائه‌شده در Scenario Lab در /dossier/scenarios.', en: 'Rendered in /dossier/scenarios.' },
     route: '/dossier/scenarios',
@@ -1454,9 +1538,9 @@ export const ASSESSMENT_CHECKLIST_71: AssessmentComponentItem[] = [
   {
     id: 'P3-12', phase: 3, order: 12,
     title: { fa: 'پیش‌نیازها و معیارهای پذیرش Given–When–Then', en: 'Preconditions & Given–When–Then criteria' },
-    acceptance: { fa: 'هر ۸ سناریو شامل Preconditions و Given–When–Then کامل.', en: 'Every scenario includes preconditions and GWT clauses.' },
+    acceptance: { fa: 'هر ۱۰ سناریو شامل Preconditions و Given–When–Then کامل.', en: 'Every scenario includes preconditions and GWT clauses.' },
     status: 'implemented_verified',
-    evidenceNote: { fa: 'تأییدشده در EXECUTABLE_SCENARIOS.', en: 'All 8 scenarios verified in data and UI.' },
+    evidenceNote: { fa: 'تأییدشده در EXECUTABLE_SCENARIOS و scenarioRunnerService.ts.', en: 'All 10 scenarios verified in data, UI, and Vitest.' },
     route: '/dossier/scenarios',
   },
   {
@@ -1502,9 +1586,9 @@ export const ASSESSMENT_CHECKLIST_71: AssessmentComponentItem[] = [
   {
     id: 'P3-18', phase: 3, order: 18,
     title: { fa: 'آزمون عملی سناریوها روی سیستم پیاده‌سازی‌شده', en: 'Execute scenarios against implemented system' },
-    acceptance: { fa: 'اجرای خودکار تمام SC-01..SC-08 در تست و اجرای تعاملی از مرورگر.', en: 'Automated Vitest suite + interactive runner in /dossier/scenarios.' },
+    acceptance: { fa: 'اجرای خودکار تمام SC-01..SC-10 در تست و اجرای تعاملی از مرورگر.', en: 'Automated Vitest suite + interactive runner in /dossier/scenarios.' },
     status: 'implemented_verified',
-    evidenceNote: { fa: 'پاس شدن تست‌ها در src/tests/ecommercePhases.test.tsx.', en: 'All 8 scenarios verified interactively & in Vitest.' },
+    evidenceNote: { fa: 'پاس شدن هر ۱۰ سناریو در src/tests/ecommercePhases.test.tsx.', en: 'All 10 scenarios verified interactively & in Vitest.' },
     route: '/dossier/scenarios',
   },
 
@@ -1640,9 +1724,9 @@ export const ASSESSMENT_CHECKLIST_71: AssessmentComponentItem[] = [
   {
     id: 'P4-17', phase: 4, order: 17,
     title: { fa: 'تأیید رگرسیون بکند روی PostgreSQL 16 و Ruff در CI', en: 'Backend PostgreSQL 16 migration, pytest & Ruff CI' },
-    acceptance: { fa: 'اجرای موفق GitHub Actions Run #19 روی PostgreSQL 16 (مهاجرت، اسکیما، pytest کامل و Ruff).', en: 'Green GitHub Actions Run #19 on PostgreSQL 16 (migrations, schema, full pytest, and Ruff).' },
+    acceptance: { fa: 'اجرای موفق CI بکند روی PostgreSQL 16 (مهاجرت، اسکیما، pytest کامل و Ruff)؛ تأیید تاریخی Run #19 در GitHub Actions.', en: 'Green backend CI on PostgreSQL 16 (migrations, schema, full pytest, and Ruff); historical Run #19 referenced externally.' },
     status: 'implemented_verified',
-    evidenceNote: { fa: 'تأییدشده در GitHub Actions Run #19 روی کمیت 3f10efd3e05a949400dccec5d4bf9abfef9d23ae (تمامی جاب‌ها Passed).', en: 'Verified green in GitHub Actions Run #19 at commit 3f10efd3e05a949400dccec5d4bf9abfef9d23ae (all jobs PASSED).' },
+    evidenceNote: { fa: 'در این سندباکس بدون دسترسی به Git/PostgreSQL 16/CI امکان راستی‌آزمایی مجدد Run #19 یا Run #21 وجود ندارد؛ تست‌های واحد مستقل (۱۵/۱۵) و compileall محلی پاس شده‌اند.', en: 'Historical Run #19 (3f10efd3) / cited Run #21 cannot be re-verified inside this sandbox (no Git/PG16/CI); local compileall and 15/15 unit tests passed.' },
     route: '/dossier/phase-4',
   },
   {

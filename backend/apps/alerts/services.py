@@ -47,7 +47,13 @@ from apps.alerts.advanced_services import (
 from apps.alerts.advanced_services import list_alert_evaluations as list_alert_evaluations
 from apps.alerts.advanced_services import list_suppression_rules as list_suppression_rules
 from apps.alerts.advanced_services import revoke_suppression_rule as revoke_suppression_rule
-from apps.alerts.models import Alert, AlertRule, AlertRuleEvaluation
+from apps.alerts.intelligence import record_alert_transition
+from apps.alerts.models import (
+    Alert,
+    AlertRule,
+    AlertRuleEvaluation,
+    AlertStateTransition,
+)
 from apps.incidents.services import correlate_alert_to_incident
 from apps.monitoring.models import normalize_canonical_module_code
 from apps.monitoring.services import require_effective_service_module
@@ -3113,6 +3119,28 @@ def _transition_alert_status(
                     "actor_membership_id": str(actor_membership.id),
                 },
             )
+            _action_map = {
+                "alert.acknowledged": AlertStateTransition.Action.ACKNOWLEDGED,
+                "alert.resolved": AlertStateTransition.Action.RESOLVED,
+                "alert.reopened": AlertStateTransition.Action.REOPENED,
+                "alert.unsnoozed": AlertStateTransition.Action.UNSNOOZED,
+            }
+            record_alert_transition(
+                organization=organization,
+                alert=alert,
+                action=_action_map.get(audit_action, AlertStateTransition.Action.REOPENED),
+                from_status=previous_status,
+                to_status=target_status,
+                actor=actor,
+                actor_membership=actor_membership,
+                metadata={
+                    "audit_action": audit_action,
+                    "note": "Alert resolution never auto-resolves linked incidents."
+                    if target_status == Alert.Status.RESOLVED
+                    else "",
+                },
+                occurred_at=now,
+            )
             prefetch_related_objects(
                 [alert],
                 "incident_links__incident__service",
@@ -3303,6 +3331,18 @@ def snooze_alert(
                     "actor_membership_id": str(actor_membership.id),
                 },
             )
+            record_alert_transition(
+                organization=organization,
+                alert=alert,
+                action=AlertStateTransition.Action.SNOOZED,
+                from_status=previous_status,
+                to_status=Alert.Status.SNOOZED,
+                actor=actor,
+                actor_membership=actor_membership,
+                reason=alert.snooze_reason,
+                metadata={"snoozed_until": target_until.isoformat()},
+                occurred_at=now,
+            )
             prefetch_related_objects(
                 [alert],
                 "incident_links__incident__service",
@@ -3452,6 +3492,19 @@ def assign_alert(
                     "actor_membership_id": str(actor_membership.id),
                 },
             )
+            record_alert_transition(
+                organization=organization,
+                alert=alert,
+                action=AlertStateTransition.Action.ASSIGNED,
+                from_status=alert.status,
+                to_status=alert.status,
+                actor=actor,
+                actor_membership=actor_membership,
+                metadata={
+                    "assigned_team_id": str(alert.assigned_team_id) if alert.assigned_team_id else None,
+                    "assigned_membership_id": str(alert.assigned_membership_id) if alert.assigned_membership_id else None,
+                },
+            )
             prefetch_related_objects(
                 [alert],
                 "incident_links__incident__service",
@@ -3582,6 +3635,21 @@ def escalate_alert(
                     "assigned_team_id": str(alert.assigned_team_id) if alert.assigned_team_id else None,
                     "actor_membership_id": str(actor_membership.id),
                 },
+            )
+            record_alert_transition(
+                organization=organization,
+                alert=alert,
+                action=AlertStateTransition.Action.ESCALATED,
+                from_status=alert.status,
+                to_status=alert.status,
+                actor=actor,
+                actor_membership=actor_membership,
+                reason=(reason or "").strip()[:300],
+                metadata={
+                    "previous_level": previous_level,
+                    "new_level": alert.escalation_level,
+                },
+                occurred_at=now,
             )
             prefetch_related_objects(
                 [alert],

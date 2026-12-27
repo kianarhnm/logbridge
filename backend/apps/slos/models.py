@@ -39,6 +39,7 @@ class ServiceLevelObjective(UUIDTimestampedModel):
 
     class Status(models.TextChoices):
         ACTIVE = "active", "Active"
+        PAUSED = "paused", "Paused"
         ARCHIVED = "archived", "Archived"
 
     organization = models.ForeignKey(
@@ -88,6 +89,24 @@ class ServiceLevelObjective(UUIDTimestampedModel):
         related_name="slo",
     )
     last_evaluated_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    effective_start_at = models.DateTimeField(null=True, blank=True)
+    effective_end_at = models.DateTimeField(null=True, blank=True)
+    current_version = models.PositiveIntegerField(default=1)
+    paused_at = models.DateTimeField(null=True, blank=True)
+    paused_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="paused_slos",
+    )
+    paused_by_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="paused_slos",
+    )
 
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -139,7 +158,7 @@ class ServiceLevelObjective(UUIDTimestampedModel):
         constraints = [
             models.UniqueConstraint(
                 fields=["organization", "service", "name"],
-                condition=Q(status="active"),
+                condition=Q(status__in=["active", "paused"]),
                 name="uniq_active_slo_org_svc_name",
             ),
             models.CheckConstraint(
@@ -147,7 +166,7 @@ class ServiceLevelObjective(UUIDTimestampedModel):
                 name="chk_slo_valid_sli_type",
             ),
             models.CheckConstraint(
-                condition=Q(status__in=["active", "archived"]),
+                condition=Q(status__in=["active", "paused", "archived"]),
                 name="chk_slo_valid_status",
             ),
             models.CheckConstraint(
@@ -161,6 +180,10 @@ class ServiceLevelObjective(UUIDTimestampedModel):
             models.CheckConstraint(
                 condition=Q(monitoring_module__in=CanonicalModule.values),
                 name="chk_slo_canonical_mod",
+            ),
+            models.CheckConstraint(
+                condition=Q(current_version__gte=1),
+                name="chk_slo_current_version_pos",
             ),
         ]
         indexes = [
@@ -177,6 +200,10 @@ class ServiceLevelObjective(UUIDTimestampedModel):
     @property
     def is_archived(self) -> bool:
         return self.status == self.Status.ARCHIVED
+
+    @property
+    def is_paused(self) -> bool:
+        return self.status == self.Status.PAUSED
 
     @property
     def allowed_error_budget_pct(self) -> float:
@@ -257,13 +284,35 @@ class ServiceLevelObjective(UUIDTimestampedModel):
             user_id=self.archived_by_id,
             field_name="archived_by_membership",
         )
+        self._validate_membership_field(
+            membership=self.paused_by_membership,
+            user_id=self.paused_by_id,
+            field_name="paused_by_membership",
+        )
+
+        if self.effective_start_at is not None and self.effective_end_at is not None:
+            if self.effective_end_at <= self.effective_start_at:
+                raise ValidationError(
+                    {"effective_end_at": "effective_end_at must be later than effective_start_at."}
+                )
+
+        if self.current_version is None or self.current_version < 1:
+            raise ValidationError({"current_version": "current_version must be >= 1."})
+
+        if self.status == self.Status.PAUSED:
+            if self.paused_at is None:
+                self.paused_at = timezone.now()
+        elif self.status == self.Status.ACTIVE and self.paused_at is not None:
+            raise ValidationError(
+                {"paused_at": "Active SLOs cannot have paused_at set."}
+            )
 
         if self.status == self.Status.ARCHIVED:
             if self.archived_at is None:
                 self.archived_at = timezone.now()
         elif self.archived_at is not None:
             raise ValidationError(
-                {"archived_at": "Active SLOs cannot have archived_at set."}
+                {"archived_at": "Non-archived SLOs cannot have archived_at set."}
             )
 
     def save(self, *args: Any, **kwargs: Any) -> None:
@@ -439,3 +488,447 @@ class SLOEvaluationSnapshot(UUIDTimestampedModel):
 
     def __str__(self) -> str:
         return f"slo_eval({self.slo_id}, {self.data_status}) @ {self.evaluated_at.isoformat()}"
+
+
+class SLOPolicyRevision(UUIDTimestampedModel):
+    """Immutable historical record of an SLO's definition for a policy period."""
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="slo_policy_revisions",
+    )
+    slo = models.ForeignKey(
+        ServiceLevelObjective,
+        on_delete=models.PROTECT,
+        related_name="revisions",
+    )
+    version = models.PositiveIntegerField()
+    sli_type = models.CharField(max_length=24, choices=ServiceLevelObjective.SLIType.choices)
+    target_pct = models.FloatField()
+    window_days = models.PositiveIntegerField()
+    evaluation_config = models.JSONField(default=dict, blank=True)
+    status = models.CharField(max_length=16, choices=ServiceLevelObjective.Status.choices)
+    effective_from = models.DateTimeField(default=timezone.now, db_index=True)
+    effective_until = models.DateTimeField(null=True, blank=True, db_index=True)
+    change_reason = models.CharField(max_length=500, blank=True, default="")
+    changed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="slo_policy_revisions",
+    )
+    changed_by_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="slo_policy_revisions",
+    )
+
+    class Meta:
+        db_table = "slos_policy_revision"
+        ordering = ["-version", "-effective_from"]
+        verbose_name = "SLO Policy Revision"
+        verbose_name_plural = "SLO Policy Revisions"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["slo", "version"],
+                name="uniq_slo_policy_revision_version",
+            ),
+            models.CheckConstraint(
+                condition=Q(version__gte=1),
+                name="chk_slo_rev_version_pos",
+            ),
+            models.CheckConstraint(
+                condition=Q(target_pct__gt=0.0) & Q(target_pct__lt=100.0),
+                name="chk_slo_rev_target_bounds",
+            ),
+            models.CheckConstraint(
+                condition=Q(window_days__in=[7, 30, 90]),
+                name="chk_slo_rev_window_days",
+            ),
+            models.CheckConstraint(
+                condition=Q(status__in=["active", "paused", "archived"]),
+                name="chk_slo_rev_valid_status",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["organization", "slo", "-version"],
+                name="idx_slo_rev_org_slo_ver",
+            ),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        if self.slo_id is not None and self.organization_id is not None:
+            if self.slo.organization_id != self.organization_id:
+                raise ValidationError(
+                    {"slo": "Revision SLO must belong to the same organization."}
+                )
+        if self.effective_until is not None and self.effective_from is not None:
+            if self.effective_until < self.effective_from:
+                raise ValidationError(
+                    {"effective_until": "effective_until cannot precede effective_from."}
+                )
+        if self.changed_by_membership_id is not None and self.organization_id is not None:
+            if self.changed_by_membership.organization_id != self.organization_id:
+                raise ValidationError(
+                    {"changed_by_membership": "Membership must belong to the same organization."}
+                )
+            if self.changed_by_id is not None and self.changed_by_membership.user_id != self.changed_by_id:
+                raise ValidationError(
+                    {"changed_by_membership": "Membership must belong to changed_by user."}
+                )
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
+        raise ValidationError("SLO policy revisions are immutable and cannot be deleted.")
+
+    def __str__(self) -> str:
+        return f"slo_rev({self.slo_id}, v{self.version})"
+
+
+class ReliabilityPolicy(UUIDTimestampedModel):
+    """Organization- or service-scoped advisory reliability governance policy.
+
+    Policies produce explainable warnings and auditable human review items only.
+    They never automatically block deployments, restart services, or mutate incidents.
+    """
+
+    class Severity(models.TextChoices):
+        INFO = "info", "Info"
+        WARNING = "warning", "Warning"
+        ERROR = "error", "Error"
+        CRITICAL = "critical", "Critical"
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="reliability_policies",
+    )
+    service = models.ForeignKey(
+        "services.Service",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="reliability_policies",
+    )
+    environment = models.ForeignKey(
+        "services.Environment",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="reliability_policies",
+    )
+    name = models.CharField(max_length=160)
+    description = models.TextField(blank=True, default="")
+    is_enabled = models.BooleanField(default=True, db_index=True)
+
+    warning_budget_consumed_pct = models.FloatField(default=75.0)
+    elevated_burn_rate_threshold = models.FloatField(default=1.5)
+    rapid_burn_rate_threshold = models.FloatField(default=4.0)
+    critical_burn_rate_threshold = models.FloatField(default=6.0)
+    min_window_coverage_pct = models.FloatField(default=90.0)
+
+    warning_severity = models.CharField(
+        max_length=16,
+        choices=Severity.choices,
+        default=Severity.WARNING,
+    )
+    critical_severity = models.CharField(
+        max_length=16,
+        choices=Severity.choices,
+        default=Severity.CRITICAL,
+    )
+    trigger_actions_guidance = models.JSONField(default=dict, blank=True)
+
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="created_reliability_policies",
+    )
+    created_by_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="created_reliability_policies",
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="updated_reliability_policies",
+    )
+    updated_by_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="updated_reliability_policies",
+    )
+    archived_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "slos_reliability_policy"
+        ordering = ["name", "-created_at"]
+        verbose_name = "Reliability Policy"
+        verbose_name_plural = "Reliability Policies"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["organization", "name"],
+                condition=Q(archived_at__isnull=True),
+                name="uniq_active_rel_policy_org_name",
+            ),
+            models.CheckConstraint(
+                condition=Q(warning_budget_consumed_pct__gt=0.0) & Q(warning_budget_consumed_pct__lt=100.0),
+                name="chk_rel_pol_warn_budget_bounds",
+            ),
+            models.CheckConstraint(
+                condition=Q(elevated_burn_rate_threshold__gt=0.0),
+                name="chk_rel_pol_elev_burn_pos",
+            ),
+            models.CheckConstraint(
+                condition=Q(rapid_burn_rate_threshold__gt=0.0),
+                name="chk_rel_pol_rapid_burn_pos",
+            ),
+            models.CheckConstraint(
+                condition=Q(critical_burn_rate_threshold__gt=0.0),
+                name="chk_rel_pol_crit_burn_pos",
+            ),
+            models.CheckConstraint(
+                condition=Q(min_window_coverage_pct__gt=0.0) & Q(min_window_coverage_pct__lte=100.0),
+                name="chk_rel_pol_min_cov_bounds",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["organization", "service", "is_enabled"],
+                name="idx_rel_pol_org_svc_en",
+            ),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        self.name = (self.name or "").strip()
+        if not self.name:
+            raise ValidationError({"name": "Reliability policy name cannot be blank."})
+        if self.service_id is not None and self.organization_id is not None:
+            if self.service.organization_id != self.organization_id:
+                raise ValidationError({"service": "Policy service must belong to the same organization."})
+        if self.environment_id is not None:
+            if self.service_id is None:
+                raise ValidationError({"environment": "Environment scope requires a service."})
+            if self.environment.service_id != self.service_id:
+                raise ValidationError({"environment": "Policy environment must belong to the target service."})
+
+        if not (0.0 < float(self.warning_budget_consumed_pct) < 100.0):
+            raise ValidationError(
+                {"warning_budget_consumed_pct": "Must be strictly between 0 and 100."}
+            )
+        if not (0.0 < float(self.min_window_coverage_pct) <= 100.0):
+            raise ValidationError(
+                {"min_window_coverage_pct": "Must be greater than 0 and at most 100."}
+            )
+        elevated = float(self.elevated_burn_rate_threshold)
+        rapid = float(self.rapid_burn_rate_threshold)
+        critical = float(self.critical_burn_rate_threshold)
+        if elevated <= 0.0 or rapid < elevated or critical < rapid:
+            raise ValidationError(
+                {
+                    "burn_rate_thresholds": (
+                        "Burn-rate thresholds must satisfy 0 < elevated <= rapid <= critical."
+                    )
+                }
+            )
+        if self.warning_severity not in self.Severity.values:
+            raise ValidationError({"warning_severity": "Invalid warning_severity."})
+        if self.critical_severity not in self.Severity.values:
+            raise ValidationError({"critical_severity": "Invalid critical_severity."})
+        if not isinstance(self.trigger_actions_guidance, dict):
+            raise ValidationError(
+                {"trigger_actions_guidance": "trigger_actions_guidance must be a JSON object."}
+            )
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
+        raise ValidationError("Reliability policies cannot be hard-deleted; disable or archive them.")
+
+    def __str__(self) -> str:
+        return f"reliability_policy({self.organization.slug}:{self.name})"
+
+
+class ReliabilityPolicyReviewItem(UUIDTimestampedModel):
+    """Explicit, auditable human review item generated from a ReliabilityPolicy evaluation."""
+
+    class ConditionCode(models.TextChoices):
+        BUDGET_WARNING = "budget_warning", "Error Budget Warning"
+        CRITICAL_BURN_RATE = "critical_burn_rate", "Critical Burn Rate"
+        SLO_BREACH = "slo_breach", "SLO Breach"
+        BUDGET_EXHAUSTED = "budget_exhausted", "Error Budget Exhausted"
+        INSUFFICIENT_DATA = "insufficient_data", "Insufficient Data"
+
+    class Status(models.TextChoices):
+        OPEN = "open", "Open"
+        ACKNOWLEDGED = "acknowledged", "Acknowledged"
+        DISMISSED = "dismissed", "Dismissed"
+        RESOLVED = "resolved", "Resolved"
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="reliability_policy_review_items",
+    )
+    policy = models.ForeignKey(
+        ReliabilityPolicy,
+        on_delete=models.PROTECT,
+        related_name="review_items",
+    )
+    slo = models.ForeignKey(
+        ServiceLevelObjective,
+        on_delete=models.PROTECT,
+        related_name="policy_review_items",
+    )
+    service = models.ForeignKey(
+        "services.Service",
+        on_delete=models.PROTECT,
+        related_name="policy_review_items",
+    )
+    environment = models.ForeignKey(
+        "services.Environment",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="policy_review_items",
+    )
+    evaluation_snapshot = models.ForeignKey(
+        SLOEvaluationSnapshot,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="policy_review_items",
+    )
+    condition_code = models.CharField(
+        max_length=32,
+        choices=ConditionCode.choices,
+        db_index=True,
+    )
+    severity = models.CharField(
+        max_length=16,
+        choices=ReliabilityPolicy.Severity.choices,
+        default=ReliabilityPolicy.Severity.WARNING,
+        db_index=True,
+    )
+    title = models.CharField(max_length=240)
+    explanation = models.TextField()
+    recommended_action = models.TextField(blank=True, default="")
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.OPEN,
+        db_index=True,
+    )
+    is_system_recommendation = models.BooleanField(default=True)
+    metadata = models.JSONField(default=dict, blank=True)
+
+    acknowledged_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="acknowledged_policy_review_items",
+    )
+    acknowledged_by_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="acknowledged_policy_review_items",
+    )
+    acknowledged_at = models.DateTimeField(null=True, blank=True)
+    resolved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="resolved_policy_review_items",
+    )
+    resolved_by_membership = models.ForeignKey(
+        "organizations.OrganizationMembership",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="resolved_policy_review_items",
+    )
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    operator_note = models.TextField(blank=True, default="")
+
+    class Meta:
+        db_table = "slos_reliability_policy_review_item"
+        ordering = ["-created_at"]
+        verbose_name = "Reliability Policy Review Item"
+        verbose_name_plural = "Reliability Policy Review Items"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(
+                    condition_code__in=[
+                        "budget_warning",
+                        "critical_burn_rate",
+                        "slo_breach",
+                        "budget_exhausted",
+                        "insufficient_data",
+                    ]
+                ),
+                name="chk_rel_rev_condition_code",
+            ),
+            models.CheckConstraint(
+                condition=Q(status__in=["open", "acknowledged", "dismissed", "resolved"]),
+                name="chk_rel_rev_valid_status",
+            ),
+            models.CheckConstraint(
+                condition=Q(severity__in=["info", "warning", "error", "critical"]),
+                name="chk_rel_rev_valid_severity",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["organization", "status", "-created_at"],
+                name="idx_rel_rev_org_status_ts",
+            ),
+            models.Index(
+                fields=["organization", "slo", "policy", "condition_code"],
+                name="idx_rel_rev_lookup",
+            ),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        if self.organization_id is not None:
+            if self.policy_id is not None and self.policy.organization_id != self.organization_id:
+                raise ValidationError({"policy": "Policy must belong to the same organization."})
+            if self.slo_id is not None and self.slo.organization_id != self.organization_id:
+                raise ValidationError({"slo": "SLO must belong to the same organization."})
+            if self.service_id is not None and self.service.organization_id != self.organization_id:
+                raise ValidationError({"service": "Service must belong to the same organization."})
+            if self.environment_id is not None and self.environment.service.organization_id != self.organization_id:
+                raise ValidationError({"environment": "Environment must belong to the same organization."})
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
+        raise ValidationError("Policy review items cannot be hard-deleted.")
+
+    def __str__(self) -> str:
+        return f"policy_review({self.condition_code}, {self.status}) @ {self.slo_id}"

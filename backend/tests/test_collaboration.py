@@ -43,6 +43,7 @@ from apps.collaboration.models import (
 from apps.collaboration.sanitization import (
     find_unsafe_patterns,
     redact_sensitive_text,
+    sanitize_structured_value,
     validate_sanitized_payload_safe,
 )
 from apps.collaboration.services import (
@@ -1119,6 +1120,40 @@ def test_evidence_sharing_validation_sanitization_and_access_controls() -> None:
             {"message": "password=[REDACTED]real_secret"},
             path="shared_payload",
         )
+
+    # Hyphenated secret headers, cookies, session IDs, and connection strings
+    for sensitive_sample, leaked_fragment in (
+        ("X-API-Key: supersecret_header_value_1", "supersecret_header_value_1"),
+        ("api-key=hyphenated_key_2", "hyphenated_key_2"),
+        ("client-secret: cs_secret_3", "cs_secret_3"),
+        ("Set-Cookie: sessionid=raw_cookie_4; HttpOnly", "raw_cookie_4"),
+        ("auth_token=tok_val_5", "tok_val_5"),
+        ("id_token=jwt_id_6", "jwt_id_6"),
+        ("session_id=sid_7", "sid_7"),
+        ("access_key=ak_val_8", "ak_val_8"),
+        ("connection_string=postgres://app:dbpass9@db.example/logbridge", "dbpass9"),
+    ):
+        redacted, _ = redact_sensitive_text(sensitive_sample)
+        assert leaked_fragment not in redacted
+        assert find_unsafe_patterns(redacted) == []
+        # Redaction must be idempotent
+        redacted_again, rules_again = redact_sensitive_text(redacted)
+        assert redacted_again == redacted
+        assert rules_again == []
+
+    # Non-sensitive observability diagnostic messages remain intact
+    benign_msg = "Service slug does not match expected 'order-api' (HTTP 500 timeout)"
+    assert redact_sensitive_text(benign_msg) == (benign_msg, [])
+
+    stripped = sanitize_structured_value(
+        {
+            "ok": "kept",
+            "X-API-Key": "leak1",
+            "Set-Cookie": "leak2",
+            "nested": [{"auth-token": "leak3", "client-secret": "leak4", "status": 500}],
+        }
+    )
+    assert stripped == {"ok": "kept", "nested": [{"status": 500}]}
 
     # 5. Unauthorized org access (403 for missing evidence permissions & missing restricted env access)
     limited_member_user = _create_verified_user(email="evcov.viewer@northstar.dev")

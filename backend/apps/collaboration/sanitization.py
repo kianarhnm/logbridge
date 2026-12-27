@@ -23,10 +23,14 @@ FORBIDDEN_EVIDENCE_KEY_MARKERS: tuple[str, ...] = (
     "secret",
     "token",
     "api_key",
+    "api-key",
     "apikey",
+    "auth-token",
+    "client-secret",
     "credential",
     "authorization",
     "cookie",
+    "set-cookie",
     "private_key",
     "access_key",
     "session_id",
@@ -70,7 +74,7 @@ _REDACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "secret_assignment",
         re.compile(
-            r"(?i)\b(password|passwd|secret|client_secret|api_key|apikey|token|access_token|refresh_token|authorization|private_key)\b"
+            r"(?i)\b(password|passwd|secret|client_secret|client-secret|api_key|api-key|x-api-key|apikey|token|access_token|refresh_token|auth_token|auth-token|id_token|access_key|session_id|authorization|set-cookie|cookie|private_key|connection_string|dsn)\b"
             r"(\s*[:=]\s*)"
             r"(?!(?:\[REDACTED(?:_[A-Z0-9_]+)?\]|Bearer\s+\[REDACTED_TOKEN\])(?=$|[\s,;'\")\}\]]))"
             r"([^\s,;'\"]+)"

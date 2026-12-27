@@ -149,6 +149,8 @@ export const OrganizationLayout: React.FC = () => {
       id: 'org_mgmt',
       title: t('مدیریت سازمان', 'Organization Management'),
       items: [
+        { to: `${base}/action-items`, icon: CheckCircle2, label: t('اقدامات اصلاحی', 'Action Items') },
+        { to: `${base}/reliability`, icon: BarChart3, label: t('هوش قابلیت اطمینان', 'Reliability Intelligence') },
         { to: `${base}/services`, icon: Building2, label: t('سرویس‌ها و محیط‌ها', 'Services & Environments'), secondaryTag: demoOnlyTag },
         { to: `${base}/dependencies`, icon: GitBranch, label: t('وابستگی سرویس‌ها و اثرگذاری', 'Service Dependencies') },
         { to: `${base}/changes`, icon: GitCommitHorizontal, label: t('تحلیل اثر تغییرات', 'Change Impact Analysis') },

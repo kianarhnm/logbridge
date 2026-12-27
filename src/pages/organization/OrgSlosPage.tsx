@@ -7,6 +7,7 @@ import React, { useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { DataModeToggle } from '../../components/common/LiveBackendControls';
 import { LiveOrgSlosPanel } from '../../components/slos/LiveOrgSlosPanel';
+import { SloGovernanceDashboard } from '../../components/slos/SloGovernanceDashboard';
 import { DemoNotice } from '../../components/ui/DemoNotice';
 import { PageHeader } from '../../components/ui/PageHeader';
 import { useAuthSession } from '../../context/AuthSessionContext';
@@ -65,6 +66,7 @@ export const OrgSlosPage: React.FC = () => {
   const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
     !matchesKnownDemoOrg || !isDemoOrg || apiBearerToken.trim() ? 'api' : 'demo'
   );
+  const [activeTab, setActiveTab] = useState<'slos' | 'governance'>('slos');
   const [demoSlos, setDemoSlos] = useState<DemoSloItem[]>(DEMO_SLOS);
 
   return (
@@ -80,11 +82,42 @@ export const OrgSlosPage: React.FC = () => {
 
       <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
 
+      {dataSourceMode === 'api' && (
+        <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] pb-2">
+          <button
+            type="button"
+            onClick={() => setActiveTab('slos')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+              activeTab === 'slos'
+                ? 'bg-emerald-600 text-white'
+                : 'bg-[var(--bg-card)] border border-[var(--border-subtle)]'
+            }`}
+          >
+            {t('SLOها و ارزیابی‌ها', 'SLOs & Evaluations')}
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('governance')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+              activeTab === 'governance'
+                ? 'bg-emerald-600 text-white'
+                : 'bg-[var(--bg-card)] border border-[var(--border-subtle)]'
+            }`}
+          >
+            {t('حاکمیت، بودجه خطا و سیاست‌ها', 'Governance & Policies')}
+          </button>
+        </div>
+      )}
+
       {dataSourceMode === 'api' ? (
-        <LiveOrgSlosPanel
-          orgSlug={orgSlug || org.slug}
-          onSwitchToDemo={() => setDataSourceMode('demo')}
-        />
+        activeTab === 'governance' ? (
+          <SloGovernanceDashboard orgSlug={orgSlug || org.slug} />
+        ) : (
+          <LiveOrgSlosPanel
+            orgSlug={orgSlug || org.slug}
+            onSwitchToDemo={() => setDataSourceMode('demo')}
+          />
+        )
       ) : (
         <div className="space-y-4">
           <DemoNotice

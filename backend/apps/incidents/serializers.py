@@ -6,7 +6,9 @@ from rest_framework import serializers
 
 from apps.incidents.models import (
     Incident,
+    IncidentActionItem,
     IncidentAffectedService,
+    IncidentEvidenceItem,
     IncidentTimelineEvent,
     PostIncidentReview,
 )
@@ -402,6 +404,7 @@ class IncidentTimelineEventSerializer(serializers.ModelSerializer):
         read_only=True,
         allow_null=True,
     )
+    actor_kind = serializers.SerializerMethodField()
 
     class Meta:
         model = IncidentTimelineEvent
@@ -411,6 +414,7 @@ class IncidentTimelineEventSerializer(serializers.ModelSerializer):
             "incident",
             "actor",
             "actor_email",
+            "actor_kind",
             "actor_membership",
             "event_type",
             "summary",
@@ -419,6 +423,28 @@ class IncidentTimelineEventSerializer(serializers.ModelSerializer):
             "created_at",
         ]
         read_only_fields = fields
+
+    def get_actor_kind(self, obj: IncidentTimelineEvent) -> str:
+        if obj.actor_id is not None:
+            return "user"
+        meta = obj.metadata if isinstance(obj.metadata, dict) else {}
+        if str(meta.get("actor_kind") or "").strip().lower() == "external":
+            return "external"
+        return "system"
+
+
+class IncidentEvidenceAttachSerializer(serializers.Serializer):
+    """Validated payload for attaching an existing record as confirmed Incident evidence."""
+
+    source_type = serializers.ChoiceField(choices=IncidentEvidenceItem.SourceType.choices)
+    source_identifier = serializers.CharField(min_length=1, max_length=128)
+    evidence_note = serializers.CharField(max_length=500, required=False, allow_blank=True, default="")
+
+
+class IncidentEvidenceRemoveSerializer(serializers.Serializer):
+    """Validated optional reason payload for soft-removing confirmed Incident evidence."""
+
+    reason = serializers.CharField(max_length=300, required=False, allow_blank=True, default="")
 
 
 class IncidentCorrelationReevaluateSerializer(serializers.Serializer):
@@ -455,3 +481,106 @@ class IncidentCorrelationDecisionSerializer(serializers.Serializer):
     correlation_link_id = serializers.UUIDField(required=False, allow_null=True, default=None)
     related_incident_id = serializers.UUIDField(required=False, allow_null=True, default=None)
     reason = serializers.CharField(max_length=500, required=False, allow_blank=True, default="")
+
+
+class IncidentActionItemCreateSerializer(serializers.Serializer):
+    """Validated payload for creating a structured corrective action item."""
+
+    title = serializers.CharField(min_length=1, max_length=240)
+    description = serializers.CharField(max_length=4000, required=False, allow_blank=True, default="")
+    priority = serializers.ChoiceField(
+        choices=IncidentActionItem.Priority.choices,
+        required=False,
+        default=IncidentActionItem.Priority.MEDIUM,
+    )
+    category = serializers.ChoiceField(
+        choices=IncidentActionItem.Category.choices,
+        required=False,
+        default=IncidentActionItem.Category.RELIABILITY,
+    )
+    assignee_membership_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    due_at = serializers.DateTimeField(required=False, allow_null=True, default=None)
+    linked_evidence_ids = serializers.ListField(
+        child=serializers.UUIDField(),
+        required=False,
+        default=list,
+        max_length=50,
+    )
+    requires_verification = serializers.BooleanField(required=False, default=True)
+    attach_to_pir = serializers.BooleanField(required=False, default=False)
+    legacy_task_id = serializers.CharField(max_length=128, required=False, allow_blank=True, default="")
+
+
+class IncidentActionItemUpdateSerializer(serializers.Serializer):
+    """Validated partial update payload for editable action item fields."""
+
+    title = serializers.CharField(min_length=1, max_length=240, required=False)
+    description = serializers.CharField(max_length=4000, required=False, allow_blank=True)
+    priority = serializers.ChoiceField(choices=IncidentActionItem.Priority.choices, required=False)
+    category = serializers.ChoiceField(choices=IncidentActionItem.Category.choices, required=False)
+    due_at = serializers.DateTimeField(required=False, allow_null=True)
+    linked_evidence_ids = serializers.ListField(
+        child=serializers.UUIDField(),
+        required=False,
+        max_length=50,
+    )
+    requires_verification = serializers.BooleanField(required=False)
+
+
+class IncidentActionItemAssignSerializer(serializers.Serializer):
+    """Validated assignment payload for assigning or unassigning an action item."""
+
+    assignee_membership_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+
+
+class IncidentActionItemStatusSerializer(serializers.Serializer):
+    """Validated status transition payload (in_progress, blocked, cancelled)."""
+
+    status = serializers.ChoiceField(
+        choices=[
+            IncidentActionItem.Status.IN_PROGRESS,
+            IncidentActionItem.Status.BLOCKED,
+            IncidentActionItem.Status.CANCELLED,
+        ]
+    )
+    reason = serializers.CharField(max_length=500, required=False, allow_blank=True, default="")
+
+
+class IncidentActionItemCompleteSerializer(serializers.Serializer):
+    """Validated completion payload requiring a completion summary."""
+
+    completion_summary = serializers.CharField(min_length=3, max_length=2000)
+
+
+class IncidentActionItemVerifySerializer(serializers.Serializer):
+    """Validated independent follow-up verification payload."""
+
+    decision = serializers.ChoiceField(choices=["verified", "failed"])
+    verification_notes = serializers.CharField(
+        max_length=2000,
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+
+
+class IncidentActionItemReopenSerializer(serializers.Serializer):
+    """Validated reopen payload requiring an explicit audit reason."""
+
+    reason = serializers.CharField(min_length=3, max_length=500)
+
+
+class IncidentRecurrenceDecisionSerializer(serializers.Serializer):
+    """Validated explicit human-reviewed recurrence decision payload (L5)."""
+
+    related_incident_id = serializers.UUIDField()
+    classification = serializers.ChoiceField(
+        choices=[
+            "confirmed_relationship",
+            "unconfirmed",
+            "insufficient_data",
+        ]
+    )
+    rationale = serializers.CharField(min_length=3, max_length=500)
+
+

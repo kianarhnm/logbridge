@@ -221,16 +221,68 @@ export interface LogStreamFreshnessDto {
   ingestion_lag_seconds: number | null;
 }
 
+export type LogStreamDataCompleteness =
+  | 'complete'
+  | 'best_effort_complete'
+  | 'partial'
+  | 'no_permitted_scope';
+
+export type LogStreamTailState =
+  | 'idle'
+  | 'new_events_available'
+  | 'backlog_detected'
+  | 'backlog_paging'
+  | 'backlog_drained'
+  | 'late_arrival_recovery'
+  | 'scan_limit_reached';
+
+export type LogStreamTailPhase = 'steady' | 'backlog' | 'late_recovery';
+
+export interface LogStreamRetrievalWindowDto {
+  mode: 'history' | 'tail';
+  strategy?: string;
+  since: string | null;
+  until: string | null;
+  overlap_seconds: number;
+  max_lookback_minutes: number | null;
+  cursor_max_age_seconds: number;
+}
+
+export interface LogStreamCursorStateDto {
+  used_cursor: boolean;
+  next_cursor_present: boolean;
+  tail_cursor_present: boolean;
+  ttl_seconds: number;
+  version?: number;
+  phase?: LogStreamTailPhase | null;
+  watermark?: string | null;
+  burst_pages?: number;
+  burst_rows?: number;
+  max_burst_pages?: number;
+  max_burst_rows?: number;
+}
+
 export interface LogStreamResponseDto {
   mode: 'history' | 'tail';
   results: LogEventDto[];
   next_cursor: string | null;
   tail_cursor: string | null;
   has_more: boolean;
+  truncated?: boolean;
+  tail_truncated?: boolean;
+  tail_state?: LogStreamTailState | null;
+  backlog_remaining?: boolean;
+  backlog_pages_remaining?: number | null;
+  scan_budget_exhausted?: boolean;
+  scan_limit?: number;
+  data_completeness?: LogStreamDataCompleteness;
   overlap_seconds: number;
   delivery_semantics: string;
   delivery_note: string;
   freshness: LogStreamFreshnessDto;
+  retrieval_window?: LogStreamRetrievalWindowDto | null;
+  cursor_state?: LogStreamCursorStateDto | null;
+  request_id?: string | null;
   filters_applied?: Record<string, string>;
   scope?: {
     service_id: string | null;
@@ -282,11 +334,11 @@ function buildQuery(params: Record<string, string | number | boolean | undefined
   return encoded ? `?${encoded}` : '';
 }
 
-async function requestJson<T>(
+async function requestJsonWithHeaders<T>(
   path: string,
   options: OtelClientOptions = {},
   init: RequestInit = {}
-): Promise<T> {
+): Promise<{ data: T; headers: Headers | undefined }> {
   const { response, parsed } = await executeApiRequest(path, options, init);
 
   if (!response.ok) {
@@ -299,7 +351,16 @@ async function requestJson<T>(
     );
   }
 
-  return parsed as T;
+  return { data: parsed as T, headers: response.headers };
+}
+
+async function requestJson<T>(
+  path: string,
+  options: OtelClientOptions = {},
+  init: RequestInit = {}
+): Promise<T> {
+  const { data } = await requestJsonWithHeaders<T>(path, options, init);
+  return data;
 }
 
 function extractResults<T>(payload: unknown): T[] {
@@ -573,13 +634,36 @@ export async function streamTelemetryLogs(
   signal?: AbortSignal
 ): Promise<LogStreamResponseDto> {
   const query = buildQuery(filters as Record<string, string | number | boolean | undefined | null>);
-  const data = await requestJson<Partial<LogStreamResponseDto> & { results?: LogEventDto[] }>(
+  const { data, headers } = await requestJsonWithHeaders<
+    Partial<LogStreamResponseDto> & { results?: LogEventDto[] }
+  >(
     `/api/v1/organizations/${encodeURIComponent(orgSlug)}/telemetry/logs/stream/${query}`,
     options,
     signal ? { signal } : undefined
   );
   const results = Array.isArray(data?.results) ? data.results : [];
   const mode: 'history' | 'tail' = data?.mode === 'tail' ? 'tail' : filters.mode || 'history';
+  const hasMore = Boolean(data?.has_more);
+  const truncated = typeof data?.truncated === 'boolean' ? data.truncated : hasMore;
+  const scanLimit =
+    typeof data?.scan_limit === 'number' && Number.isFinite(data.scan_limit)
+      ? data.scan_limit
+      : undefined;
+  const validCompleteness: ReadonlySet<string> = new Set([
+    'complete',
+    'best_effort_complete',
+    'partial',
+    'no_permitted_scope',
+  ]);
+  const dataCompleteness =
+    typeof data?.data_completeness === 'string' && validCompleteness.has(data.data_completeness)
+      ? (data.data_completeness as LogStreamDataCompleteness)
+      : undefined;
+  const headerCorrelationId = headers?.get?.('X-Correlation-ID')?.trim() || '';
+  const requestId =
+    typeof data?.request_id === 'string' && data.request_id.trim()
+      ? data.request_id.trim()
+      : headerCorrelationId || null;
 
   let freshness: LogStreamFreshnessDto;
   if (data?.freshness && typeof data.freshness === 'object') {
@@ -606,12 +690,53 @@ export async function streamTelemetryLogs(
     };
   }
 
+  const validTailStates: ReadonlySet<string> = new Set([
+    'idle',
+    'new_events_available',
+    'backlog_detected',
+    'backlog_paging',
+    'backlog_drained',
+    'late_arrival_recovery',
+    'scan_limit_reached',
+  ]);
+  const tailState =
+    typeof data?.tail_state === 'string' && validTailStates.has(data.tail_state)
+      ? (data.tail_state as LogStreamTailState)
+      : null;
+  const tailTruncated =
+    typeof data?.tail_truncated === 'boolean'
+      ? data.tail_truncated
+      : mode === 'tail'
+      ? truncated
+      : false;
+  const backlogRemaining =
+    typeof data?.backlog_remaining === 'boolean'
+      ? data.backlog_remaining
+      : mode === 'tail'
+      ? tailTruncated
+      : false;
+  const backlogPagesRemaining =
+    typeof data?.backlog_pages_remaining === 'number' &&
+    Number.isFinite(data.backlog_pages_remaining) &&
+    data.backlog_pages_remaining >= 0
+      ? data.backlog_pages_remaining
+      : null;
+  const scanBudgetExhausted = Boolean(data?.scan_budget_exhausted);
+
   return {
     mode,
     results,
     next_cursor: typeof data?.next_cursor === 'string' ? data.next_cursor : null,
     tail_cursor: typeof data?.tail_cursor === 'string' ? data.tail_cursor : null,
-    has_more: Boolean(data?.has_more),
+    has_more: hasMore,
+    truncated,
+    tail_truncated: tailTruncated,
+    tail_state: tailState,
+    backlog_remaining: backlogRemaining,
+    backlog_pages_remaining: backlogPagesRemaining,
+    scan_budget_exhausted: scanBudgetExhausted,
+    scan_limit: scanLimit,
+    data_completeness: dataCompleteness,
     overlap_seconds: typeof data?.overlap_seconds === 'number' ? data.overlap_seconds : 0,
     delivery_semantics:
       typeof data?.delivery_semantics === 'string'
@@ -619,6 +744,13 @@ export async function streamTelemetryLogs(
         : 'best_effort_insertion_overlap',
     delivery_note: typeof data?.delivery_note === 'string' ? data.delivery_note : '',
     freshness,
+    retrieval_window:
+      data?.retrieval_window && typeof data.retrieval_window === 'object'
+        ? data.retrieval_window
+        : null,
+    cursor_state:
+      data?.cursor_state && typeof data.cursor_state === 'object' ? data.cursor_state : null,
+    request_id: requestId,
     filters_applied: data?.filters_applied,
     scope: data?.scope,
   };

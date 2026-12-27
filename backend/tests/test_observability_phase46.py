@@ -1627,3 +1627,253 @@ def test_scoped_permission_evaluator_isolation_and_query_reduction() -> None:
             ev_m_bulk.has_permission("telemetry.logs.view", resource=fx_a.service, environment=env_obj)
     assert len(ctx_bulk) <= 10
 
+
+@pytest.mark.django_db
+def test_l2_trace_correlation_metadata_orphans_validation_and_bounds() -> None:
+    """L2: trace detail validation, orphan span flags, log/span correlation metadata, overlap reasons, and isolation."""
+    from apps.incidents.models import Incident
+
+    sync_permission_catalog()
+    owner = _create_verified_user(email="l2.owner@example.com")
+    outsider = _create_verified_user(email="l2.outsider@example.com")
+    owner_client = _auth_client(owner)
+    outsider_client = _auth_client(outsider)
+    org = _create_org_via_api(owner_client, name="L2 Obs Org", slug="l2-obs-org")
+    other_org = _create_org_via_api(outsider_client, name="L2 Other Org", slug="l2-other-org")
+    fx = _setup_service_with_otel(owner=owner, org=org, service_name="Checkout API")
+    other_fx = _setup_service_with_otel(owner=outsider, org=other_org, service_name="Other API")
+    now = timezone.now()
+
+    # Invalid trace_id (whitespace / oversized) -> 400
+    bad_len_tid = "a" * 65
+    assert (
+        owner_client.get(
+            f"/api/v1/organizations/{org.slug}/observability/traces/{bad_len_tid}/"
+        ).status_code
+        == 400
+    )
+    assert (
+        owner_client.get(
+            f"/api/v1/organizations/{org.slug}/observability/traces/bad%20trace/"
+        ).status_code
+        == 400
+    )
+
+    # Nonexistent trace_id -> 404
+    assert (
+        owner_client.get(
+            f"/api/v1/organizations/{org.slug}/observability/traces/deadbeef00001111/"
+        ).status_code
+        == 404
+    )
+
+    # Cross-org service_id context param -> 404
+    mixed_tid = "aaaa1111bbbb2222cccc3333dddd4444"
+    TraceSpan.objects.create(
+        organization=org,
+        service=fx.service,
+        environment=fx.staging,
+        integration=fx.stg_integration,
+        trace_id=mixed_tid,
+        span_id="span-root-1",
+        parent_span_id="",
+        name="POST /checkout",
+        kind=TraceSpan.SpanKind.SERVER,
+        status_code=TraceSpan.StatusCode.OK,
+        started_at=now - timedelta(minutes=5),
+        ended_at=now - timedelta(minutes=5) + timedelta(milliseconds=900),
+        duration_ms=900.0,
+        attributes={"request_id": "req-l2-shared-01"},
+        fingerprint=_sha256("l2-sp-root"),
+    )
+    TraceSpan.objects.create(
+        organization=org,
+        service=fx.service,
+        environment=fx.staging,
+        integration=fx.stg_integration,
+        trace_id=mixed_tid,
+        span_id="span-child-err",
+        parent_span_id="span-root-1",
+        name="db.charge",
+        kind=TraceSpan.SpanKind.CLIENT,
+        status_code=TraceSpan.StatusCode.ERROR,
+        status_message="connection reset",
+        started_at=now - timedelta(minutes=5) + timedelta(milliseconds=50),
+        ended_at=now - timedelta(minutes=5) + timedelta(milliseconds=700),
+        duration_ms=650.0,
+        attributes={"db.system": "postgresql"},
+        fingerprint=_sha256("l2-sp-child"),
+    )
+    TraceSpan.objects.create(
+        organization=org,
+        service=fx.service,
+        environment=fx.staging,
+        integration=fx.stg_integration,
+        trace_id=mixed_tid,
+        span_id="span-orphan-1",
+        parent_span_id="span-missing-parent",
+        name="async.worker",
+        kind=TraceSpan.SpanKind.CONSUMER,
+        status_code=TraceSpan.StatusCode.OK,
+        started_at=now - timedelta(minutes=5) + timedelta(milliseconds=100),
+        ended_at=now - timedelta(minutes=5) + timedelta(milliseconds=250),
+        duration_ms=150.0,
+        attributes={},
+        fingerprint=_sha256("l2-sp-orphan"),
+    )
+
+    _create_log_event(
+        org=org,
+        service=fx.service,
+        environment=fx.staging,
+        integration=fx.stg_integration,
+        credential=fx.stg_credential,
+        seed="l2-log-otel",
+        event_type="http.error",
+        severity=LogEvent.Severity.ERROR,
+        message="charge failed on shard 3",
+        occurred_at=now - timedelta(minutes=5) + timedelta(milliseconds=300),
+        attributes={
+            "otel.trace_id": mixed_tid,
+            "otel.span_id": "span-child-err",
+            "request_id": "req-l2-shared-01",
+        },
+    )
+    _create_log_event(
+        org=org,
+        service=fx.service,
+        environment=fx.staging,
+        integration=fx.stg_integration,
+        credential=fx.stg_credential,
+        seed="l2-log-corr",
+        event_type="audit.retry",
+        severity=LogEvent.Severity.INFO,
+        message="retry queued",
+        occurred_at=now - timedelta(minutes=5) + timedelta(milliseconds=400),
+        attributes={"correlation_id": mixed_tid},
+    )
+
+    Incident.objects.create(
+        organization=org,
+        service=fx.service,
+        environment=fx.staging,
+        title="Checkout payment failures",
+        severity=LogEvent.Severity.ERROR,
+        status=Incident.Status.OPEN,
+        correlation_key=_sha256("l2-inc-key"),
+        first_detected_at=now - timedelta(minutes=8),
+    )
+
+    resp = owner_client.get(
+        f"/api/v1/organizations/{org.slug}/observability/traces/{mixed_tid}/"
+        f"?service_id={fx.service.id}&environment_id={fx.staging.id}&request_id=req-l2-shared-01"
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["correlation_source"] == "mixed"
+    assert body["span_count"] == 3
+    assert body["log_count"] == 2
+    assert body["has_missing_parents"] is True
+    assert body["orphan_span_count"] == 1
+    assert body["spans_truncated"] is False
+    assert body["logs_truncated"] is False
+    assert body["error_span_count"] == 1
+    assert body["error_log_count"] == 1
+    assert body["slow_span_count"] >= 1
+    assert "req-l2-shared-01" in body["shared_request_ids"]
+    assert body["requested_context"]["service_id"] == str(fx.service.id)
+    assert body["requested_context"]["request_id"] == "req-l2-shared-01"
+
+    spans_by_id = {sp["span_id"]: sp for sp in body["spans"]}
+    assert spans_by_id["span-root-1"]["depth"] == 0
+    assert spans_by_id["span-root-1"]["is_missing_parent"] is False
+    assert spans_by_id["span-child-err"]["depth"] == 1
+    assert spans_by_id["span-child-err"]["is_slow"] is True
+    assert spans_by_id["span-orphan-1"]["is_missing_parent"] is True
+
+    logs_by_key_src = {lg["event_type"]: lg["correlation_key_source"] for lg in body["logs"]}
+    assert logs_by_key_src["http.error"] == "otel.trace_id"
+    assert logs_by_key_src["audit.retry"] == "correlation_id"
+
+    assert len(body["correlated_incidents"]) == 1
+    assert body["correlated_incidents"][0]["correlation_reason"] == "time_window_service_overlap"
+
+    # Cross-org isolation on trace_id and foreign service_id
+    assert (
+        outsider_client.get(
+            f"/api/v1/organizations/{org.slug}/observability/traces/{mixed_tid}/"
+        ).status_code
+        == 404
+    )
+    assert (
+        owner_client.get(
+            f"/api/v1/organizations/{org.slug}/observability/traces/{mixed_tid}/?service_id={other_fx.service.id}"
+        ).status_code
+        == 404
+    )
+
+    # Span-only trace (empty logs)
+    span_only_tid = "11112222333344445555666677778888"
+    TraceSpan.objects.create(
+        organization=org,
+        service=fx.service,
+        environment=fx.staging,
+        integration=fx.stg_integration,
+        trace_id=span_only_tid,
+        span_id="span-only-1",
+        parent_span_id="",
+        name="GET /healthz",
+        kind=TraceSpan.SpanKind.SERVER,
+        status_code=TraceSpan.StatusCode.OK,
+        started_at=now - timedelta(hours=3),
+        ended_at=now - timedelta(hours=3) + timedelta(milliseconds=15),
+        duration_ms=15.0,
+        attributes={},
+        fingerprint=_sha256("l2-sp-only"),
+    )
+    so_resp = owner_client.get(
+        f"/api/v1/organizations/{org.slug}/observability/traces/{span_only_tid}/"
+    )
+    assert so_resp.status_code == 200
+    so_body = so_resp.json()
+    assert so_body["correlation_source"] == "otlp_traces"
+    assert so_body["logs"] == []
+    assert so_body["correlated_incidents"] == []
+
+    # Log-only trace (empty spans)
+    log_only_tid = "99998888777766665555444433332222"
+    _create_log_event(
+        org=org,
+        service=fx.service,
+        environment=fx.staging,
+        integration=fx.stg_integration,
+        credential=fx.stg_credential,
+        seed="l2-log-only",
+        event_type="job.done",
+        severity=LogEvent.Severity.INFO,
+        message="background sync completed",
+        occurred_at=now - timedelta(hours=4),
+        attributes={"trace_id": log_only_tid},
+    )
+    lo_resp = owner_client.get(
+        f"/api/v1/organizations/{org.slug}/observability/traces/{log_only_tid}/"
+    )
+    assert lo_resp.status_code == 200
+    lo_body = lo_resp.json()
+    assert lo_body["correlation_source"] == "log_correlation"
+    assert lo_body["spans"] == []
+    assert lo_body["log_count"] == 1
+    assert lo_body["logs"][0]["correlation_key_source"] == "trace_id"
+
+    # Invalid time window (since >= until) -> 400
+    bad_since = (now + timedelta(hours=1)).isoformat()
+    bad_until = now.isoformat()
+    assert (
+        owner_client.get(
+            f"/api/v1/organizations/{org.slug}/observability/traces/{mixed_tid}/",
+            {"since": bad_since, "until": bad_until},
+        ).status_code
+        == 400
+    )
+
+

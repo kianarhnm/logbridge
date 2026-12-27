@@ -10,7 +10,9 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  Copy,
   Edit3,
+  ExternalLink,
   FileText,
   GitBranch,
   KeyRound,
@@ -19,10 +21,12 @@ import {
   Lock,
   MessageSquarePlus,
   Plus,
+  Radar,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  Terminal,
   Trash2,
 } from 'lucide-react';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
@@ -34,7 +38,10 @@ import {
   IncidentAuditLogDto,
   IncidentCorrelationResponseDto,
   IncidentDto,
+  IncidentEvidenceItemDto,
   IncidentEvidenceResponseDto,
+  IncidentEvidenceSourceType,
+  IncidentInvestigationContextIssueDto,
   IncidentPriority,
   IncidentSeverity,
   IncidentTimelineEventDto,
@@ -45,6 +52,7 @@ import {
   addIncidentAffectedService,
   addIncidentNote,
   assignIncident,
+  attachIncidentEvidence,
   changeIncidentPriority,
   changeIncidentSeverity,
   closeIncident,
@@ -52,15 +60,17 @@ import {
   getIncident,
   getIncidentCorrelation,
   getIncidentEvidence,
+  getIncidentInvestigationContext,
   investigateIncident,
   linkAlertToIncident,
   listIncidentAlerts,
   listIncidentAuditLogs,
-  listIncidentTimeline,
+  listIncidentTimelinePage,
   listOrganizationMembers,
   recordIncidentCorrelationDecision,
   reevaluateIncidentCorrelation,
   removeIncidentAffectedService,
+  removeIncidentEvidence,
   reopenIncident,
   resolveIncident,
   updateIncident,
@@ -72,7 +82,9 @@ import { Modal } from '../ui/Modal';
 import { LiveIncidentCollaborationTab } from '../collaboration/LiveIncidentCollaborationTab';
 import { LiveIncidentRelatedChangesPanel } from '../changes/LiveIncidentRelatedChangesPanel';
 import { LiveIncidentCorrelationPanel } from './LiveIncidentCorrelationPanel';
+import { LiveIncidentActionItemsTab } from './LiveIncidentActionItemsTab';
 import { LiveIncidentPostmortemTab } from './LiveIncidentPostmortemTab';
+import { LiveIncidentRecurrenceTab } from './LiveIncidentRecurrenceTab';
 
 interface LiveIncidentDetailViewProps {
   orgSlug: string;
@@ -85,6 +97,8 @@ type DetailTab =
   | 'alerts'
   | 'evidence'
   | 'timeline'
+  | 'action_items'
+  | 'recurrence'
   | 'collaboration'
   | 'postmortem';
 
@@ -94,6 +108,8 @@ const VALID_DETAIL_TABS: DetailTab[] = [
   'alerts',
   'evidence',
   'timeline',
+  'action_items',
+  'recurrence',
   'collaboration',
   'postmortem',
 ];
@@ -206,6 +222,81 @@ function integrationHealthLabel(
   }
 }
 
+function extractIncidentTraceId(
+  attributes: Record<string, unknown> | undefined | null
+): string | null {
+  if (!attributes) return null;
+  for (const key of ['otel.trace_id', 'trace_id'] as const) {
+    const val = attributes[key];
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
+const SECRET_QUERY_PARAM_MARKERS = [
+  'token',
+  'secret',
+  'key',
+  'apikey',
+  'auth',
+  'bearer',
+  'password',
+  'jwt',
+  'cookie',
+  'session',
+];
+
+const SAFE_SHARE_CONTEXT_PARAMS = [
+  'tab',
+  'traceId',
+  'requestId',
+  'correlationId',
+  'serviceId',
+  'environmentId',
+  'range',
+  'evidenceId',
+];
+
+function sanitizeShareableParams(params: URLSearchParams): URLSearchParams {
+  const clean = new URLSearchParams();
+  for (const key of SAFE_SHARE_CONTEXT_PARAMS) {
+    const val = params.get(key);
+    if (!val || !val.trim()) continue;
+    const lowered = key.toLowerCase();
+    if (SECRET_QUERY_PARAM_MARKERS.some((marker) => lowered.includes(marker))) continue;
+    clean.set(key, val.trim().slice(0, 128));
+  }
+  return clean;
+}
+
+function classifyActorKindLabel(
+  ev: IncidentTimelineEventDto,
+  t: (fa: string, en: string) => string
+): { kind: 'system' | 'user' | 'external'; label: string; toneClass: string } {
+  const rawKind = ev.actor_kind || (ev.actor ? 'user' : 'system');
+  if (rawKind === 'user') {
+    return {
+      kind: 'user',
+      label: t('کاربر', 'User'),
+      toneClass: 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300',
+    };
+  }
+  if (rawKind === 'external') {
+    return {
+      kind: 'external',
+      label: t('خارجی', 'External'),
+      toneClass: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+    };
+  }
+  return {
+    kind: 'system',
+    label: t('سیستم', 'System'),
+    toneClass: 'border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-muted)]',
+  };
+}
+
 export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
   orgSlug,
   incidentId,
@@ -228,6 +319,22 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
   const [auditLogs, setAuditLogs] = useState<IncidentAuditLogDto[]>([]);
   const [auditLogsDenied, setAuditLogsDenied] = useState<boolean>(false);
   const [evidence, setEvidence] = useState<IncidentEvidenceResponseDto | null>(null);
+  const [confirmedEvidence, setConfirmedEvidence] = useState<IncidentEvidenceItemDto[]>([]);
+  const [evidenceActionError, setEvidenceActionError] = useState<string | null>(null);
+  const [manualEvidenceType, setManualEvidenceType] = useState<IncidentEvidenceSourceType>('log_event');
+  const [manualEvidenceId, setManualEvidenceId] = useState<string>('');
+  const [manualEvidenceNote, setManualEvidenceNote] = useState<string>('');
+  const [removingEvidenceId, setRemovingEvidenceId] = useState<string | null>(null);
+  const [removeEvidenceReason, setRemoveEvidenceReason] = useState<string>('');
+  const [contextIssues, setContextIssues] = useState<IncidentInvestigationContextIssueDto[]>([]);
+
+  // Timeline pagination & filtering (L3)
+  const [timelineGroup, setTimelineGroup] = useState<'all' | 'notes' | 'evidence' | 'system'>('all');
+  const [timelineTotal, setTimelineTotal] = useState<number>(0);
+  const [timelineHasMore, setTimelineHasMore] = useState<boolean>(false);
+  const [timelineLoadingMore, setTimelineLoadingMore] = useState<boolean>(false);
+
+  const loadSeqRef = useRef<number>(0);
   const [members, setMembers] = useState<OrgMemberSummaryDto[]>([]);
   const [authMe, setAuthMe] = useState<AuthorizationMeDto | null>(null);
   const [correlation, setCorrelation] = useState<IncidentCorrelationResponseDto | null>(null);
@@ -274,6 +381,52 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
     [searchParams, setSearchParams]
   );
 
+  // Strip any secret-like query parameters if a malformed URL is pasted directly
+  useEffect(() => {
+    let dirty = false;
+    const nextParams = new URLSearchParams(searchParams);
+    for (const key of Array.from(searchParams.keys())) {
+      const lowered = key.toLowerCase();
+      if (SECRET_QUERY_PARAM_MARKERS.some((marker) => lowered.includes(marker))) {
+        nextParams.delete(key);
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      setSearchParams(nextParams, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
+
+  const highlightedEvidenceId = searchParams.get('evidenceId');
+
+  const handleCopyInvestigationLink = useCallback(async () => {
+    const cleanParams = sanitizeShareableParams(searchParams);
+    if (activeTab !== 'overview') {
+      cleanParams.set('tab', activeTab);
+    } else {
+      cleanParams.delete('tab');
+    }
+    const qs = cleanParams.toString();
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    const shareUrl = `${origin}/org/${encodeURIComponent(orgSlug)}/incidents/${encodeURIComponent(incidentId)}${qs ? `?${qs}` : ''}`;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(shareUrl);
+        pushToast(
+          t('لینک امن فضای بررسی کپی شد (بدون توکن).', 'Shareable investigation link copied (no tokens).'),
+          'success'
+        );
+      } else {
+        pushToast(shareUrl, 'info');
+      }
+    } catch {
+      pushToast(
+        t('کپی خودکار انجام نشد. می‌توانید آدرس مرورگر را کپی کنید.', 'Could not copy automatically. Please copy the browser URL.'),
+        'warning'
+      );
+    }
+  }, [activeTab, incidentId, orgSlug, pushToast, searchParams, t]);
+
   // Metadata edit form
   const [editingMetadata, setEditingMetadata] = useState<boolean>(false);
   const [editTitle, setEditTitle] = useState<string>('');
@@ -317,11 +470,14 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
   );
 
   const loadAll = useCallback(async () => {
+    const reqSeq = ++loadSeqRef.current;
     setLoading(true);
     setLoadError(null);
     setLoadErrorStatus(null);
+    setEvidenceActionError(null);
     try {
       const inc = await getIncident(orgSlug, incidentId, clientOptions);
+      if (reqSeq !== loadSeqRef.current) return;
       setIncident(inc);
       setEditTitle(inc.title);
       setEditDescription(inc.description || '');
@@ -330,7 +486,12 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
 
       const [tlRes, alertsRes, evRes, memRes, meRes, corrRes, svcRes, svcAlertsRes, auditRes] =
         await Promise.allSettled([
-          listIncidentTimeline(orgSlug, incidentId, clientOptions),
+          listIncidentTimelinePage(
+            orgSlug,
+            incidentId,
+            { limit: 50, offset: 0, event_group: 'all' },
+            clientOptions
+          ),
           listIncidentAlerts(orgSlug, incidentId, clientOptions),
           getIncidentEvidence(orgSlug, incidentId, clientOptions),
           listOrganizationMembers(orgSlug, clientOptions),
@@ -341,9 +502,27 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
           listIncidentAuditLogs(orgSlug, incidentId, clientOptions),
         ]);
 
-      setTimeline(tlRes.status === 'fulfilled' ? tlRes.value : []);
+      if (reqSeq !== loadSeqRef.current) return;
+
+      if (tlRes.status === 'fulfilled') {
+        setTimeline(tlRes.value.results);
+        setTimelineTotal(tlRes.value.total);
+        setTimelineHasMore(tlRes.value.has_more);
+      } else {
+        setTimeline([]);
+        setTimelineTotal(0);
+        setTimelineHasMore(false);
+      }
       setAlerts(alertsRes.status === 'fulfilled' ? alertsRes.value : []);
-      setEvidence(evRes.status === 'fulfilled' ? evRes.value : null);
+      if (evRes.status === 'fulfilled') {
+        setEvidence(evRes.value);
+        setConfirmedEvidence(
+          Array.isArray(evRes.value.confirmed_evidence) ? evRes.value.confirmed_evidence : []
+        );
+      } else {
+        setEvidence(null);
+        setConfirmedEvidence([]);
+      }
       setMembers(
         memRes.status === 'fulfilled'
           ? memRes.value.filter((m) => m.status === 'active')
@@ -378,6 +557,7 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
         }
       }
     } catch (err) {
+      if (reqSeq !== loadSeqRef.current) return;
       setIncident(null);
       if (err instanceof IncidentApiError) {
         setLoadErrorStatus(err.status);
@@ -386,7 +566,9 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
         setLoadError(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      setLoading(false);
+      if (reqSeq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [orgSlug, incidentId, clientOptions]);
 
@@ -394,16 +576,92 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
     void loadAll();
   }, [loadAll]);
 
+  // Validate shareable investigation URL params against backend RBAC/tenant rules
+  useEffect(() => {
+    if (!incident) return;
+    const traceId = searchParams.get('traceId');
+    const requestId = searchParams.get('requestId');
+    const correlationId = searchParams.get('correlationId');
+    const serviceId = searchParams.get('serviceId');
+    const environmentId = searchParams.get('environmentId');
+    const evidenceId = searchParams.get('evidenceId');
+    const range = searchParams.get('range');
+    if (!traceId && !requestId && !correlationId && !serviceId && !environmentId && !evidenceId && !range) {
+      setContextIssues([]);
+      return;
+    }
+    let cancelled = false;
+    void getIncidentInvestigationContext(
+      orgSlug,
+      incidentId,
+      { traceId, requestId, correlationId, serviceId, environmentId, evidenceId, range },
+      clientOptions
+    )
+      .then((res) => {
+        if (!cancelled) {
+          setContextIssues(Array.isArray(res.issues) ? res.issues : []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setContextIssues([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [clientOptions, incident, incidentId, orgSlug, searchParams]);
+
+  const loadTimelinePage = useCallback(
+    async (group: 'all' | 'notes' | 'evidence' | 'system', offset = 0, append = false) => {
+      if (append) {
+        setTimelineLoadingMore(true);
+      }
+      try {
+        const page = await listIncidentTimelinePage(
+          orgSlug,
+          incidentId,
+          { limit: 50, offset, event_group: group },
+          clientOptions
+        );
+        setTimeline((prev) => (append ? [...prev, ...page.results] : page.results));
+        setTimelineTotal(page.total);
+        setTimelineHasMore(page.has_more);
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (append) {
+          setTimelineLoadingMore(false);
+        }
+      }
+    },
+    [clientOptions, incidentId, orgSlug]
+  );
+
   const refreshTimelineAndEvidence = useCallback(async () => {
     const [tlRes, evRes, alertsRes, corrRes, auditRes] = await Promise.allSettled([
-      listIncidentTimeline(orgSlug, incidentId, clientOptions),
+      listIncidentTimelinePage(
+        orgSlug,
+        incidentId,
+        { limit: 50, offset: 0, event_group: timelineGroup },
+        clientOptions
+      ),
       getIncidentEvidence(orgSlug, incidentId, clientOptions),
       listIncidentAlerts(orgSlug, incidentId, clientOptions),
       getIncidentCorrelation(orgSlug, incidentId, correlationWindowMinutes, clientOptions),
       listIncidentAuditLogs(orgSlug, incidentId, clientOptions),
     ]);
-    if (tlRes.status === 'fulfilled') setTimeline(tlRes.value);
-    if (evRes.status === 'fulfilled') setEvidence(evRes.value);
+    if (tlRes.status === 'fulfilled') {
+      setTimeline(tlRes.value.results);
+      setTimelineTotal(tlRes.value.total);
+      setTimelineHasMore(tlRes.value.has_more);
+    }
+    if (evRes.status === 'fulfilled') {
+      setEvidence(evRes.value);
+      setConfirmedEvidence(
+        Array.isArray(evRes.value.confirmed_evidence) ? evRes.value.confirmed_evidence : []
+      );
+    }
     if (alertsRes.status === 'fulfilled') setAlerts(alertsRes.value);
     if (corrRes.status === 'fulfilled') {
       setCorrelation(corrRes.value);
@@ -414,7 +672,7 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
       setAuditLogs(auditRes.value);
       setAuditLogsDenied(false);
     }
-  }, [orgSlug, incidentId, clientOptions, correlationWindowMinutes]);
+  }, [orgSlug, incidentId, clientOptions, correlationWindowMinutes, timelineGroup]);
 
   const refreshAfterPostmortemUpdate = useCallback(async () => {
     try {
@@ -429,15 +687,24 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
   const refreshAfterChangeLink = useCallback(async () => {
     setChangesRefreshNonce((n) => n + 1);
     const [tlRes, auditRes] = await Promise.allSettled([
-      listIncidentTimeline(orgSlug, incidentId, clientOptions),
+      listIncidentTimelinePage(
+        orgSlug,
+        incidentId,
+        { limit: 50, offset: 0, event_group: timelineGroup },
+        clientOptions
+      ),
       listIncidentAuditLogs(orgSlug, incidentId, clientOptions),
     ]);
-    if (tlRes.status === 'fulfilled') setTimeline(tlRes.value);
+    if (tlRes.status === 'fulfilled') {
+      setTimeline(tlRes.value.results);
+      setTimelineTotal(tlRes.value.total);
+      setTimelineHasMore(tlRes.value.has_more);
+    }
     if (auditRes.status === 'fulfilled') {
       setAuditLogs(auditRes.value);
       setAuditLogsDenied(false);
     }
-  }, [orgSlug, incidentId, clientOptions]);
+  }, [orgSlug, incidentId, clientOptions, timelineGroup]);
 
   const refreshCorrelation = useCallback(
     async (minutes = correlationWindowMinutes) => {
@@ -479,8 +746,17 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
       setCorrelation(updated);
       setCorrelationError(null);
       setCorrelationErrorStatus(null);
-      const tlRes = await listIncidentTimeline(orgSlug, incident.id, clientOptions).catch(() => null);
-      if (tlRes) setTimeline(tlRes);
+      const tlRes = await listIncidentTimelinePage(
+        orgSlug,
+        incident.id,
+        { limit: 50, offset: 0, event_group: timelineGroup },
+        clientOptions
+      ).catch(() => null);
+      if (tlRes) {
+        setTimeline(tlRes.results);
+        setTimelineTotal(tlRes.total);
+        setTimelineHasMore(tlRes.has_more);
+      }
     }, t('همبستگی و علت ریشه‌ای با موفقیت بازارزیابی شد.', 'Correlation & root cause analysis re-evaluated.'));
   };
 
@@ -496,8 +772,17 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
       setCorrelation(updated);
       setCorrelationError(null);
       setCorrelationErrorStatus(null);
-      const tlRes = await listIncidentTimeline(orgSlug, incident.id, clientOptions).catch(() => null);
-      if (tlRes) setTimeline(tlRes);
+      const tlRes = await listIncidentTimelinePage(
+        orgSlug,
+        incident.id,
+        { limit: 50, offset: 0, event_group: timelineGroup },
+        clientOptions
+      ).catch(() => null);
+      if (tlRes) {
+        setTimeline(tlRes.results);
+        setTimelineTotal(tlRes.total);
+        setTimelineHasMore(tlRes.has_more);
+      }
     }, t('تصمیم اپراتور با موفقیت در خط زمانی و سابقه ممیزی ثبت شد.', 'Operator correlation decision recorded.'));
   };
 
@@ -691,6 +976,79 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
     }, t('هشدار به رخداد متصل شد.', 'Alert linked to incident.'));
   };
 
+  const handleAttachEvidence = async (
+    sourceType: IncidentEvidenceSourceType,
+    sourceIdentifier: string,
+    note = ''
+  ): Promise<boolean> => {
+    if (!incident) return false;
+    const cleaned = sourceIdentifier.trim();
+    if (!cleaned) {
+      setEvidenceActionError(t('شناسه منبع شاهد الزامی است.', 'Evidence source identifier is required.'));
+      return false;
+    }
+    setEvidenceActionError(null);
+    setActionBusy(true);
+    try {
+      const res = await attachIncidentEvidence(
+        orgSlug,
+        incident.id,
+        {
+          source_type: sourceType,
+          source_identifier: cleaned,
+          evidence_note: note.trim(),
+        },
+        clientOptions
+      );
+      pushToast(
+        res.created
+          ? t('شاهد تأییدشده به رخداد پیوست شد.', 'Confirmed evidence attached to incident.')
+          : t('این شاهد قبلاً به رخداد پیوست شده است.', 'This evidence item is already attached.'),
+        res.created ? 'success' : 'info'
+      );
+      await refreshTimelineAndEvidence();
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setEvidenceActionError(msg);
+      pushToast(msg, 'error');
+      return false;
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleManualAttachEvidence = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const ok = await handleAttachEvidence(manualEvidenceType, manualEvidenceId, manualEvidenceNote);
+    if (ok) {
+      setManualEvidenceId('');
+      setManualEvidenceNote('');
+    }
+  };
+
+  const handleConfirmRemoveEvidence = async (evidenceId: string) => {
+    if (!incident) return;
+    setEvidenceActionError(null);
+    setActionBusy(true);
+    try {
+      await removeIncidentEvidence(orgSlug, incident.id, evidenceId, removeEvidenceReason.trim(), clientOptions);
+      setRemovingEvidenceId(null);
+      setRemoveEvidenceReason('');
+      pushToast(
+        t('شاهد با حفظ تاریخچه ممیزی جدا شد.', 'Evidence detached while preserving audit history.'),
+        'success'
+      );
+      await refreshTimelineAndEvidence();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setEvidenceActionError(msg);
+      pushToast(msg, 'error');
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
   const handleAddNote = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!incident) return;
@@ -701,6 +1059,7 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
     await runAction(async () => {
       const ev = await addIncidentNote(orgSlug, incident.id, noteInput.trim(), clientOptions);
       setTimeline((prev) => [...prev, ev]);
+      setTimelineTotal((prev) => prev + 1);
       setNoteInput('');
     }, t('یادداشت بررسی به خط زمانی اضافه شد.', 'Investigation note recorded on timeline.'));
   };
@@ -817,6 +1176,8 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
     { id: 'alerts', label: `${t('هشدارهای همبسته', 'Correlated Alerts')} (${alerts.length})` },
     { id: 'evidence', label: t('شواهد و سلامت سرویس', 'Evidence & Service Health') },
     { id: 'timeline', label: `${t('خط زمانی، یادداشت و ممیزی', 'Timeline & Notes / Audit')} (${timeline.length})` },
+    { id: 'action_items', label: t('اقدامات اصلاحی', 'Action Items') },
+    { id: 'recurrence', label: t('تکرار و اثربخشی', 'Recurrence & Effectiveness') },
     { id: 'collaboration', label: t('همکاری امن با متخصص', 'Expert Collaboration') },
     {
       id: 'postmortem',
@@ -844,6 +1205,20 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
         ]}
         actions={
           <div className="flex items-center gap-2 flex-wrap">
+            <Link
+              to={`/org/${orgSlug}/policies?tab=engine`}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs font-semibold hover:border-emerald-500/40"
+            >
+              <span>{t('موتور سیاست', 'Policy Engine')}</span>
+            </Link>
+            <button
+              type="button"
+              onClick={() => void handleCopyInvestigationLink()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-xs font-semibold cursor-pointer"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              <span>{t('کپی لینک بررسی', 'Copy Investigation Link')}</span>
+            </button>
             <button
               type="button"
               onClick={() => setShowTokenBar((v) => !v)}
@@ -864,6 +1239,30 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
           </div>
         }
       />
+
+      {contextIssues.length > 0 && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200 text-xs space-y-1"
+        >
+          <p className="font-bold flex items-center gap-1.5">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>
+              {t(
+                'برخی پارامترهای لینک بررسی در دسترس یا مجاز نیستند',
+                'Some shared investigation link parameters are unavailable or unauthorized'
+              )}
+            </span>
+          </p>
+          <ul className="list-disc ps-5 space-y-0.5 font-mono text-[11px]">
+            {contextIssues.map((issue, idx) => (
+              <li key={`${issue.param}-${idx}`}>
+                <span dir="ltr">{issue.param}</span>: {issue.code} — {issue.message}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {showTokenBar && (
         <div className="p-3.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex flex-col sm:flex-row gap-2 text-xs">
@@ -1100,6 +1499,83 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
                   )}
                 </div>
               </div>
+
+              {(() => {
+                const discoveredTraceIds = Array.from(
+                  new Set(
+                    (evidence?.log_events || [])
+                      .map((ev) => extractIncidentTraceId(ev.attributes))
+                      .filter((tid): tid is string => Boolean(tid))
+                  )
+                ).slice(0, 5);
+                const buildObsUrl = (params: {
+                  tab: 'logs' | 'traces';
+                  traceId?: string;
+                  logsView?: 'live_tail' | 'intelligence';
+                }) => {
+                  const sp = new URLSearchParams();
+                  sp.set('tab', params.tab);
+                  sp.set('from', 'incident');
+                  sp.set('incidentId', incident.id);
+                  if (incident.service) sp.set('serviceId', incident.service);
+                  if (incident.environment) sp.set('environmentId', incident.environment);
+                  if (params.logsView) sp.set('logsView', params.logsView);
+                  if (params.traceId) {
+                    if (params.tab === 'traces') sp.set('traceId', params.traceId);
+                    else sp.set('trace_id', params.traceId);
+                  }
+                  return `/org/${orgSlug}/observability?${sp.toString()}`;
+                };
+                const originTraceId =
+                  searchParams.get('from') === 'trace' ? searchParams.get('traceId') : null;
+                return (
+                  <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2">
+                    <span className="text-[var(--text-muted)] block font-semibold">
+                      {t('بررسی در مشاهده‌پذیری (Logs & Traces)', 'Observability Investigation (Logs & Traces)')}
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      <Link
+                        to={buildObsUrl({ tab: 'logs', logsView: 'intelligence' })}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-emerald-500 font-semibold"
+                      >
+                        <Terminal className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                        <span>{t('لاگ‌های مرتبط', 'Related Logs')}</span>
+                      </Link>
+                      <Link
+                        to={buildObsUrl({ tab: 'logs', logsView: 'live_tail' })}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-emerald-500 font-semibold"
+                      >
+                        <Activity className="w-3.5 h-3.5 text-sky-600" aria-hidden="true" />
+                        <span>{t('جریان زنده لاگ (Live Tail)', 'Live Log Tail')}</span>
+                      </Link>
+                      <Link
+                        to={buildObsUrl({ tab: 'traces' })}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] hover:border-emerald-500 font-semibold"
+                      >
+                        <Radar className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                        <span>{t('Traceهای مرتبط', 'Related Traces')}</span>
+                      </Link>
+                      {originTraceId && (
+                        <Link
+                          to={buildObsUrl({ tab: 'traces', traceId: originTraceId })}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 font-mono font-bold hover:underline"
+                        >
+                          {t('بازگشت به Trace:', 'Back to Trace:')} {originTraceId.slice(0, 12)}
+                        </Link>
+                      )}
+                      {discoveredTraceIds.map((tid) => (
+                        <Link
+                          key={tid}
+                          to={buildObsUrl({ tab: 'traces', traceId: tid })}
+                          className="px-2 py-1 rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 font-mono font-bold hover:underline"
+                        >
+                          trace:{tid.slice(0, 12)}
+                        </Link>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             {(incident.status === 'resolved' || incident.status === 'closed') && (
@@ -1517,17 +1993,37 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
           )}
 
           <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-extrabold">
                 {t('هشدارهای همبسته‌شده به این رخداد', 'Correlated Alerts')} ({alerts.length})
               </h3>
-              <Link
-                to={`/org/${orgSlug}/alerts`}
-                className="font-bold text-emerald-600 dark:text-emerald-400 hover:underline"
-              >
-                {t('کنسول هشدارها →', 'Alerts Console →')}
-              </Link>
+              <div className="flex flex-wrap items-center gap-3 text-[11px] font-bold">
+                <Link
+                  to={`/org/${orgSlug}/alerts`}
+                  className="text-emerald-600 dark:text-emerald-400 hover:underline"
+                >
+                  {t('کنسول هشدارها →', 'Alerts Console →')}
+                </Link>
+                <Link
+                  to={`/org/${orgSlug}/slos`}
+                  className="text-[var(--text-secondary)] hover:text-emerald-600 dark:hover:text-emerald-400 hover:underline"
+                >
+                  {t('حاکمیت SLO', 'SLO Governance')}
+                </Link>
+                <Link
+                  to={`/org/${orgSlug}/reliability`}
+                  className="text-[var(--text-secondary)] hover:text-emerald-600 dark:hover:text-emerald-400 hover:underline"
+                >
+                  {t('تحلیل پایداری', 'Reliability')}
+                </Link>
+              </div>
             </div>
+            <p className="text-[11px] text-[var(--text-muted)]">
+              {t(
+                'حل شدن هشدارهای متصل، این رخداد را به‌صورت خودکار حل یا بسته نمی‌کند.',
+                'Resolving linked alerts never automatically resolves or closes this incident.'
+              )}
+            </p>
             {alerts.length === 0 ? (
               <p className="text-[var(--text-muted)]">
                 {t('هشداری به این رخداد متصل نشده است.', 'No alerts correlated to this incident.')}
@@ -1571,9 +2067,232 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
         </div>
       )}
 
-      {/* TAB 3: Evidence & Service Health Context */}
+      {/* TAB 3: Evidence Management & Service Health Context (L3) */}
       {activeTab === 'evidence' && (
         <div className="space-y-5 text-xs">
+          {evidenceActionError && (
+            <div
+              role="alert"
+              className="p-3.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300 flex flex-wrap items-center justify-between gap-2"
+            >
+              <span>{evidenceActionError}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setEvidenceActionError(null);
+                  void refreshTimelineAndEvidence();
+                }}
+                className="px-2.5 py-1 rounded-lg border border-rose-500/40 font-bold cursor-pointer"
+              >
+                {t('تلاش مجدد', 'Retry')}
+              </button>
+            </div>
+          )}
+
+          {/* Confirmed Incident Evidence */}
+          <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-extrabold flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                  <span>
+                    {t('شواهد تأییدشده رخداد', 'Confirmed Incident Evidence')} ({confirmedEvidence.length})
+                  </span>
+                </h3>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  {t(
+                    'شواهدی که به‌صورت صریح توسط کاربر مجاز به این رخداد پیوست و ممیزی شده‌اند.',
+                    'Explicitly linked and audited evidence items attached by an authorized investigator.'
+                  )}
+                </p>
+              </div>
+              <span className="px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold">
+                {t('تأییدشده', 'CONFIRMED')}
+              </span>
+            </div>
+
+            {confirmedEvidence.length === 0 ? (
+              <p className="text-[var(--text-muted)]">
+                {t(
+                  'هنوز شاهد تأییدشده‌ای ثبت نشده است. می‌توانید از کاندیداهای خودکار پایین صفحه پیوست کنید یا با شناسه منبع اضافه نمایید.',
+                  'No confirmed evidence items attached yet. Attach from discovered candidates below or link by identifier.'
+                )}
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                {confirmedEvidence.map((item) => {
+                  const isHighlighted = highlightedEvidenceId === item.id;
+                  const traceIdFromSnap =
+                    item.source_type === 'trace' && item.source_identifier
+                      ? item.source_identifier
+                      : typeof item.snapshot_summary?.trace_id === 'string'
+                        ? item.snapshot_summary.trace_id
+                        : null;
+                  const traceParams = new URLSearchParams();
+                  if (traceIdFromSnap) {
+                    traceParams.set('tab', 'traces');
+                    traceParams.set('from', 'incident');
+                    traceParams.set('incidentId', incident.id);
+                    traceParams.set('traceId', traceIdFromSnap);
+                  }
+                  return (
+                    <div
+                      key={item.id}
+                      className={`p-3.5 rounded-lg bg-[var(--bg-surface)] border space-y-2 ${
+                        isHighlighted
+                          ? 'border-emerald-500 ring-2 ring-emerald-500/30'
+                          : 'border-[var(--border-subtle)]'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-bold">
+                            {item.source_type}
+                          </span>
+                          <span
+                            className={`font-semibold ${
+                              item.source_status === 'available'
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : item.source_status === 'restricted'
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : 'text-amber-600 dark:text-amber-400'
+                            }`}
+                          >
+                            {item.source_status}
+                          </span>
+                          {!item.redacted && item.source_identifier && (
+                            <span dir="ltr" className="text-[var(--text-muted)]">
+                              {item.source_identifier.slice(0, 28)}
+                            </span>
+                          )}
+                        </div>
+                        <span dir="ltr" className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                          {formatTimestamp(item.created_at)}
+                        </span>
+                      </div>
+                      <p className="font-semibold text-[var(--text-primary)] break-words">
+                        {item.source_label}
+                      </p>
+                      {item.evidence_note && (
+                        <p className="text-[var(--text-secondary)] break-words">
+                          {item.evidence_note}
+                        </p>
+                      )}
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]">
+                        <span className="font-mono text-[var(--text-muted)]">
+                          {item.attached_by_email || t('سیستم', 'system')}
+                          {item.source_service_name ? ` · ${item.source_service_name}` : ''}
+                          {item.source_environment_name ? ` / ${item.source_environment_name}` : ''}
+                        </span>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          {!item.redacted && traceIdFromSnap && (
+                            <Link
+                              to={`/org/${orgSlug}/observability?${traceParams.toString()}`}
+                              className="inline-flex items-center gap-1 text-sky-700 dark:text-sky-300 font-semibold hover:underline"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              <span>{t('مشاهده تریس', 'Open Trace')}</span>
+                            </Link>
+                          )}
+                          {canUpdate && !item.redacted && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setRemovingEvidenceId((cur) => (cur === item.id ? null : item.id))
+                              }
+                              className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400 font-semibold cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>{t('جداسازی', 'Detach')}</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {removingEvidenceId === item.id && (
+                        <div className="pt-2 border-t border-[var(--border-subtle)] flex flex-col sm:flex-row gap-2">
+                          <input
+                            type="text"
+                            value={removeEvidenceReason}
+                            onChange={(e) => setRemoveEvidenceReason(e.target.value)}
+                            maxLength={300}
+                            placeholder={t('دلیل جداسازی (اختیاری، برای ممیزی)', 'Reason for detaching (optional, audited)')}
+                            className="flex-1 px-2.5 py-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)]"
+                          />
+                          <button
+                            type="button"
+                            disabled={actionBusy}
+                            onClick={() => void handleConfirmRemoveEvidence(item.id)}
+                            className="px-3 py-1.5 rounded-lg bg-rose-600 text-white font-bold cursor-pointer disabled:opacity-50"
+                          >
+                            {t('تأیید جداسازی', 'Confirm Detach')}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {canUpdate && (
+              <form
+                onSubmit={handleManualAttachEvidence}
+                className="pt-4 border-t border-[var(--border-subtle)] grid grid-cols-1 md:grid-cols-12 gap-2 items-end"
+              >
+                <label className="md:col-span-3 space-y-1">
+                  <span className="text-[11px] font-bold text-[var(--text-muted)] block">
+                    {t('نوع منبع', 'Source Type')}
+                  </span>
+                  <select
+                    value={manualEvidenceType}
+                    onChange={(e) => setManualEvidenceType(e.target.value as IncidentEvidenceSourceType)}
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
+                  >
+                    <option value="log_event">{t('لاگ (log_event)', 'Log Event (log_event)')}</option>
+                    <option value="trace">{t('تریس (trace)', 'Trace (trace)')}</option>
+                    <option value="trace_span">{t('اسپن (trace_span)', 'Trace Span (trace_span)')}</option>
+                    <option value="alert">{t('هشدار (alert)', 'Alert (alert)')}</option>
+                    <option value="metric_series">{t('متریک (metric_series)', 'Metric Series (metric_series)')}</option>
+                  </select>
+                </label>
+                <label className="md:col-span-4 space-y-1">
+                  <span className="text-[11px] font-bold text-[var(--text-muted)] block">
+                    {t('شناسه منبع', 'Source Identifier')}
+                  </span>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={manualEvidenceId}
+                    onChange={(e) => setManualEvidenceId(e.target.value)}
+                    placeholder={t('UUID یا trace_id معتبر', 'Valid UUID or trace_id')}
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono"
+                  />
+                </label>
+                <label className="md:col-span-3 space-y-1">
+                  <span className="text-[11px] font-bold text-[var(--text-muted)] block">
+                    {t('یادداشت شاهد', 'Evidence Note')}
+                  </span>
+                  <input
+                    type="text"
+                    value={manualEvidenceNote}
+                    onChange={(e) => setManualEvidenceNote(e.target.value)}
+                    maxLength={500}
+                    placeholder={t('توضیح کوتاه ارتباط...', 'Short rationale...')}
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
+                  />
+                </label>
+                <button
+                  type="submit"
+                  disabled={actionBusy}
+                  className="md:col-span-2 inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{t('پیوست شاهد', 'Attach')}</span>
+                </button>
+              </form>
+            )}
+          </div>
+
           {evidence ? (
             <>
               {/* Service Health Summary */}
@@ -1742,15 +2461,23 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
                 </div>
               </div>
 
-              {/* Safe Normalized Log Events */}
+              {/* Automatically Discovered Candidate Log Events (NOT confirmed evidence) */}
               <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <h3 className="text-sm font-extrabold">
-                    {t('رویدادهای لاگ نرمال‌شده (بدون محرمانه‌های خام)', 'Normalized Log Events (Sanitized Telemetry)')} (
-                    {evidence.log_events.length})
-                  </h3>
-                  <span className="text-[11px] text-[var(--text-muted)]">
-                    {t('مقادیر خام و توکن‌ها در این نما حذف شده‌اند', 'Raw payloads & credentials excluded')}
+                  <div>
+                    <h3 className="text-sm font-extrabold">
+                      {t('کاندیداهای لاگ کشف‌شده (تأییدنشده)', 'Discovered Log Candidates (Not Confirmed Evidence)')} (
+                      {evidence.log_events.length})
+                    </h3>
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      {t(
+                        'این موارد به‌صورت خودکار بر اساس شناسه یا همپوشانی زمانی/سرویس یافت شده‌اند و تا زمان پیوست صریح، شاهد تأییدشده نیستند.',
+                        'Automatically discovered via identifier or time-window/service overlap — attach explicitly to promote to confirmed evidence.'
+                      )}
+                    </p>
+                  </div>
+                  <span className="px-2 py-0.5 rounded border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[10px] font-bold">
+                    {t('کاندیدای خودکار', 'AUTO CANDIDATE')}
                   </span>
                 </div>
                 {evidence.log_events.length === 0 ? (
@@ -1759,21 +2486,77 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
                   </p>
                 ) : (
                   <div className="divide-y divide-[var(--border-subtle)]">
-                    {evidence.log_events.map((ev) => (
-                      <div key={ev.id} className="py-2.5 first:pt-0 last:pb-0 space-y-1">
-                        <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
-                          <span className={severityToneClass(ev.severity)}>
-                            {ev.severity.toUpperCase()} · {ev.source} · {ev.environment_slug}
-                          </span>
-                          <span className="text-[var(--text-muted)] tabular-nums">
-                            {formatTimestamp(ev.occurred_at)}
-                          </span>
+                    {evidence.log_events.map((ev) => {
+                      const evTraceId = extractIncidentTraceId(ev.attributes);
+                      const classification = evidence.candidate_classifications?.[ev.id];
+                      const isIdentifierCorr =
+                        classification?.confidence_class === 'identifier_correlation' || Boolean(evTraceId);
+                      const alreadyAttached = confirmedEvidence.some(
+                        (item) =>
+                          item.source_type === 'log_event' && item.source_identifier === ev.id
+                      );
+                      const obsParams = new URLSearchParams();
+                      obsParams.set('tab', 'traces');
+                      obsParams.set('from', 'incident');
+                      obsParams.set('incidentId', incident.id);
+                      if (ev.service) obsParams.set('serviceId', ev.service);
+                      if (ev.environment) obsParams.set('environmentId', ev.environment);
+                      if (evTraceId) obsParams.set('traceId', evTraceId);
+                      return (
+                        <div key={ev.id} className="py-2.5 first:pt-0 last:pb-0 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className={severityToneClass(ev.severity)}>
+                                {ev.severity.toUpperCase()} · {ev.source} · {ev.environment_slug}
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                                  isIdentifierCorr
+                                    ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                                    : 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                                }`}
+                              >
+                                {isIdentifierCorr
+                                  ? t('همبستگی شناسه', 'identifier_correlation')
+                                  : t('همپوشانی زمانی/سرویس', 'time_window_service_overlap')}
+                              </span>
+                              {evTraceId && (
+                                <Link
+                                  to={`/org/${orgSlug}/observability?${obsParams.toString()}`}
+                                  className="px-1.5 py-0.5 rounded border border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 text-[10px] font-bold hover:underline"
+                                >
+                                  trace:{evTraceId.slice(0, 12)}
+                                </Link>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <span dir="ltr" className="text-[var(--text-muted)] tabular-nums">
+                                {formatTimestamp(ev.occurred_at)}
+                              </span>
+                              {canUpdate && (
+                                alreadyAttached ? (
+                                  <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400">
+                                    {t('پیوست شده', 'Attached')}
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={actionBusy}
+                                    onClick={() => void handleAttachEvidence('log_event', ev.id)}
+                                    className="px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                                  >
+                                    {t('پیوست به‌عنوان شاهد', 'Attach as Evidence')}
+                                  </button>
+                                )
+                              )}
+                            </div>
+                          </div>
+                          <p className="font-mono text-[11px] text-[var(--text-primary)] break-words">
+                            {ev.message}
+                          </p>
                         </div>
-                        <p className="font-mono text-[11px] text-[var(--text-primary)] break-words">
-                          {ev.message}
-                        </p>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1781,7 +2564,7 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
               {/* Metric Series & Recent Points */}
               <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
                 <h3 className="text-sm font-extrabold">
-                  {t('متریک‌های کاربردی اخیر', 'Recent Application Metric Series')} ({evidence.metric_series.length})
+                  {t('کاندیداهای سری متریک اخیر', 'Recent Metric Series Candidates')} ({evidence.metric_series.length})
                 </h3>
                 {evidence.metric_series.length === 0 ? (
                   <p className="text-[var(--text-muted)]">
@@ -1789,29 +2572,54 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
                   </p>
                 ) : (
                   <div className="divide-y divide-[var(--border-subtle)]">
-                    {evidence.metric_series.map((entry) => (
-                      <div key={entry.series.id} className="py-3 first:pt-0 last:pb-0 space-y-1.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-mono font-bold text-[var(--text-primary)]">
-                            {entry.series.name} ({entry.series.metric_type}
-                            {entry.series.unit ? `, ${entry.series.unit}` : ''})
-                          </span>
-                          <span className="font-mono tabular-nums text-[var(--text-secondary)]">
-                            {t('آخرین مقدار:', 'Latest:')} {entry.series.last_value ?? '—'} @{' '}
-                            {formatTimestamp(entry.series.last_point_at)}
-                          </span>
-                        </div>
-                        {entry.recent_points.length > 0 && (
-                          <div className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums flex flex-wrap gap-x-3 gap-y-1">
-                            {entry.recent_points.map((pt) => (
-                              <span key={pt.id}>
-                                {formatTimestamp(pt.timestamp)}: {pt.value}
+                    {evidence.metric_series.map((entry) => {
+                      const alreadyAttached = confirmedEvidence.some(
+                        (item) =>
+                          item.source_type === 'metric_series' &&
+                          item.source_identifier === entry.series.id
+                      );
+                      return (
+                        <div key={entry.series.id} className="py-3 first:pt-0 last:pb-0 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-mono font-bold text-[var(--text-primary)]">
+                              {entry.series.name} ({entry.series.metric_type}
+                              {entry.series.unit ? `, ${entry.series.unit}` : ''})
+                            </span>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span dir="ltr" className="font-mono tabular-nums text-[var(--text-secondary)]">
+                                {t('آخرین مقدار:', 'Latest:')} {entry.series.last_value ?? '—'} @{' '}
+                                {formatTimestamp(entry.series.last_point_at)}
                               </span>
-                            ))}
+                              {canUpdate && (
+                                alreadyAttached ? (
+                                  <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400">
+                                    {t('پیوست شده', 'Attached')}
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={actionBusy}
+                                    onClick={() => void handleAttachEvidence('metric_series', entry.series.id)}
+                                    className="px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                                  >
+                                    {t('پیوست به‌عنوان شاهد', 'Attach as Evidence')}
+                                  </button>
+                                )
+                              )}
+                            </div>
                           </div>
-                        )}
-                      </div>
-                    ))}
+                          {entry.recent_points.length > 0 && (
+                            <div className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums flex flex-wrap gap-x-3 gap-y-1">
+                              {entry.recent_points.map((pt) => (
+                                <span key={pt.id}>
+                                  {formatTimestamp(pt.timestamp)}: {pt.value}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1869,33 +2677,87 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
           )}
 
           <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
-            <h3 className="text-sm font-extrabold">{t('خط زمانی ممیزی رخداد', 'Incident Audit Timeline')}</h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-extrabold">
+                {t('خط زمانی ممیزی رخداد', 'Incident Audit Timeline')} ({timeline.length}/{timelineTotal || timeline.length})
+              </h3>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { id: 'all', label: t('همه', 'All') },
+                    { id: 'notes', label: t('یادداشت‌ها', 'Notes') },
+                    { id: 'evidence', label: t('شواهد', 'Evidence') },
+                    { id: 'system', label: t('سیستم', 'System') },
+                  ] as const
+                ).map((flt) => (
+                  <button
+                    key={flt.id}
+                    type="button"
+                    onClick={() => {
+                      setTimelineGroup(flt.id);
+                      void loadTimelinePage(flt.id, 0, false);
+                    }}
+                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                      timelineGroup === flt.id
+                        ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    {flt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
             {timeline.length === 0 ? (
               <p className="text-[var(--text-muted)]">{t('رویدادی ثبت نشده است.', 'No timeline events recorded.')}</p>
             ) : (
               <div className="space-y-3">
-                {timeline.map((ev) => (
-                  <div
-                    key={ev.id}
-                    className="p-3.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-1"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-mono font-bold text-emerald-700 dark:text-emerald-300">
-                        {ev.event_type}
-                      </span>
-                      <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums flex items-center gap-1">
-                        <Clock className="w-3 h-3" />
-                        {formatTimestamp(ev.occurred_at)}
-                      </span>
+                {timeline.map((ev) => {
+                  const actorBadge = classifyActorKindLabel(ev, t);
+                  return (
+                    <div
+                      key={ev.id}
+                      className="p-3.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-1"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono font-bold text-emerald-700 dark:text-emerald-300">
+                            {ev.event_type}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${actorBadge.toneClass}`}
+                          >
+                            {actorBadge.label}
+                          </span>
+                        </div>
+                        <span dir="ltr" className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums flex items-center gap-1">
+                          <Clock className="w-3 h-3" />
+                          {formatTimestamp(ev.occurred_at)}
+                        </span>
+                      </div>
+                      <p className="text-[var(--text-primary)] break-words">{ev.summary}</p>
+                      {ev.actor_email && (
+                        <span dir="ltr" className="font-mono text-[11px] text-[var(--text-muted)] block">
+                          {ev.actor_email}
+                        </span>
+                      )}
                     </div>
-                    <p className="text-[var(--text-primary)]">{ev.summary}</p>
-                    {ev.actor_email && (
-                      <span className="font-mono text-[11px] text-[var(--text-muted)] block">
-                        {ev.actor_email}
-                      </span>
-                    )}
+                  );
+                })}
+                {timelineHasMore && (
+                  <div className="flex justify-center pt-1">
+                    <button
+                      type="button"
+                      disabled={timelineLoadingMore}
+                      onClick={() => void loadTimelinePage(timelineGroup, timeline.length, true)}
+                      className="px-4 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] font-bold cursor-pointer disabled:opacity-50"
+                    >
+                      {timelineLoadingMore
+                        ? t('در حال بارگذاری...', 'Loading...')
+                        : t('نمایش موارد بیشتر', 'Load More Events')}
+                    </button>
                   </div>
-                ))}
+                )}
               </div>
             )}
           </div>
@@ -1963,6 +2825,27 @@ export const LiveIncidentDetailView: React.FC<LiveIncidentDetailViewProps> = ({
             )}
           </div>
         </div>
+      )}
+
+      {/* TAB: Action Items & Follow-up Verification */}
+      {activeTab === 'action_items' && (
+        <LiveIncidentActionItemsTab
+          orgSlug={orgSlug}
+          incident={incident}
+          members={members}
+          canEdit={canEditPostmortem || hasPerm('incident.investigate')}
+          canVerify={hasPerm('incident.resolve') || hasPerm('incident.close') || hasPerm('incident.update')}
+          onUpdated={refreshTimelineAndEvidence}
+        />
+      )}
+
+      {/* TAB: L5 Recurrence Analysis & Action Effectiveness */}
+      {activeTab === 'recurrence' && (
+        <LiveIncidentRecurrenceTab
+          orgSlug={orgSlug}
+          incident={incident}
+          onUpdated={refreshTimelineAndEvidence}
+        />
       )}
 
       {/* TAB 5: Secure Expert Collaboration */}

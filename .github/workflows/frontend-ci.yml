@@ -1,0 +1,91 @@
+name: Frontend CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - develop
+    paths:
+      - "src/**"
+      - "index.html"
+      - "package.json"
+      - "bun.lock"
+      - "tsconfig.json"
+      - "vite.config.ts"
+      - "vercel.json"
+      - ".github/workflows/frontend-ci.yml"
+  pull_request:
+    paths:
+      - "src/**"
+      - "index.html"
+      - "package.json"
+      - "bun.lock"
+      - "tsconfig.json"
+      - "vite.config.ts"
+      - "vercel.json"
+      - ".github/workflows/frontend-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  frontend-verify:
+    name: Typecheck, Tests & Production Build (Bun)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
+      - name: Install dependencies (frozen lockfile)
+        id: install
+        run: bun install --frozen-lockfile
+
+      - name: TypeScript check (tsc --noEmit)
+        id: typecheck
+        run: bun run lint
+
+      - name: Custom test runner (tsx src/tests/runTests.ts)
+        id: custom-tests
+        run: bun run test
+
+      - name: Full Vitest suite
+        id: vitest
+        run: bunx vitest run
+
+      - name: Vite production build
+        id: build
+        run: bun run build
+
+      - name: Write verification summary
+        if: always()
+        env:
+          OUTCOME_INSTALL: ${{ steps.install.outcome }}
+          OUTCOME_TYPECHECK: ${{ steps.typecheck.outcome }}
+          OUTCOME_CUSTOM: ${{ steps.custom-tests.outcome }}
+          OUTCOME_VITEST: ${{ steps.vitest.outcome }}
+          OUTCOME_BUILD: ${{ steps.build.outcome }}
+        run: |
+          {
+            echo "## Frontend CI Verification Summary"
+            echo ""
+            echo "| Step | Check | Outcome |"
+            echo "|---|---|---|"
+            echo "| 1 | \`bun install --frozen-lockfile\` | \`${OUTCOME_INSTALL:-skipped}\` |"
+            echo "| 2 | TypeScript check (\`bun run lint\`) | \`${OUTCOME_TYPECHECK:-skipped}\` |"
+            echo "| 3 | Custom test runner (\`bun run test\`) | \`${OUTCOME_CUSTOM:-skipped}\` |"
+            echo "| 4 | Vitest suite (\`bunx vitest run\`) | \`${OUTCOME_VITEST:-skipped}\` |"
+            echo "| 5 | Production build (\`bun run build\`) | \`${OUTCOME_BUILD:-skipped}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

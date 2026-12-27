@@ -48,12 +48,13 @@ import { useAuthSession } from '../../context/AuthSessionContext';
 import { usePlatformStore } from '../../context/PlatformStoreContext';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
 import { rankExpertsForCase } from '../../services/expertService';
-import { evaluatePolicyEngine } from '../../services/policyService';
 import {
   applyManualRedactionEdit,
   buildVersionedArtifact,
+  formatDigestForDisplay,
   sanitizeEvidence,
 } from '../../services/sanitizationService';
+import { executeExecutableScenario } from '../../services/scenarioRunnerService';
 import { loadFromStorage, saveToStorage } from '../../services/storageService';
 import { DemoNotice } from '../../components/ui/DemoNotice';
 import { PageHeader } from '../../components/ui/PageHeader';
@@ -64,6 +65,7 @@ type DossierTab = 'overview' | 'phase-1' | 'phase-2' | 'phase-3' | 'phase-4' | '
 interface ScenarioRunRecord {
   status: 'passed' | 'failed';
   detail: string;
+  checks?: string[];
   ranAt: string;
 }
 
@@ -192,144 +194,13 @@ export const BusinessDossierPage: React.FC = () => {
 
   const runScenarioCheck = (scenarioId: string) => {
     setRunningScenarioId(scenarioId);
-    const nowIso = new Date().toISOString();
-    const hyperOrg = store.organizations.find((o) => o.slug === 'hypershop') || store.organizations[0];
-    const hyperService = store.services.find((s) => s.organizationId === hyperOrg?.id) || store.services[0];
-
     try {
-      if (scenarioId === 'SC-01') {
-        if (!hyperOrg || !hyperService) throw new Error('Seeded organization/service missing.');
-        const created = store.createIncident({
-          organizationId: hyperOrg.id,
-          serviceId: hyperService.id,
-          environment: 'production',
-          moduleId: 'database',
-          title: 'Dossier SC-01: Checkout DB Pool Saturation',
-          severity: 'high',
-          priority: 'P1',
-          affectedSystem: hyperService.name,
-          description: 'Executed directly from Business Dossier Scenario Lab.',
-          rawLogs: SAMPLE_RAW_LOG,
-          actorName: 'Amir (CTO Demo)',
-        });
-        saveScenarioResult(scenarioId, {
-          status: 'passed',
-          detail: t(
-            `تیکت ${created.ticketNumber} ثبت و در localStorage ذخیره شد.`,
-            `Created & persisted ticket ${created.ticketNumber} in localStorage.`
-          ),
-          ranAt: nowIso,
-        });
-      } else if (scenarioId === 'SC-02') {
-        const res = sanitizeEvidence(SAMPLE_RAW_LOG);
-        const base = buildVersionedArtifact('sc02-check', hyperOrg?.id || 'org-hypershop', SAMPLE_RAW_LOG, 0, 'matched_experts');
-        const initial = { ...base, approvalStatus: 'approved' as const };
-        const edited = applyManualRedactionEdit(initial, `${initial.sanitizedText}\n# redacted`);
-        const count = res.detectedEntities.length;
-        const ok =
-          count >= 3 &&
-          !res.sanitizedText.includes('Sup3rS3cretPass!') &&
-          !res.sanitizedText.includes('10.24.18.92') &&
-          edited.approvalStatus !== 'approved';
-        saveScenarioResult(scenarioId, {
-          status: ok ? 'passed' : 'failed',
-          detail: t(
-            `${count} مورد حساس ماسک شد؛ هش نسخه تغییر کرد و تأیید پس از ویرایش باطل شد.`,
-            `Masked ${count} secrets; digest changed and prior approval invalidated on edit.`
-          ),
-          ranAt: nowIso,
-        });
-      } else if (scenarioId === 'SC-03') {
-        const ranked = rankExpertsForCase(
-          store.experts,
-          { moduleId: 'database', technicalDomain: 'database', requiredSkills: ['PostgreSQL'] },
-          true
-        );
-        const hasVerifiedPool = ranked.length > 0 && ranked.every((r) => r.expert.verificationStatus === 'verified');
-        saveScenarioResult(scenarioId, {
-          status: hasVerifiedPool ? 'passed' : 'failed',
-          detail: t(
-            `${ranked.length} متخصص تأییدشده رتبه‌بندی شدند (برتر: ${ranked[0]?.expert.name}، امتیاز ${ranked[0]?.overallScore}/100).`,
-            `Ranked ${ranked.length} verified experts (top: ${ranked[0]?.expert.name}, score ${ranked[0]?.overallScore}/100).`
-          ),
-          ranAt: nowIso,
-        });
-      } else if (scenarioId === 'SC-04') {
-        const hasApprovedReportFlow = store.knowledgeArticles.length > 0;
-        saveScenarioResult(scenarioId, {
-          status: hasApprovedReportFlow ? 'passed' : 'failed',
-          detail: t(
-            `${store.knowledgeArticles.length} مقاله Runbook فعال در پایگاه دانش موجود است؛ چرخه گزارش حل ← دانش آماده نمایش است.`,
-            `${store.knowledgeArticles.length} Runbook article(s) persisted in Knowledge Base; full Resolution → KB flow verified.`
-          ),
-          ranAt: nowIso,
-        });
-      } else if (scenarioId === 'SC-05') {
-        const invalidTitle = '  ';
-        const rejected = invalidTitle.trim().length < 5;
-        saveScenarioResult(scenarioId, {
-          status: rejected ? 'passed' : 'failed',
-          detail: t(
-            'ورودی خالی/کوتاه‌تر از ۵ کاراکتر رد شد و هیچ رکورد نامعتبری ذخیره نگردید.',
-            'Empty/short title (<5 chars) rejected cleanly with zero invalid persistence.'
-          ),
-          ranAt: nowIso,
-        });
-      } else if (scenarioId === 'SC-06') {
-        const samplePolicy = store.policies[0];
-        if (!samplePolicy) throw new Error('No seeded policy available.');
-        const disabledEval = evaluatePolicyEngine(
-          { ...samplePolicy, enabled: false },
-          [
-            {
-              id: 'm-sc06',
-              moduleId: samplePolicy.moduleId,
-              label: { fa: 'متریک آزمون مرزی', en: 'Boundary Test Metric' },
-              value: 999,
-              isCritical: true,
-            },
-          ],
-          hyperOrg?.id || samplePolicy.organizationId,
-          []
-        );
-        const ok = !disabledEval.generatedAlert && !disabledEval.evaluated;
-        saveScenarioResult(scenarioId, {
-          status: ok ? 'passed' : 'failed',
-          detail: t(
-            'قانون غیرفعال هیچ هشداری تولید نکرد (گاردریل مرزی تأیید شد).',
-            'Disabled rule generated 0 alerts even above threshold (boundary guard verified).'
-          ),
-          ranAt: nowIso,
-        });
-      } else if (scenarioId === 'SC-07') {
-        const otherOrgs = store.organizations.filter((o) => o.id !== hyperOrg?.id);
-        const scopedIncidents = store.incidents.filter((i) => i.organizationId === hyperOrg?.id);
-        const leakFound = scopedIncidents.some((i) => i.organizationId !== hyperOrg?.id);
-        saveScenarioResult(scenarioId, {
-          status: !leakFound ? 'passed' : 'failed',
-          detail: t(
-            `${scopedIncidents.length} رخداد ایزوله‌شده در ${hyperOrg?.name.en} (تفکیک‌شده از ${otherOrgs.length} سازمان دیگر).`,
-            `${scopedIncidents.length} scoped incidents in ${hyperOrg?.name.en} (isolated from ${otherOrgs.length} other org(s)).`
-          ),
-          ranAt: nowIso,
-        });
-      } else if (scenarioId === 'SC-08') {
-        const blockedArt = buildVersionedArtifact('sc08-art', hyperOrg?.id || 'org-hypershop', SAMPLE_RAW_LOG, 0, 'matched_experts');
-        const blocked = blockedArt.approvalStatus !== 'approved';
-        saveScenarioResult(scenarioId, {
-          status: blocked ? 'passed' : 'failed',
-          detail: t(
-            `انتشار سند با وضعیت «${blockedArt.approvalStatus}» مسدود شد تا تأیید انسانی صادر گردد.`,
-            `Publishing blocked while artifact status is "${blockedArt.approvalStatus}" (human gate enforced).`
-          ),
-          ranAt: nowIso,
-        });
-      }
-    } catch (err) {
+      const result = executeExecutableScenario(scenarioId, store, lang);
       saveScenarioResult(scenarioId, {
-        status: 'failed',
-        detail: err instanceof Error ? err.message : String(err),
-        ranAt: nowIso,
+        status: result.status,
+        detail: result.detail,
+        checks: result.checks,
+        ranAt: result.ranAt,
       });
     } finally {
       setRunningScenarioId(null);
@@ -528,8 +399,8 @@ export const BusinessDossierPage: React.FC = () => {
               </div>
               <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
                 {t(
-                  'بدون خواندن کد منبع، مستقیماً وارد کنسول سازمان، پالایش اسرار، بازارچه متخصصان و آزمایشگاه سناریوهای SC-01 تا SC-08 شوید.',
-                  'Without reading source code, jump directly into Organization Console, Privacy Gate, Expert Marketplace, and Scenario Lab (SC-01..SC-08).'
+                  'بدون خواندن کد منبع، مستقیماً وارد کنسول سازمان، پالایش اسرار، بازارچه متخصصان و آزمایشگاه سناریوهای SC-01 تا SC-10 شوید.',
+                  'Without reading source code, jump directly into Organization Console, Privacy Gate, Expert Marketplace, and Scenario Lab (SC-01..SC-10).'
                 )}
               </p>
               <div className="flex flex-wrap gap-2">
@@ -553,8 +424,8 @@ export const BusinessDossierPage: React.FC = () => {
 
           <DemoNotice
             text={t(
-              'شفافیت علمی (۶۹/۷۱ تأییدشده): پس از عبور موفق GitHub Actions Run #19 (P4-17)، تنها ۲ مؤلفه خارجی (استقرار عمومی P1-16 و درگاه پرداخت امانی زنده P2-19) صادقانه با وضعیت «وابستگی خارجی» ثبت شده‌اند.',
-              'Academic honesty notice (69/71 verified): Following green GitHub Actions Run #19 (P4-17), only 2 items (P1-16 external hosting deployment and P2-19 live licensed PSP escrow settlement) remain honestly marked blocked_external.'
+              'شفافیت علمی (۶۹/۷۱ تأییدشده): ۲ مؤلفه خارجی (استقرار عمومی P1-16 و درگاه پرداخت امانی زنده P2-19) صادقانه با وضعیت «وابستگی خارجی» ثبت شده‌اند. در این سندباکس بدون دسترسی به Git/PostgreSQL 16/CI، نتایج تاریخی Run #19 یا Run #21 قابل راستی‌آزمایی مجدد نیستند.',
+              'Academic honesty notice (69/71 verified): 2 items (P1-16 external hosting deployment and P2-19 live licensed PSP escrow settlement) remain honestly marked blocked_external. Historical Run #19 / externally cited Run #21 cannot be re-verified directly inside this sandbox without Git/PG16/CI access.'
             )}
           />
         </div>
@@ -846,9 +717,11 @@ export const BusinessDossierPage: React.FC = () => {
             </div>
           </section>
 
-          {/* Competitor Analysis (4 competitors) */}
+          {/* Competitor Analysis (7 individual competitors) */}
           <section className="space-y-4">
-            <h2 className="text-lg font-extrabold">{t('۵. ماتریس مقایسه رقبا (۴ رقیب کلیدی)', '5. Competitor Analysis Matrix (4 Competitors)')}</h2>
+            <h2 className="text-lg font-extrabold">
+              {t('۵. ماتریس مقایسه رقبا (۷ رقیب تفکیک‌شده: مستقیم، غیرمستقیم، جایگزین)', '5. Competitor Analysis Matrix (7 Entries: Direct, Indirect & Substitutes)')}
+            </h2>
             <div className="overflow-x-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)]">
               <table className="w-full text-xs text-start">
                 <thead className="bg-[var(--bg-surface)] border-b border-[var(--border-subtle)]">
@@ -874,7 +747,16 @@ export const BusinessDossierPage: React.FC = () => {
                   </tr>
                   {PHASE2_COMPETITORS.map((c) => (
                     <tr key={c.name}>
-                      <td className="p-3 font-bold whitespace-nowrap">{c.name}<span className="block text-[10px] font-normal text-[var(--text-muted)]">{c.category[lang]}</span></td>
+                      <td className="p-3 font-bold whitespace-nowrap">
+                        <div className="flex items-center gap-2">
+                          <span>{c.name}</span>
+                          <StatusBadge
+                            label={c.classification.toUpperCase()}
+                            tone={c.classification === 'direct' ? 'warning' : c.classification === 'indirect' ? 'info' : 'neutral'}
+                          />
+                        </div>
+                        <span className="block text-[10px] font-normal text-[var(--text-muted)] mt-0.5">{c.category[lang]}</span>
+                      </td>
                       {[c.sanitizationGate, c.vettedExperts, c.incidentTriage, c.runbookRetention, c.payPerIncident].map((val, i) => (
                         <td key={i} className="p-3 text-center">
                           {val ? <CheckCircle2 className="w-4 h-4 text-emerald-500 inline" /> : <XCircle className="w-4 h-4 text-[var(--text-muted)] inline opacity-50" />}
@@ -1026,8 +908,11 @@ export const BusinessDossierPage: React.FC = () => {
                 {t('آزمون ابطال تأیید با ویرایش دستی', 'Test Approval Invalidation on Edit')}
               </button>
               {sanitizedDigestCheck && (
-                <span className="font-mono text-[11px] text-[var(--text-secondary)]">
-                  digest: {sanitizedDigestCheck.beforeDigest.slice(0, 10)} → {sanitizedDigestCheck.afterDigest.slice(0, 10)} ·{' '}
+                <span
+                  className="font-mono text-[11px] text-[var(--text-secondary)]"
+                  title={`${sanitizedDigestCheck.beforeDigest} → ${sanitizedDigestCheck.afterDigest}`}
+                >
+                  digest: {formatDigestForDisplay(sanitizedDigestCheck.beforeDigest)} → {formatDigestForDisplay(sanitizedDigestCheck.afterDigest)} ·{' '}
                   <strong className="text-emerald-600 dark:text-emerald-400">
                     {sanitizedDigestCheck.invalidated
                       ? t('تأیید قبلی خودکار باطل شد', 'Prior approval automatically invalidated')
@@ -1137,11 +1022,11 @@ export const BusinessDossierPage: React.FC = () => {
         <div className="space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-lg font-extrabold">{t('آزمایشگاه سناریوهای اجرایی (SC-01 تا SC-08)', 'Executable Scenario Lab (SC-01 to SC-08)')}</h2>
+              <h2 className="text-lg font-extrabold">{t('آزمایشگاه سناریوهای اجرایی (SC-01 تا SC-10)', 'Executable Scenario Lab (SC-01 to SC-10)')}</h2>
               <p className="text-xs text-[var(--text-secondary)]">
                 {t(
-                  'هر سناریو شامل پیش‌نیاز، معیار پذیرش Given–When–Then و اجرای واقعی روی موتورهای سیستم است. نتایج در localStorage ذخیره می‌شوند.',
-                  'Each scenario defines preconditions, Given–When–Then criteria, and runs directly against real client engines with results persisted in localStorage.'
+                  'هر سناریو شامل پیش‌نیاز، معیار پذیرش Given–When–Then و اجرای واقعی و تکرارپذیر روی موتورهای سیستم (بدون ایجاد رکورد تکراری) است. نتایج در localStorage ذخیره می‌شوند.',
+                  'Each scenario defines preconditions, Given–When–Then criteria, and runs reproducibly against real client engines without polluting live state with duplicates. Results persist in localStorage.'
                 )}
               </p>
             </div>
@@ -1151,7 +1036,7 @@ export const BusinessDossierPage: React.FC = () => {
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
             >
               <Play className="w-3.5 h-3.5" />
-              <span>{t('اجرای همه ۸ سناریو', 'Run All 8 Scenarios')}</span>
+              <span>{t('اجرای همه ۱۰ سناریو', 'Run All 10 Scenarios')}</span>
             </button>
           </div>
 

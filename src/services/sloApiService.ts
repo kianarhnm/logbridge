@@ -18,7 +18,7 @@ import type {
 } from './dependencyApiService';
 
 export type SloType = 'availability' | 'error_rate' | 'latency';
-export type SloStatus = 'active' | 'archived';
+export type SloStatus = 'active' | 'paused' | 'archived';
 export type SloDataStatus =
   | 'healthy'
   | 'warning'

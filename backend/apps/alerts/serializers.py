@@ -7,6 +7,8 @@ from rest_framework import serializers
 
 from apps.alerts.models import (
     Alert,
+    AlertDuplicateLink,
+    AlertGroupMembership,
     AlertRule,
     AlertRuleEvaluation,
     AlertSuppressionRule,
@@ -494,3 +496,67 @@ class AlertGroupSerializer(serializers.Serializer):
     def get_alerts(self, obj: dict[str, object]) -> list[dict[str, object]]:
         alerts = obj.get("alerts") or []
         return AlertSerializer(alerts, many=True, context=self.context).data
+
+
+# ---------------------------------------------------------------------------
+# L7 Alert Intelligence Request Serializers
+# ---------------------------------------------------------------------------
+
+
+class AlertDuplicateDecisionSerializer(serializers.Serializer):
+    """Validated payload for explicit operator duplicate/false-positive decisions."""
+
+    target_alert_id = serializers.UUIDField()
+    classification = serializers.ChoiceField(choices=AlertDuplicateLink.Classification.choices)
+    is_false_positive_confirmed = serializers.BooleanField(default=False, required=False)
+    operator_note = serializers.CharField(max_length=1000, required=False, allow_blank=True, default="")
+
+
+class AlertCreateIncidentSerializer(serializers.Serializer):
+    """Validated payload for controlled incident creation from an Alert."""
+
+    title = serializers.CharField(max_length=240, required=False, allow_blank=True, default="")
+    description = serializers.CharField(max_length=4000, required=False, allow_blank=True, default="")
+    priority = serializers.ChoiceField(
+        choices=[("P1", "P1"), ("P2", "P2"), ("P3", "P3"), ("P4", "P4")],
+        required=False,
+        allow_null=True,
+        default=None,
+    )
+
+
+class AlertLinkIncidentSerializer(serializers.Serializer):
+    """Validated payload for linking an Alert to an existing Incident."""
+
+    incident_id = serializers.UUIDField()
+    reason = serializers.CharField(max_length=300, required=False, allow_blank=True, default="")
+
+
+class AlertPersistedGroupCreateSerializer(serializers.Serializer):
+    """Validated payload for creating or updating a persisted explainable AlertGroup."""
+
+    group_key = serializers.CharField(max_length=255)
+    title = serializers.CharField(max_length=240)
+    alert_ids = serializers.ListField(
+        child=serializers.UUIDField(),
+        min_length=1,
+        max_length=50,
+    )
+    correlation_basis = serializers.CharField(
+        max_length=64,
+        required=False,
+        default="structured_signals",
+    )
+    summary_notes = serializers.CharField(max_length=1000, required=False, allow_blank=True, default="")
+
+
+class AlertGroupMemberDecideSerializer(serializers.Serializer):
+    """Validated payload for explicit operator confirm/reject on AlertGroupMembership."""
+
+    alert_id = serializers.UUIDField()
+    relationship_classification = serializers.ChoiceField(
+        choices=AlertGroupMembership.RelationshipClassification.choices
+    )
+    decision = serializers.ChoiceField(choices=[("confirm", "Confirm"), ("reject", "Reject")])
+    operator_note = serializers.CharField(max_length=1000)
+

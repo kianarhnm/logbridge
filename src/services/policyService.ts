@@ -11,12 +11,15 @@ import {
   PolicyExecutionRecord,
 } from '../types';
 
+export type PolicyEvaluationState = 'MET' | 'NOT_MET' | 'INSUFFICIENT_DATA';
+
 export interface PolicyEvaluationResult {
   policyId: string;
   policyName: string;
   enabled: boolean;
   evaluated: boolean;
   condition: string;
+  evaluationState: PolicyEvaluationState;
   conditionMet: boolean;
   metricCurrentValue?: string;
   message: { fa: string; en: string };
@@ -36,9 +39,9 @@ function parseMetricNumeric(value: string | number): number {
 export function evaluateCondition(
   policy: CategoryPolicy,
   metrics: CategoryMetric[]
-): { conditionMet: boolean; currentValStr: string } {
+): { evaluationState: PolicyEvaluationState; conditionMet: boolean; currentValStr: string } {
   if (!policy.enabled) {
-    return { conditionMet: false, currentValStr: 'Disabled' };
+    return { evaluationState: 'NOT_MET', conditionMet: false, currentValStr: 'Disabled' };
   }
 
   const condLower = policy.triggerCondition.toLowerCase();
@@ -71,11 +74,11 @@ export function evaluateCondition(
   }
 
   if (!relevantMetric) {
-    relevantMetric = metrics.find((m) => m.moduleId === policy.moduleId) || metrics[0];
+    relevantMetric = metrics.find((m) => m.moduleId === policy.moduleId);
   }
 
   if (!relevantMetric) {
-    return { conditionMet: true, currentValStr: 'Simulated Threshold Breach' };
+    return { evaluationState: 'INSUFFICIENT_DATA', conditionMet: false, currentValStr: 'Insufficient Data' };
   }
 
   const numericVal = parseMetricNumeric(relevantMetric.value);
@@ -85,18 +88,24 @@ export function evaluateCondition(
     const thresholdMatch = condLower.match(/>\s*([0-9.]+)/);
     if (thresholdMatch) {
       const threshold = parseFloat(thresholdMatch[1]);
-      return { conditionMet: numericVal > threshold, currentValStr };
+      const met = numericVal > threshold;
+      return { evaluationState: met ? 'MET' : 'NOT_MET', conditionMet: met, currentValStr };
     }
   } else if (condLower.includes('<')) {
     const thresholdMatch = condLower.match(/<\s*([0-9.]+)/);
     if (thresholdMatch) {
       const threshold = parseFloat(thresholdMatch[1]);
-      return { conditionMet: numericVal < threshold, currentValStr };
+      const met = numericVal < threshold;
+      return { evaluationState: met ? 'MET' : 'NOT_MET', conditionMet: met, currentValStr };
     }
   }
 
   const isTriggered = !!(relevantMetric.isCritical || relevantMetric.isWarning);
-  return { conditionMet: isTriggered, currentValStr };
+  return {
+    evaluationState: isTriggered ? 'MET' : 'NOT_MET',
+    conditionMet: isTriggered,
+    currentValStr,
+  };
 }
 
 export function evaluatePolicyEngine(
@@ -122,6 +131,7 @@ export function evaluatePolicyEngine(
       enabled: false,
       evaluated: false,
       condition: policy.triggerCondition,
+      evaluationState: 'NOT_MET',
       conditionMet: false,
       message: {
         fa: `سیاست ${policy.id} غیرفعال است و هیچ هشداری صادر نمی‌شود.`,
@@ -135,9 +145,39 @@ export function evaluatePolicyEngine(
     };
   }
 
-  const { conditionMet, currentValStr } = evaluateCondition(policy, metrics);
+  const { evaluationState, currentValStr } = evaluateCondition(policy, metrics);
 
-  if (!conditionMet) {
+  if (evaluationState === 'INSUFFICIENT_DATA') {
+    const record: PolicyExecutionRecord = {
+      id: `exec-${Date.now()}`,
+      timestamp,
+      status: 'insufficient_data',
+      metricValue: currentValStr,
+      actionResult: 'Insufficient matching telemetry to evaluate policy.',
+    };
+
+    return {
+      policyId: policy.id,
+      policyName: policy.name.en,
+      enabled: true,
+      evaluated: true,
+      condition: policy.triggerCondition,
+      evaluationState: 'INSUFFICIENT_DATA',
+      conditionMet: false,
+      metricCurrentValue: currentValStr,
+      message: {
+        fa: `شرط ${policy.triggerCondition} قابل ارزیابی نیست: داده تله‌متری مرتبط برای این ماژول موجود نیست (وضعیت سالم فرض نشد).`,
+        en: `Condition ${policy.triggerCondition} could not be evaluated: insufficient telemetry for this module (not treated as healthy).`,
+      },
+      actionResult: {
+        fa: 'بدون هشدار؛ نیازمند دریافت متریک معتبر برای ارزیابی.',
+        en: 'No alert emitted; awaiting matching telemetry metric.',
+      },
+      executionRecord: record,
+    };
+  }
+
+  if (evaluationState === 'NOT_MET') {
     const record: PolicyExecutionRecord = {
       id: `exec-${Date.now()}`,
       timestamp,
@@ -152,6 +192,7 @@ export function evaluatePolicyEngine(
       enabled: true,
       evaluated: true,
       condition: policy.triggerCondition,
+      evaluationState: 'NOT_MET',
       conditionMet: false,
       metricCurrentValue: currentValStr,
       message: {
@@ -185,6 +226,7 @@ export function evaluatePolicyEngine(
       enabled: true,
       evaluated: true,
       condition: policy.triggerCondition,
+      evaluationState: 'MET',
       conditionMet: true,
       metricCurrentValue: currentValStr,
       message: {
@@ -273,6 +315,7 @@ export function evaluatePolicyEngine(
     enabled: true,
     evaluated: true,
     condition: policy.triggerCondition,
+    evaluationState: 'MET',
     conditionMet: true,
     metricCurrentValue: currentValStr,
     message: {

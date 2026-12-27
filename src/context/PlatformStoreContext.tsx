@@ -79,6 +79,10 @@ import {
   buildVersionedArtifact,
 } from '../services/sanitizationService';
 import { getDefaultModulesForRole } from '../services/rbacService';
+import {
+  checkPublishEligibility,
+  evaluateIncidentTransition,
+} from '../services/workflowService';
 
 export interface StoreSnapshot {
   organizations: Organization[];
@@ -687,12 +691,9 @@ export const PlatformStoreProvider: React.FC<{ children: React.ReactNode }> = ({
     const inc = snapshot.incidents.find((i) => i.id === incidentId);
     if (!inc) return { ok: false, reason: 'Incident not found' };
 
-    const allowed = INCIDENT_TRANSITIONS[inc.status] || [];
-    if (!allowed.includes(nextStatus)) {
-      return {
-        ok: false,
-        reason: `Transition ${inc.status} -> ${nextStatus} is not permitted by lifecycle policy.`,
-      };
+    const transitionCheck = evaluateIncidentTransition(inc.status, nextStatus);
+    if (!transitionCheck.ok) {
+      return transitionCheck;
     }
 
     const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 16);
@@ -936,9 +937,9 @@ export const PlatformStoreProvider: React.FC<{ children: React.ReactNode }> = ({
     if (!req) return { ok: false, error: 'Request not found.' };
 
     const art = snapshot.artifacts.find((a) => a.id === req.sanitizedArtifactId);
-    if (!art) return { ok: false, error: 'Linked sanitized artifact missing.' };
-    if (art.dirtySinceApproval) {
-      return { ok: false, error: 'Artifact edited after last approval — re-approve sanitization first.' };
+    const eligibility = checkPublishEligibility(art);
+    if (!eligibility.ok || !art) {
+      return { ok: false, error: eligibility.error || 'Artifact is not eligible for publishing.' };
     }
 
     const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 16);

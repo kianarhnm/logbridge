@@ -182,7 +182,7 @@ export interface CategoryMetric {
 export interface PolicyExecutionRecord {
   id: string;
   timestamp: string;
-  status: 'passed' | 'tripped' | 'suppressed' | 'disabled';
+  status: 'passed' | 'tripped' | 'suppressed' | 'disabled' | 'insufficient_data';
   metricValue: string;
   actionResult: string;
 }
@@ -203,7 +203,7 @@ export interface CategoryPolicy {
   severity: IncidentSeverity;
   enabled: boolean;
   lastExecutionTime?: string;
-  lastExecutionResult?: 'success' | 'failed' | 'tripped' | 'passed' | 'suppressed';
+  lastExecutionResult?: 'success' | 'failed' | 'tripped' | 'passed' | 'suppressed' | 'insufficient_data';
   executionHistory?: PolicyExecutionRecord[];
   executionCount: number;
   whyExists: BilingualText;

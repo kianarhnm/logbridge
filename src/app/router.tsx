@@ -149,6 +149,11 @@ const OrgPoliciesPage = lazyWithRetry(() =>
 const OrgSlosPage = lazyWithRetry(() =>
   import('../pages/organization/OrgSlosPage').then((m) => ({ default: m.OrgSlosPage }))
 );
+const OrgServiceReliabilityPage = lazyWithRetry(() =>
+  import('../pages/organization/OrgServiceReliabilityPage').then((m) => ({
+    default: m.OrgServiceReliabilityPage,
+  }))
+);
 const OrgSanitizationPage = lazyWithRetry(() =>
   import('../pages/organization/OrgPrivacyAndExpertPages').then((m) => ({ default: m.OrgSanitizationPage }))
 );
@@ -169,6 +174,12 @@ const OrgDependenciesPage = lazyWithRetry(() =>
 );
 const OrgChangesPage = lazyWithRetry(() =>
   import('../pages/organization/OrgChangesPage').then((m) => ({ default: m.OrgChangesPage }))
+);
+const OrgActionItemsPage = lazyWithRetry(() =>
+  import('../pages/organization/OrgActionItemsPage').then((m) => ({ default: m.OrgActionItemsPage }))
+);
+const OrgReliabilityPage = lazyWithRetry(() =>
+  import('../pages/organization/OrgReliabilityPage').then((m) => ({ default: m.OrgReliabilityPage }))
 );
 const OrgIntegrationsPage = lazyWithRetry(() =>
   import('../pages/organization/OrgKnowledgeAndGovernancePages').then((m) => ({ default: m.OrgIntegrationsPage }))
@@ -362,8 +373,11 @@ export const AppRoutes: React.FC = () => (
         <Route path="observability/:serviceId" element={<OrgObservabilityPage />} />
         <Route path="incidents" element={<OrgIncidentsPage />} />
         <Route path="incidents/:incidentId" element={<OrgIncidentDetailPage />} />
+        <Route path="action-items" element={<OrgActionItemsPage />} />
+        <Route path="reliability" element={<OrgReliabilityPage />} />
         <Route path="policies" element={<OrgPoliciesPage />} />
         <Route path="slos" element={<OrgSlosPage />} />
+        <Route path="slos/services/:serviceId" element={<OrgServiceReliabilityPage />} />
         <Route path="sanitization" element={<OrgSanitizationPage />} />
         <Route path="expert-requests" element={<OrgExpertRequestsPage />} />
         <Route path="collaboration" element={<OrgCollaborationPage />} />

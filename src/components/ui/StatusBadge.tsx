@@ -18,6 +18,7 @@ interface StatusBadgeProps {
   tone?: BadgeTone;
   dot?: boolean;
   mono?: boolean;
+  title?: string;
 }
 
 const TONE_MAP: Record<BadgeTone, string> = {
@@ -80,9 +81,11 @@ export const StatusBadge: React.FC<StatusBadgeProps> = ({
   tone = 'neutral',
   dot = false,
   mono = false,
+  title,
 }) => {
   return (
     <span
+      title={title}
       className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg border text-[11px] font-semibold whitespace-nowrap tabular-nums ${
         TONE_MAP[tone]
       } ${mono ? 'font-mono' : ''}`}

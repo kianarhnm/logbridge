@@ -33,6 +33,7 @@ from apps.alerts.services import (
     evaluate_alerts_for_log_event,
     evaluate_alerts_for_metric_series,
 )
+from apps.collaboration.sanitization import redact_sensitive_text
 from apps.integrations.models import (
     IntegrationCheckRun,
     IntegrationCredential,
@@ -1580,7 +1581,9 @@ def run_integration_connection_check(
             elif not unresolved_ingestion_failure:
                 integration.last_failure_at = completed_at
                 integration.last_error_code = failure_code[:64]
-                integration.last_error_summary = failure_summary[:255]
+                integration.last_error_summary = _sanitize_error_summary(
+                    failure_summary, fallback=""
+                )
                 integration.save(
                     update_fields=[
                         "last_failure_at",
@@ -1842,6 +1845,12 @@ def _extract_exception_code(exc: Exception, default: str = "invalid_otlp_payload
     return str(getattr(exc, "default_code", default) or default)
 
 
+def _sanitize_error_summary(summary: str, *, fallback: str) -> str:
+    """Redact secrets and sensitive patterns before persisting integration error summaries."""
+    cleaned, _ = redact_sensitive_text(summary or fallback)
+    return cleaned[:255]
+
+
 def _record_integration_failure(
     *,
     integration: ServiceIntegration,
@@ -1853,7 +1862,9 @@ def _record_integration_failure(
     ServiceIntegration.objects.filter(pk=integration.pk).update(
         last_failure_at=occurred_at,
         last_error_code=(code or "otlp_ingestion_error")[:64],
-        last_error_summary=(summary or "OTLP ingestion failed.")[:255],
+        last_error_summary=_sanitize_error_summary(
+            summary, fallback="OTLP ingestion failed."
+        ),
         updated_at=timezone.now(),
     )
     IntegrationCredential.objects.filter(pk=credential.pk).update(
@@ -1890,7 +1901,9 @@ def _record_integration_partial_success(
     ServiceIntegration.objects.filter(pk=integration.pk).update(
         last_success_at=occurred_at,
         last_error_code="otlp_partial_rejection",
-        last_error_summary=(summary or "Partial OTLP batch rejection.")[:255],
+        last_error_summary=_sanitize_error_summary(
+            summary, fallback="Partial OTLP batch rejection."
+        ),
         updated_at=timezone.now(),
     )
     IntegrationCredential.objects.filter(pk=credential.pk).update(

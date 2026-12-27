@@ -52,6 +52,7 @@ import { FilterBar } from '../ui/FilterBar';
 import { Modal } from '../ui/Modal';
 import { LiveBackendErrorGate } from '../common/LiveBackendControls';
 import { AlertDetailModal } from '../alerts/AlertDetailModal';
+import { AlertIntelligenceDashboard } from '../alerts/AlertIntelligenceDashboard';
 import { AlertSuppressionsPanel } from '../alerts/AlertSuppressionsPanel';
 
 interface LiveOrgAlertsPanelProps {
@@ -60,7 +61,7 @@ interface LiveOrgAlertsPanelProps {
 }
 
 type AlertGroupingMode = 'flat' | ApiAlertGroupBy;
-type PanelTab = 'queue' | 'suppressions';
+type PanelTab = 'queue' | 'intelligence' | 'suppressions';
 
 const PRIORITY_OPTIONS: IncidentPriority[] = ['P1', 'P2', 'P3', 'P4'];
 
@@ -644,6 +645,17 @@ export const LiveOrgAlertsPanel: React.FC<LiveOrgAlertsPanelProps> = ({
         </button>
         <button
           type="button"
+          onClick={() => setActiveTab('intelligence')}
+          className={`px-3 py-1.5 rounded-md text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+            activeTab === 'intelligence'
+              ? 'bg-emerald-600 text-white'
+              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+          }`}
+        >
+          {t('هوش هشدار و تحلیل نویز', 'Alert Intelligence & Groups')}
+        </button>
+        <button
+          type="button"
           onClick={() => setActiveTab('suppressions')}
           className={`px-3 py-1.5 rounded-md text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
             activeTab === 'suppressions'
@@ -661,6 +673,12 @@ export const LiveOrgAlertsPanel: React.FC<LiveOrgAlertsPanelProps> = ({
           services={services}
           clientOptions={clientOptions}
           canManageRules={canManageRules}
+        />
+      ) : activeTab === 'intelligence' ? (
+        <AlertIntelligenceDashboard
+          orgSlug={orgSlug}
+          clientOptions={clientOptions}
+          canManageAlerts={canManageAlerts}
         />
       ) : (
         <>

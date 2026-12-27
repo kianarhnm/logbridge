@@ -16,10 +16,32 @@ from rest_framework.views import APIView
 from apps.accounts.permissions import IsEligibleAccount, IsVerifiedAccount
 from apps.organizations.tenancy import resolve_organization_for_user
 from apps.rbac.services import record_authorization_audit
+from apps.slos.governance import (
+    create_reliability_policy,
+    decide_policy_review_item,
+    evaluate_reliability_policies,
+    get_service_reliability_detail,
+    get_slo_governance_dashboard,
+    list_policy_review_items,
+    list_reliability_policies,
+    list_slo_revisions,
+    pause_slo,
+    resume_slo,
+    update_reliability_policy,
+)
 from apps.slos.serializers import (
+    ReliabilityPolicyCreateSerializer,
+    ReliabilityPolicyEvaluateRequestSerializer,
+    ReliabilityPolicyReviewDecisionSerializer,
+    ReliabilityPolicyReviewItemSerializer,
+    ReliabilityPolicySerializer,
+    ReliabilityPolicyUpdateSerializer,
     SLOBulkEvaluateRequestSerializer,
     SLOCreateRequestSerializer,
+    SLOPauseResumeRequestSerializer,
+    SLOPolicyRevisionSerializer,
     SLOUpdateRequestSerializer,
+    ServiceLevelObjectiveSerializer,
     serialize_slo_bundle,
 )
 from apps.slos.services import (
@@ -359,3 +381,319 @@ class SLOExportView(APIView):
             f'attachment; filename="{org.slug}-slo-{str(slo_id)[:8]}.csv"'
         )
         return response
+
+
+class SLOPauseView(APIView):
+    """Pause an active SLO without deleting historical snapshots."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["SLOs"],
+        summary="Pause an active SLO and disable its backing alert rule",
+        request=SLOPauseResumeRequestSerializer,
+        responses={200: ServiceLevelObjectiveSerializer},
+    )
+    def post(self, request: Request, slug: str, slo_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = SLOPauseResumeRequestSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        slo = pause_slo(
+            organization=org,
+            actor=request.user,
+            slo_id=slo_id,
+            reason=serializer.validated_data.get("reason", ""),
+            correlation_id=(request.headers.get("X-Correlation-ID") or "").strip()[:128],
+        )
+        return Response(ServiceLevelObjectiveSerializer(slo).data, status=status.HTTP_200_OK)
+
+
+class SLOResumeView(APIView):
+    """Resume a paused SLO and restore alerting if configured."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["SLOs"],
+        summary="Resume a paused SLO",
+        request=SLOPauseResumeRequestSerializer,
+        responses={200: ServiceLevelObjectiveSerializer},
+    )
+    def post(self, request: Request, slug: str, slo_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = SLOPauseResumeRequestSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        slo = resume_slo(
+            organization=org,
+            actor=request.user,
+            slo_id=slo_id,
+            reason=serializer.validated_data.get("reason", ""),
+            correlation_id=(request.headers.get("X-Correlation-ID") or "").strip()[:128],
+        )
+        return Response(ServiceLevelObjectiveSerializer(slo).data, status=status.HTTP_200_OK)
+
+
+class SLORevisionsView(APIView):
+    """List immutable historical policy revisions for an SLO."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["SLOs"],
+        summary="List historical definition revisions for an SLO",
+        parameters=[
+            OpenApiParameter(name="limit", type=int, required=False),
+            OpenApiParameter(name="offset", type=int, required=False),
+        ],
+    )
+    def get(self, request: Request, slug: str, slo_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        data = list_slo_revisions(
+            organization=org,
+            actor=request.user,
+            slo_id=slo_id,
+            limit=request.query_params.get("limit"),
+            offset=request.query_params.get("offset"),
+        )
+        return Response(
+            {
+                "slo_id": data["slo_id"],
+                "current_version": data["current_version"],
+                "total": data["total"],
+                "limit": data["limit"],
+                "offset": data["offset"],
+                "results": SLOPolicyRevisionSerializer(data["results"], many=True).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class SLOGovernanceDashboardView(APIView):
+    """Bounded organization-level SLO & Error Budget governance dashboard."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["SLOs"],
+        summary="Get L6 SLO governance dashboard with compliance counts and data completeness warnings",
+        parameters=[
+            OpenApiParameter(name="service_id", type=str, required=False),
+            OpenApiParameter(name="environment_id", type=str, required=False),
+            OpenApiParameter(name="status", type=str, required=False),
+            OpenApiParameter(name="data_status", type=str, required=False),
+            OpenApiParameter(name="limit", type=int, required=False),
+            OpenApiParameter(name="offset", type=int, required=False),
+        ],
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        payload = get_slo_governance_dashboard(
+            organization=org,
+            actor=request.user,
+            service_id=_parse_optional_uuid(request.query_params.get("service_id"), "service_id"),
+            environment_id=_parse_optional_uuid(
+                request.query_params.get("environment_id"), "environment_id"
+            ),
+            status_filter=request.query_params.get("status"),
+            data_status=request.query_params.get("data_status"),
+            limit=request.query_params.get("limit"),
+            offset=request.query_params.get("offset"),
+        )
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class ServiceReliabilityDetailView(APIView):
+    """Service-Level Reliability View joining SLOs, Incidents, L5 recurrence & L4 action items."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["SLOs"],
+        summary="Get service-level reliability view connecting SLOs, incidents, recurrence, and action items",
+        parameters=[
+            OpenApiParameter(name="environment_id", type=str, required=False),
+            OpenApiParameter(name="window_days", type=int, required=False),
+        ],
+    )
+    def get(self, request: Request, slug: str, service_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        raw_window = request.query_params.get("window_days")
+        window_days = 30
+        if raw_window is not None and raw_window.strip():
+            try:
+                window_days = int(raw_window.strip())
+            except ValueError as exc:
+                raise ValidationError({"window_days": ["window_days must be an integer."]}) from exc
+        payload = get_service_reliability_detail(
+            organization=org,
+            actor=request.user,
+            service_id=service_id,
+            environment_id=_parse_optional_uuid(
+                request.query_params.get("environment_id"), "environment_id"
+            ),
+            window_days=window_days,
+        )
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class ReliabilityPolicyListCreateView(APIView):
+    """List or create advisory organization/service reliability policies."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(tags=["SLOs"], summary="List reliability policies")
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        data = list_reliability_policies(
+            organization=org,
+            actor=request.user,
+            service_id=_parse_optional_uuid(request.query_params.get("service_id"), "service_id"),
+            include_disabled=request.query_params.get("include_disabled", "true").lower()
+            not in {"0", "false", "no"},
+            limit=request.query_params.get("limit"),
+            offset=request.query_params.get("offset"),
+        )
+        return Response(
+            {
+                "total": data["total"],
+                "limit": data["limit"],
+                "offset": data["offset"],
+                "results": ReliabilityPolicySerializer(data["results"], many=True).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        tags=["SLOs"],
+        summary="Create an advisory reliability policy",
+        request=ReliabilityPolicyCreateSerializer,
+    )
+    def post(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = ReliabilityPolicyCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        d = serializer.validated_data
+        policy = create_reliability_policy(
+            organization=org,
+            actor=request.user,
+            name=d["name"],
+            description=d.get("description", ""),
+            service_id=d.get("service_id"),
+            environment_id=d.get("environment_id"),
+            is_enabled=d.get("is_enabled", True),
+            warning_budget_consumed_pct=d.get("warning_budget_consumed_pct", 75.0),
+            elevated_burn_rate_threshold=d.get("elevated_burn_rate_threshold", 1.5),
+            rapid_burn_rate_threshold=d.get("rapid_burn_rate_threshold", 4.0),
+            critical_burn_rate_threshold=d.get("critical_burn_rate_threshold", 6.0),
+            min_window_coverage_pct=d.get("min_window_coverage_pct", 90.0),
+            warning_severity=d.get("warning_severity", "warning"),
+            critical_severity=d.get("critical_severity", "critical"),
+            trigger_actions_guidance=d.get("trigger_actions_guidance"),
+            correlation_id=(request.headers.get("X-Correlation-ID") or "").strip()[:128],
+        )
+        return Response(ReliabilityPolicySerializer(policy).data, status=status.HTTP_201_CREATED)
+
+
+class ReliabilityPolicyDetailView(APIView):
+    """Update, toggle, or archive a reliability policy."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["SLOs"],
+        summary="Update or archive a reliability policy",
+        request=ReliabilityPolicyUpdateSerializer,
+    )
+    def patch(self, request: Request, slug: str, policy_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = ReliabilityPolicyUpdateSerializer(data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        policy = update_reliability_policy(
+            organization=org,
+            actor=request.user,
+            policy_id=policy_id,
+            updates=serializer.validated_data,
+            correlation_id=(request.headers.get("X-Correlation-ID") or "").strip()[:128],
+        )
+        return Response(ReliabilityPolicySerializer(policy).data, status=status.HTTP_200_OK)
+
+
+class ReliabilityPolicyEvaluateView(APIView):
+    """Evaluate enabled reliability policies on demand (advisory-only)."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["SLOs"],
+        summary="Evaluate enabled reliability policies without destructive side effects",
+        request=ReliabilityPolicyEvaluateRequestSerializer,
+    )
+    def post(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = ReliabilityPolicyEvaluateRequestSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        d = serializer.validated_data
+        result = evaluate_reliability_policies(
+            organization=org,
+            actor=request.user,
+            service_id=d.get("service_id"),
+            persist_review_items=bool(d.get("persist_review_items", False)),
+            correlation_id=(request.headers.get("X-Correlation-ID") or "").strip()[:128],
+        )
+        return Response(result, status=status.HTTP_200_OK)
+
+
+class ReliabilityPolicyReviewListView(APIView):
+    """List auditable human review items triggered by reliability policies."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(tags=["SLOs"], summary="List reliability policy review items")
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        data = list_policy_review_items(
+            organization=org,
+            actor=request.user,
+            status_filter=request.query_params.get("status"),
+            condition_code=request.query_params.get("condition_code"),
+            service_id=_parse_optional_uuid(request.query_params.get("service_id"), "service_id"),
+            limit=request.query_params.get("limit"),
+            offset=request.query_params.get("offset"),
+        )
+        return Response(
+            {
+                "total": data["total"],
+                "limit": data["limit"],
+                "offset": data["offset"],
+                "results": ReliabilityPolicyReviewItemSerializer(data["results"], many=True).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class ReliabilityPolicyReviewDecisionView(APIView):
+    """Record explicit operator decision on a reliability policy review item."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["SLOs"],
+        summary="Acknowledge, dismiss, or resolve a reliability policy review item",
+        request=ReliabilityPolicyReviewDecisionSerializer,
+    )
+    def post(self, request: Request, slug: str, item_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = ReliabilityPolicyReviewDecisionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        item = decide_policy_review_item(
+            organization=org,
+            actor=request.user,
+            item_id=item_id,
+            decision=serializer.validated_data["decision"],
+            note=serializer.validated_data.get("note", ""),
+            correlation_id=(request.headers.get("X-Correlation-ID") or "").strip()[:128],
+        )
+        return Response(
+            ReliabilityPolicyReviewItemSerializer(item).data,
+            status=status.HTTP_200_OK,
+        )

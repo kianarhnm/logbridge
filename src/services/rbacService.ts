@@ -63,6 +63,24 @@ export function getMembershipForOrg(
   return account.orgMemberships.find((m) => m.organizationId === orgId);
 }
 
+export function isSupportSessionActive(
+  session: SupportAccessSession | null | undefined,
+  orgId?: string,
+  nowMs: number = Date.now()
+): boolean {
+  if (!session || !session.active) return false;
+  if (orgId && session.targetOrganizationId !== orgId) return false;
+  const raw = session.expiresAt?.trim();
+  if (!raw) return false;
+
+  const isoCandidate = raw.includes('T') ? raw : raw.replace(' ', 'T');
+  const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(isoCandidate);
+  const expiresMs = Date.parse(hasTz ? isoCandidate : `${isoCandidate}Z`);
+  if (!Number.isFinite(expiresMs)) return false;
+
+  return expiresMs > nowMs;
+}
+
 export function canAccessOrganization(
   account: DemoAccount | null,
   orgId: string,
@@ -70,11 +88,7 @@ export function canAccessOrganization(
 ): boolean {
   if (!account) return false;
   if (getMembershipForOrg(account, orgId)) return true;
-  if (
-    account.isPlatformAdmin &&
-    activeSupportSession?.active &&
-    activeSupportSession.targetOrganizationId === orgId
-  ) {
+  if (account.isPlatformAdmin && isSupportSessionActive(activeSupportSession, orgId)) {
     return true;
   }
   return false;
@@ -87,11 +101,7 @@ export function canAccessModule(
   activeSupportSession?: SupportAccessSession | null
 ): boolean {
   if (!account) return false;
-  if (
-    account.isPlatformAdmin &&
-    activeSupportSession?.active &&
-    activeSupportSession.targetOrganizationId === orgId
-  ) {
+  if (account.isPlatformAdmin && isSupportSessionActive(activeSupportSession, orgId)) {
     return true;
   }
   const membership = getMembershipForOrg(account, orgId);
@@ -119,11 +129,7 @@ export function hasOrgPermission(
   if (!org) return false;
 
   // Support session grants read/diagnostic visibility only, never billing or signing privacy approvals
-  if (
-    account.isPlatformAdmin &&
-    activeSupportSession?.active &&
-    activeSupportSession.targetOrganizationId === org.id
-  ) {
+  if (account.isPlatformAdmin && isSupportSessionActive(activeSupportSession, org.id)) {
     return action === 'org:view' || action === 'org:triage_incidents';
   }
 

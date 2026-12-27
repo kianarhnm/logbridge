@@ -4,13 +4,14 @@
  */
 
 import React, { useEffect, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
 import { useAuthSession } from '../../context/AuthSessionContext';
 import { usePlatformStore } from '../../context/PlatformStoreContext';
 import { useResolvedOrg } from '../../hooks/useResolvedWorkspace';
 import { CANONICAL_MODULES, getModuleMeta } from '../../demo/modulesMeta';
 import { rankExpertsForCase } from '../../services/expertService';
+import { formatDigestForDisplay } from '../../services/sanitizationService';
 import {
   INCIDENT_TRANSITIONS,
   IncidentLifecycleStatus,
@@ -31,6 +32,7 @@ import { LiveIncidentsConsole } from '../../components/incidents/LiveIncidentsCo
 import { LiveIncidentDetailView } from '../../components/incidents/LiveIncidentDetailView';
 import { DataModeToggle } from '../../components/common/LiveBackendControls';
 import { LiveOrgPoliciesPanel } from '../../components/operations/LiveOrgPoliciesPanel';
+import { PolicyEngineConsole } from '../../components/policies/PolicyEngineConsole';
 import { isUuid } from '../../services/incidentApiService';
 import {
   BookOpen,
@@ -892,7 +894,12 @@ const DemoIncidentDetailView: React.FC<{
               {activeArtifact ? (
                 <>
                   <StatusBadge label={`v${activeArtifact.version}`} tone="neutral" mono />
-                  <StatusBadge label={activeArtifact.contentDigest} tone="neutral" mono />
+                  <StatusBadge
+                    label={formatDigestForDisplay(activeArtifact.contentDigest)}
+                    title={activeArtifact.contentDigest}
+                    tone="neutral"
+                    mono
+                  />
                   <StatusBadge
                     label={
                       activeArtifact.dirtySinceApproval
@@ -1083,7 +1090,7 @@ const DemoIncidentDetailView: React.FC<{
                       }}
                       className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold cursor-pointer"
                     >
-                      {t('تایید پالایش و انتشار', 'Approve & Publish')}
+                      {t('انتشار درخواست تاییدشده', 'Publish Approved Request')}
                     </button>
                   )}
                   {linkedProject && (
@@ -1258,6 +1265,7 @@ const DemoIncidentDetailView: React.FC<{
 
 export const OrgPoliciesPage: React.FC = () => {
   const { orgSlug } = useParams<{ orgSlug: string }>();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { lang, t, pushToast } = useUiPreferences();
   const { can, canEnterModule, apiBearerToken } = useAuthSession();
   const { organizations, policies, togglePolicy, evaluatePolicy, createPolicy } = usePlatformStore();
@@ -1267,6 +1275,16 @@ export const OrgPoliciesPage: React.FC = () => {
   const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
     !matchesKnownDemoOrg || !isDemoOrg || apiBearerToken.trim() ? 'api' : 'demo'
   );
+  const activeApiTab = searchParams.get('tab') === 'engine' ? 'engine' : 'alert_rules';
+  const setActiveApiTab = (tab: 'alert_rules' | 'engine') => {
+    const next = new URLSearchParams(searchParams);
+    if (tab === 'engine') {
+      next.set('tab', 'engine');
+    } else {
+      next.delete('tab');
+    }
+    setSearchParams(next, { replace: true });
+  };
   const [createOpen, setCreateOpen] = useState(false);
   const [polName, setPolName] = useState('');
   const [polModule, setPolModule] = useState<MonitoringModuleId>('software');
@@ -1279,7 +1297,11 @@ export const OrgPoliciesPage: React.FC = () => {
     const res = evaluatePolicy(policyId, org.id);
     if (!res) return;
     setLastEvalMsg(`[${res.policyId}] ${res.message[lang]} — ${res.actionResult[lang]}`);
-    pushToast(res.message[lang], res.conditionMet && res.enabled ? 'warning' : 'info');
+    const toastTone =
+      res.enabled && (res.evaluationState === 'MET' || res.evaluationState === 'INSUFFICIENT_DATA')
+        ? 'warning'
+        : 'info';
+    pushToast(res.message[lang], toastTone);
   };
 
   const handleCreate = (e: React.FormEvent) => {
@@ -1332,10 +1354,47 @@ export const OrgPoliciesPage: React.FC = () => {
       <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
 
       {dataSourceMode === 'api' ? (
-        <LiveOrgPoliciesPanel
-          orgSlug={orgSlug || org.slug}
-          onSwitchToDemo={() => setDataSourceMode('demo')}
-        />
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border-subtle)] pb-2" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeApiTab === 'alert_rules'}
+              onClick={() => setActiveApiTab('alert_rules')}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold border cursor-pointer ${
+                activeApiTab === 'alert_rules'
+                  ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-secondary)]'
+              }`}
+            >
+              {t('قوانین هشدار', 'Alert Rules')}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeApiTab === 'engine'}
+              onClick={() => setActiveApiTab('engine')}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold border cursor-pointer ${
+                activeApiTab === 'engine'
+                  ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-secondary)]'
+              }`}
+            >
+              {t('موتور سیاست عملیاتی (L8)', 'Operational Policy Engine (L8)')}
+            </button>
+          </div>
+          {activeApiTab === 'engine' ? (
+            <PolicyEngineConsole
+              orgSlug={orgSlug || org.slug}
+              onSwitchToDemo={() => setDataSourceMode('demo')}
+            />
+          ) : (
+            <LiveOrgPoliciesPanel
+              orgSlug={orgSlug || org.slug}
+              onSwitchToDemo={() => setDataSourceMode('demo')}
+            />
+          )}
+        </div>
       ) : (
         <>
       {!isDemoOrg && (

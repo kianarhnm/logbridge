@@ -55,6 +55,7 @@ from apps.telemetry.live_logs import (
     CURSOR_SALT,
     CURSOR_VERSION,
     DELIVERY_SEMANTICS,
+    TAIL_CURSOR_VERSION,
     TAIL_OVERLAP_SECONDS,
 )
 from apps.telemetry.models import LogEvent, RawTelemetryRecord
@@ -391,6 +392,14 @@ def test_structured_attribute_request_id_correlation_id_and_freshness_no_data() 
     assert empty_body["freshness"]["newest_occurred_at"] is None
     assert empty_body["freshness"]["newest_created_at"] is None
     assert empty_body["freshness"]["ingestion_lag_seconds"] is None
+    assert empty_body["truncated"] is False
+    assert empty_body["scan_limit"] == 50
+    assert empty_body["data_completeness"] == "complete"
+    assert empty_body["retrieval_window"]["mode"] == "history"
+    assert empty_body["cursor_state"]["used_cursor"] is False
+    assert empty_body["cursor_state"]["next_cursor_present"] is False
+    assert empty_body["cursor_state"]["tail_cursor_present"] is False
+    assert empty_body["request_id"] == empty_resp.headers.get("X-Correlation-ID") or empty_body["request_id"] is None
 
     now = timezone.now()
     _mk_log(
@@ -600,3 +609,523 @@ def test_stream_endpoint_read_side_throttling() -> None:
         other_client.get(f"/api/v1/organizations/{other_org.slug}/telemetry/logs/stream/").status_code
         == 200
     )
+
+
+@pytest.mark.django_db
+def test_l1_tail_identical_timestamps_tie_breaking_without_drops_or_dupes() -> None:
+    """L1 composite (created_at, id) drains identical-timestamp bursts deterministically."""
+    cache.clear()
+    sync_permission_catalog()
+    owner = _create_verified_user(email="l1.ties@example.com")
+    org, svc, env, raw = _setup_org_service_env(owner=owner, org_slug="l1-ties-org")
+    client = _auth_client(owner)
+
+    now = timezone.now()
+    seed_ts = now - timedelta(seconds=3)
+    burst_ts = now - timedelta(seconds=2)
+
+    _mk_log(
+        org=org,
+        svc=svc,
+        env=env,
+        raw=raw,
+        msg="seed-before-burst",
+        occurred_at=seed_ts,
+        created_at=seed_ts,
+    )
+    init_resp = client.get(
+        f"/api/v1/organizations/{org.slug}/telemetry/logs/stream/",
+        {"mode": "history", "limit": 5},
+    )
+    assert init_resp.status_code == 200
+    cursor = init_resp.json()["tail_cursor"]
+    assert cursor is not None
+
+    burst_ids: list[str] = []
+    for idx in range(7):
+        ev = _mk_log(
+            org=org,
+            svc=svc,
+            env=env,
+            raw=raw,
+            msg=f"same-ts-burst-{idx}",
+            occurred_at=burst_ts,
+            created_at=burst_ts,
+        )
+        burst_ids.append(str(ev.id))
+
+    seen_in_backlog: list[str] = []
+    states: list[str] = []
+    pages = 0
+    while True:
+        pages += 1
+        assert pages <= 10, "Infinite tail pagination loop detected"
+        resp = client.get(
+            f"/api/v1/organizations/{org.slug}/telemetry/logs/stream/",
+            {"mode": "tail", "cursor": cursor, "limit": 2},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        states.append(body["tail_state"])
+        assert body["backlog_pages_remaining"] is None
+        assert body["cursor_state"]["version"] == TAIL_CURSOR_VERSION
+        batch_ids = [item["id"] for item in body["results"]]
+        if pages > 1:
+            # Strict composite keyset paging produces zero boundary overlap.
+            assert set(batch_ids).isdisjoint(seen_in_backlog)
+        seen_in_backlog.extend(batch_ids)
+        cursor = body["tail_cursor"]
+        if not body["backlog_remaining"]:
+            assert body["tail_truncated"] is False
+            assert body["data_completeness"] == "best_effort_complete"
+            break
+        assert body["tail_truncated"] is True
+        assert body["data_completeness"] == "partial"
+
+    assert states[0] == "backlog_detected"
+    assert "backlog_paging" in states
+    assert states[-1] == "backlog_drained"
+    assert set(burst_ids).issubset(set(seen_in_backlog))
+    assert seen_in_backlog == sorted(seen_in_backlog, key=lambda eid: (burst_ts if eid in burst_ids else seed_ts, eid))
+
+    # Post-drain poll must advance forward without re-reading the drained burst.
+    post_resp = client.get(
+        f"/api/v1/organizations/{org.slug}/telemetry/logs/stream/",
+        {"mode": "tail", "cursor": cursor, "limit": 2},
+    )
+    assert post_resp.status_code == 200
+    post_body = post_resp.json()
+    assert post_body["results"] == []
+    assert post_body["tail_state"] == "late_arrival_recovery"
+    assert post_body["backlog_remaining"] is False
+
+
+@pytest.mark.django_db
+def test_l1_tail_large_burst_within_overlap_window_drains_completely() -> None:
+    """Burst exceeding max response limit inside TAIL_OVERLAP_SECONDS drains across pages without looping."""
+    cache.clear()
+    sync_permission_catalog()
+    owner = _create_verified_user(email="l1.burst@example.com")
+    org, svc, env, raw = _setup_org_service_env(owner=owner, org_slug="l1-burst-org")
+    client = _auth_client(owner)
+
+    now = timezone.now()
+    base_ts = now - timedelta(seconds=4)
+    expected_ids: set[str] = set()
+    for idx in range(25):
+        ts = base_ts + timedelta(milliseconds=idx * 100)
+        ev = _mk_log(
+            org=org,
+            svc=svc,
+            env=env,
+            raw=raw,
+            msg=f"burst-item-{idx}",
+            occurred_at=ts,
+            created_at=ts,
+        )
+        expected_ids.add(str(ev.id))
+
+    cursor: str | None = None
+    collected: list[str] = []
+    pages = 0
+    while True:
+        pages += 1
+        assert pages <= 10, "Burst drain exceeded expected page bound"
+        params = {"mode": "tail", "limit": 10}
+        if cursor:
+            params["cursor"] = cursor
+        resp = client.get(f"/api/v1/organizations/{org.slug}/telemetry/logs/stream/", params)
+        assert resp.status_code == 200
+        body = resp.json()
+        collected.extend(item["id"] for item in body["results"])
+        cursor = body["tail_cursor"]
+        if not body["backlog_remaining"]:
+            assert body["tail_state"] == "backlog_drained"
+            break
+
+    assert len(collected) == 25
+    assert len(set(collected)) == 25
+    assert set(collected) == expected_ids
+    assert pages == 3
+
+
+@pytest.mark.django_db
+def test_l1_tail_recovers_late_arriving_older_created_at_in_steady_mode() -> None:
+    """Late-inserted event with older created_at inside TAIL_OVERLAP_SECONDS is recovered in steady phase."""
+    cache.clear()
+    sync_permission_catalog()
+    owner = _create_verified_user(email="l1.late@example.com")
+    org, svc, env, raw = _setup_org_service_env(owner=owner, org_slug="l1-late-org")
+    client = _auth_client(owner)
+
+    now = timezone.now()
+    e_newer = _mk_log(
+        org=org,
+        svc=svc,
+        env=env,
+        raw=raw,
+        msg="already-delivered-newer",
+        occurred_at=now - timedelta(seconds=1),
+        created_at=now - timedelta(seconds=1),
+    )
+    init_body = client.get(
+        f"/api/v1/organizations/{org.slug}/telemetry/logs/stream/",
+        {"mode": "history", "limit": 10},
+    ).json()
+    tail_cursor = init_body["tail_cursor"]
+
+    # Insert event with created_at 2s earlier than cursor watermark (within 5s overlap).
+    e_older_skew = _mk_log(
+        org=org,
+        svc=svc,
+        env=env,
+        raw=raw,
+        msg="late-skewed-older-created-at",
+        occurred_at=now - timedelta(seconds=3),
+        created_at=now - timedelta(seconds=3),
+    )
+    resp = client.get(
+        f"/api/v1/organizations/{org.slug}/telemetry/logs/stream/",
+        {"mode": "tail", "cursor": tail_cursor, "limit": 50},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    returned_ids = {item["id"] for item in body["results"]}
+    assert str(e_older_skew.id) in returned_ids
+    assert str(e_newer.id) in returned_ids
+
+
+@pytest.mark.django_db
+def test_l1_tail_cursor_integrity_cross_service_and_v1_upgrade() -> None:
+    """Rejects tampered/cross-service/malformed v2 cursors and upgrades valid legacy v1 tail cursors."""
+    cache.clear()
+    sync_permission_catalog()
+    owner = _create_verified_user(email="l1.sec@example.com")
+    org, svc_a, env_a, raw_a = _setup_org_service_env(
+        owner=owner, org_slug="l1-sec-org", svc_slug="svc-alpha"
+    )
+    svc_b = create_service(organization=org, actor=owner, name="Svc Beta", slug="svc-beta")
+    client = _auth_client(owner)
+
+    now = timezone.now()
+    ev = _mk_log(
+        org=org,
+        svc=svc_a,
+        env=env_a,
+        raw=raw_a,
+        msg="scoped-log",
+        occurred_at=now - timedelta(seconds=2),
+        created_at=now - timedelta(seconds=2),
+    )
+    init = client.get(
+        f"/api/v1/organizations/{org.slug}/telemetry/logs/stream/",
+        {"mode": "history", "service_id": str(svc_a.id)},
+    ).json()
+    scoped_cursor = init["tail_cursor"]
+    assert scoped_cursor is not None
+
+    # Cross-service replay rejected (filter_hash mismatch).
+    assert (
+        client.get(
+            f"/api/v1/organizations/{org.slug}/telemetry/logs/stream/",
+            {"mode": "tail", "service_id": str(svc_b.id), "cursor": scoped_cursor},
+        ).status_code
+        == 400
+    )
+
+    signer = TimestampSigner(salt=CURSOR_SALT)
+    filter_hash_empty = hashlib.sha256(
+        json.dumps(
+            {"environment_id": "", "filters": {}, "service_id": "", "since": "", "until": ""},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+    # Invalid phase and boolean burst_pages rejected.
+    bad_phase = signer.sign_object(
+        {
+            "v": TAIL_CURSOR_VERSION,
+            "org": str(org.id),
+            "mode": "tail",
+            "fh": filter_hash_empty,
+            "ts": now.isoformat(),
+            "id": str(ev.id),
+            "wm": now.isoformat(),
+            "phase": "bogus",
+            "bp": 0,
+            "br": 0,
+        }
+    )
+    assert (
+        client.get(
+            f"/api/v1/organizations/{org.slug}/telemetry/logs/stream/",
+            {"mode": "tail", "cursor": bad_phase},
+        ).status_code
+        == 400
+    )
+    bool_bp = signer.sign_object(
+        {
+            "v": TAIL_CURSOR_VERSION,
+            "org": str(org.id),
+            "mode": "tail",
+            "fh": filter_hash_empty,
+            "ts": now.isoformat(),
+            "id": str(ev.id),
+            "wm": now.isoformat(),
+            "phase": "backlog",
+            "bp": True,
+            "br": 0,
+        }
+    )
+    assert (
+        client.get(
+            f"/api/v1/organizations/{org.slug}/telemetry/logs/stream/",
+            {"mode": "tail", "cursor": bool_bp},
+        ).status_code
+        == 400
+    )
+
+    # Legacy v1 tail cursor is accepted and upgraded to v2.
+    legacy_v1 = signer.sign_object(
+        {
+            "v": CURSOR_VERSION,
+            "org": str(org.id),
+            "mode": "tail",
+            "fh": filter_hash_empty,
+            "ts": ev.created_at.isoformat(),
+            "id": str(ev.id),
+        }
+    )
+    upgraded_resp = client.get(
+        f"/api/v1/organizations/{org.slug}/telemetry/logs/stream/",
+        {"mode": "tail", "cursor": legacy_v1},
+    )
+    assert upgraded_resp.status_code == 200
+    assert upgraded_resp.json()["cursor_state"]["version"] == TAIL_CURSOR_VERSION
+
+
+@pytest.mark.django_db
+def test_l1_tail_scan_budget_exhaustion_is_resumable_and_truthful(monkeypatch) -> None:
+    """When per-cycle scan budget is reached, reports partial honestly and preserves continuation."""
+    import apps.telemetry.live_logs as live_logs_mod
+
+    cache.clear()
+    sync_permission_catalog()
+    owner = _create_verified_user(email="l1.budget@example.com")
+    org, svc, env, raw = _setup_org_service_env(owner=owner, org_slug="l1-budget-org")
+    client = _auth_client(owner)
+
+    monkeypatch.setattr(live_logs_mod, "MAX_TAIL_BACKLOG_PAGES_PER_CYCLE", 2)
+    monkeypatch.setattr(live_logs_mod, "MAX_TAIL_BURST_SCAN_ROWS", 100)
+
+    now = timezone.now()
+    base_ts = now - timedelta(seconds=4)
+    expected_ids: set[str] = set()
+    for idx in range(7):
+        ts = base_ts + timedelta(milliseconds=idx * 100)
+        ev = _mk_log(
+            org=org,
+            svc=svc,
+            env=env,
+            raw=raw,
+            msg=f"budget-ev-{idx}",
+            occurred_at=ts,
+            created_at=ts,
+        )
+        expected_ids.add(str(ev.id))
+
+    p1 = client.get(
+        f"/api/v1/organizations/{org.slug}/telemetry/logs/stream/",
+        {"mode": "tail", "limit": 2},
+    ).json()
+    assert p1["tail_state"] == "backlog_detected"
+    assert p1["scan_budget_exhausted"] is False
+    assert p1["backlog_remaining"] is True
+
+    p2 = client.get(
+        f"/api/v1/organizations/{org.slug}/telemetry/logs/stream/",
+        {"mode": "tail", "cursor": p1["tail_cursor"], "limit": 2},
+    ).json()
+    assert p2["tail_state"] == "scan_limit_reached"
+    assert p2["scan_budget_exhausted"] is True
+    assert p2["backlog_remaining"] is True
+    assert p2["data_completeness"] == "partial"
+
+    # Resume safely from continuation cursor and retrieve remaining records.
+    collected = [item["id"] for item in p1["results"]] + [item["id"] for item in p2["results"]]
+    cursor = p2["tail_cursor"]
+    for _ in range(5):
+        resp = client.get(
+            f"/api/v1/organizations/{org.slug}/telemetry/logs/stream/",
+            {"mode": "tail", "cursor": cursor, "limit": 2},
+        ).json()
+        collected.extend(item["id"] for item in resp["results"])
+        cursor = resp["tail_cursor"]
+        if not resp["backlog_remaining"]:
+            assert resp["tail_state"] == "backlog_drained"
+            break
+
+    assert set(collected) == expected_ids
+    assert len(collected) == 7
+
+
+@pytest.mark.django_db
+def test_l1_tail_burst_exceeding_max_stream_limit_drains_completely() -> None:
+    """Burst > MAX_STREAM_LIMIT (220 rows within 5s) drains across pages with zero drops/dupes."""
+    from apps.telemetry.live_logs import MAX_STREAM_LIMIT
+
+    cache.clear()
+    sync_permission_catalog()
+    owner = _create_verified_user(email="l1.maxburst@example.com")
+    org, svc, env, raw = _setup_org_service_env(owner=owner, org_slug="l1-maxburst-org")
+    client = _auth_client(owner)
+
+    now = timezone.now()
+    base_ts = now - timedelta(seconds=4)
+    total_events = MAX_STREAM_LIMIT + 20
+    to_create: list[LogEvent] = []
+    for idx in range(total_events):
+        ts = base_ts + timedelta(milliseconds=idx * 10)
+        fp = hashlib.sha256(f"{org.id}:maxburst:{idx}".encode()).hexdigest()
+        to_create.append(
+            LogEvent(
+                organization=org,
+                service=svc,
+                environment=env,
+                raw_record=raw,
+                monitoring_module=CanonicalModule.SOFTWARE,
+                source="generic_webhook",
+                event_type="app.log",
+                severity=LogEvent.Severity.INFO,
+                message=f"max-burst-{idx}",
+                occurred_at=ts,
+                received_at=ts,
+                attributes={},
+                fingerprint=fp,
+            )
+        )
+    created = LogEvent.objects.bulk_create(to_create)
+    for idx, ev in enumerate(created):
+        ts = base_ts + timedelta(milliseconds=idx * 10)
+        LogEvent.objects.filter(pk=ev.pk).update(created_at=ts)
+    expected_ids = {str(ev.id) for ev in created}
+
+    p1 = client.get(
+        f"/api/v1/organizations/{org.slug}/telemetry/logs/stream/",
+        {"mode": "tail", "limit": MAX_STREAM_LIMIT},
+    ).json()
+    assert len(p1["results"]) == MAX_STREAM_LIMIT
+    assert p1["tail_state"] == "backlog_detected"
+    assert p1["tail_truncated"] is True
+    assert p1["backlog_remaining"] is True
+    assert p1["data_completeness"] == "partial"
+
+    p2 = client.get(
+        f"/api/v1/organizations/{org.slug}/telemetry/logs/stream/",
+        {"mode": "tail", "cursor": p1["tail_cursor"], "limit": MAX_STREAM_LIMIT},
+    ).json()
+    assert len(p2["results"]) == 20
+    assert p2["tail_state"] == "backlog_drained"
+    assert p2["tail_truncated"] is False
+    assert p2["backlog_remaining"] is False
+    assert p2["data_completeness"] == "best_effort_complete"
+
+    ids_p1 = [item["id"] for item in p1["results"]]
+    ids_p2 = [item["id"] for item in p2["results"]]
+    assert set(ids_p1).isdisjoint(ids_p2)
+    assert set(ids_p1) | set(ids_p2) == expected_ids
+
+
+@pytest.mark.django_db
+def test_l1_tail_v2_cursor_rejects_tamper_cross_org_filter_drift_version_and_expiry() -> None:
+    """Explicitly covers tamper, cross-org, incompatible filter, unsupported version, and age expiry."""
+    cache.clear()
+    sync_permission_catalog()
+    owner_a = _create_verified_user(email="l1.mat.a@example.com")
+    owner_b = _create_verified_user(email="l1.mat.b@example.com")
+    org_a, svc_a, env_a, raw_a = _setup_org_service_env(owner=owner_a, org_slug="l1-mat-a")
+    org_b, _, _, _ = _setup_org_service_env(owner=owner_b, org_slug="l1-mat-b")
+    client_a = _auth_client(owner_a)
+    client_b = _auth_client(owner_b)
+
+    now = timezone.now()
+    ev = _mk_log(
+        org=org_a,
+        svc=svc_a,
+        env=env_a,
+        raw=raw_a,
+        msg="matrix-event",
+        occurred_at=now - timedelta(seconds=2),
+        created_at=now - timedelta(seconds=2),
+    )
+    cursor_a = client_a.get(
+        f"/api/v1/organizations/{org_a.slug}/telemetry/logs/stream/",
+        {"mode": "history", "limit": 10},
+    ).json()["tail_cursor"]
+    assert cursor_a is not None
+
+    # 1. Modified signature
+    assert (
+        client_a.get(
+            f"/api/v1/organizations/{org_a.slug}/telemetry/logs/stream/",
+            {"mode": "tail", "cursor": cursor_a + "X"},
+        ).status_code
+        == 400
+    )
+    # 2. Cross-organization replay
+    assert (
+        client_b.get(
+            f"/api/v1/organizations/{org_b.slug}/telemetry/logs/stream/",
+            {"mode": "tail", "cursor": cursor_a},
+        ).status_code
+        == 400
+    )
+    # 3. Incompatible filter drift
+    assert (
+        client_a.get(
+            f"/api/v1/organizations/{org_a.slug}/telemetry/logs/stream/",
+            {"mode": "tail", "cursor": cursor_a, "severity": "error"},
+        ).status_code
+        == 400
+    )
+    # 4. Unsupported version on tail mode
+    signer = TimestampSigner(salt=CURSOR_SALT)
+    bad_ver = signer.sign_object({"v": TAIL_CURSOR_VERSION + 97, "org": str(org_a.id), "mode": "tail"})
+    assert (
+        client_a.get(
+            f"/api/v1/organizations/{org_a.slug}/telemetry/logs/stream/",
+            {"mode": "tail", "cursor": bad_ver},
+        ).status_code
+        == 400
+    )
+    # 5. Anchor older than MAX_TAIL_LOOKBACK_MINUTES (60m) fails closed with cursor_expired
+    stale_ts = now - timedelta(minutes=90)
+    empty_fh = hashlib.sha256(
+        json.dumps(
+            {"environment_id": "", "filters": {}, "service_id": "", "since": "", "until": ""},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    old_cursor = signer.sign_object(
+        {
+            "v": TAIL_CURSOR_VERSION,
+            "org": str(org_a.id),
+            "mode": "tail",
+            "fh": empty_fh,
+            "ts": stale_ts.isoformat(),
+            "id": str(ev.id),
+            "wm": stale_ts.isoformat(),
+            "phase": "steady",
+            "bp": 0,
+            "br": 0,
+        }
+    )
+    expired_resp = client_a.get(
+        f"/api/v1/organizations/{org_a.slug}/telemetry/logs/stream/",
+        {"mode": "tail", "cursor": old_cursor},
+    )
+    assert expired_resp.status_code == 400
+
+

@@ -20,8 +20,9 @@ Design invariants:
 
 from __future__ import annotations
 
+import re
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone as dt_timezone
 from typing import Any
 
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -42,10 +43,12 @@ from apps.incidents.correlation_engine import (
 )
 from apps.incidents.models import (
     Incident,
+    IncidentActionItem,
     IncidentAffectedService,
     IncidentAlert,
     IncidentCorrelationDecision,
     IncidentCorrelationLink,
+    IncidentEvidenceItem,
     IncidentRootCauseAssessment,
     IncidentTimelineEvent,
     PostIncidentReview,
@@ -69,7 +72,7 @@ from apps.services.dependency_engine import (
     compute_services_health_map,
 )
 from apps.services.models import Environment, Service, ServiceDependency
-from apps.telemetry.models import LogEvent, MetricPoint, MetricSeries
+from apps.telemetry.models import LogEvent, MetricPoint, MetricSeries, TraceSpan
 
 ALLOWED_INCIDENT_TRANSITIONS: dict[str, frozenset[str]] = {
     Incident.Status.OPEN: frozenset(
@@ -1102,6 +1105,28 @@ def get_incident(
     return incident
 
 
+_SAFE_CONTEXT_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{1,127}$")
+_ALLOWED_INVESTIGATION_RANGES = frozenset({"15m", "1h", "6h", "24h", "7d"})
+_TIMELINE_NOTE_TYPES = frozenset({IncidentTimelineEvent.EventType.NOTE_ADDED})
+_TIMELINE_EVIDENCE_TYPES = frozenset(
+    {
+        IncidentTimelineEvent.EventType.EVIDENCE_ATTACHED,
+        IncidentTimelineEvent.EventType.EVIDENCE_REMOVED,
+    }
+)
+
+
+def classify_timeline_actor_kind(event: IncidentTimelineEvent) -> str:
+    """Classify the real origin of a timeline event without fabricating identities."""
+    if event.actor_id is not None:
+        return "user"
+    meta = event.metadata if isinstance(event.metadata, dict) else {}
+    raw_kind = str(meta.get("actor_kind") or "").strip().lower()
+    if raw_kind == "external":
+        return "external"
+    return "system"
+
+
 def list_incident_timeline(
     *,
     organization: Organization,
@@ -1109,7 +1134,7 @@ def list_incident_timeline(
     incident_id: uuid.UUID,
     resource_access_policy: ResourceAccessPolicy | None = None,
 ) -> list[IncidentTimelineEvent]:
-    """Return chronological timeline events for a permitted Incident."""
+    """Return chronological timeline events for a permitted Incident with deterministic tiebreaker."""
     incident = get_incident(
         organization=organization,
         actor=actor,
@@ -1127,8 +1152,91 @@ def list_incident_timeline(
     return list(
         IncidentTimelineEvent.objects.select_related("actor", "actor_membership")
         .filter(organization=organization, incident=incident)
-        .order_by("occurred_at", "created_at")
+        .order_by("occurred_at", "created_at", "id")
     )
+
+
+def list_incident_timeline_page(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    limit: int = 50,
+    offset: int = 0,
+    event_type: str | None = None,
+    event_group: str | None = None,
+    actor_kind: str | None = None,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    """Return bounded, deterministically ordered timeline page for a permitted Incident."""
+    bounded_limit = max(1, min(int(limit), 100))
+    bounded_offset = max(0, int(offset))
+
+    incident = get_incident(
+        organization=organization,
+        actor=actor,
+        incident_id=incident_id,
+        resource_access_policy=resource_access_policy,
+    )
+    require_permission(
+        actor,
+        "incident.timeline.view",
+        organization,
+        resource=incident.service,
+        environment=incident.environment,
+        resource_access_policy=resource_access_policy,
+    )
+
+    qs = (
+        IncidentTimelineEvent.objects.select_related("actor", "actor_membership")
+        .filter(organization=organization, incident=incident)
+        .order_by("occurred_at", "created_at", "id")
+    )
+    cleaned_type = (event_type or "").strip()
+    if cleaned_type:
+        if cleaned_type not in IncidentTimelineEvent.EventType.values:
+            raise ValidationError({"event_type": [f"Unsupported event_type '{cleaned_type}'."]})
+        qs = qs.filter(event_type=cleaned_type)
+
+    cleaned_group = (event_group or "").strip().lower()
+    if cleaned_group == "notes":
+        qs = qs.filter(event_type__in=list(_TIMELINE_NOTE_TYPES))
+    elif cleaned_group == "evidence":
+        qs = qs.filter(event_type__in=list(_TIMELINE_EVIDENCE_TYPES))
+    elif cleaned_group == "system":
+        qs = qs.filter(actor__isnull=True)
+    elif cleaned_group == "user":
+        qs = qs.filter(actor__isnull=False)
+    elif cleaned_group and cleaned_group != "all":
+        raise ValidationError({"event_group": [f"Unsupported event_group '{cleaned_group}'."]})
+
+    cleaned_actor_kind = (actor_kind or "").strip().lower()
+    if cleaned_actor_kind == "user":
+        qs = qs.filter(actor__isnull=False)
+    elif cleaned_actor_kind in {"system", "external"}:
+        qs = qs.filter(actor__isnull=True)
+    elif cleaned_actor_kind:
+        raise ValidationError({"actor_kind": [f"Unsupported actor_kind '{cleaned_actor_kind}'."]})
+
+    total = qs.count()
+    if cleaned_actor_kind in {"system", "external"}:
+        matched = [
+            ev
+            for ev in qs
+            if classify_timeline_actor_kind(ev) == cleaned_actor_kind
+        ]
+        total = len(matched)
+        results = matched[bounded_offset : bounded_offset + bounded_limit]
+    else:
+        results = list(qs[bounded_offset : bounded_offset + bounded_limit])
+
+    return {
+        "results": results,
+        "total": total,
+        "limit": bounded_limit,
+        "offset": bounded_offset,
+        "has_more": (bounded_offset + len(results)) < total,
+    }
 
 
 def list_incident_alerts(
@@ -1364,10 +1472,43 @@ def get_incident_evidence_and_health_context(
         resource_access_policy=resource_access_policy,
     )
 
+    confirmed_evidence = _serialize_confirmed_evidence_for_incident(
+        organization=organization,
+        actor=actor,
+        incident=incident,
+        resource_access_policy=resource_access_policy,
+    )
+    candidate_classifications: dict[str, dict[str, Any]] = {}
+    for ev in log_events:
+        attrs = ev.attributes if isinstance(ev.attributes, dict) else {}
+        trace_id = str(attrs.get("trace_id") or "").strip()
+        request_id = str(attrs.get("request_id") or "").strip()
+        correlation_id = str(attrs.get("correlation_id") or "").strip()
+        if trace_id or request_id or correlation_id:
+            candidate_classifications[str(ev.id)] = {
+                "confidence_class": "identifier_correlation",
+                "is_confirmed": False,
+                "reason": "explicit_identifier_present",
+                "trace_id": trace_id or None,
+                "request_id": request_id or None,
+                "correlation_id": correlation_id or None,
+            }
+        else:
+            candidate_classifications[str(ev.id)] = {
+                "confidence_class": "time_window_service_overlap",
+                "is_confirmed": False,
+                "reason": "time_window_service_overlap",
+                "trace_id": None,
+                "request_id": None,
+                "correlation_id": None,
+            }
+
     return {
         "incident": incident,
         "log_events": log_events,
         "metric_series": metric_series_entries,
+        "confirmed_evidence": confirmed_evidence,
+        "candidate_classifications": candidate_classifications,
         "service_health": {
             "service_id": service.id,
             "service_name": service.name,
@@ -3101,9 +3242,24 @@ def get_post_incident_review(
         .filter(organization=organization, incident=incident)
         .first()
     )
+    confirmed_evidence = _serialize_confirmed_evidence_for_incident(
+        organization=organization,
+        actor=actor,
+        incident=incident,
+        resource_access_policy=resource_access_policy,
+    )
+    action_items = _serialize_action_items_for_incident(
+        organization=organization,
+        actor=actor,
+        incident=incident,
+        resource_access_policy=resource_access_policy,
+    )
     return {
         "review": review,
         "incident_facts": _build_persisted_incident_facts(incident),
+        "confirmed_evidence": confirmed_evidence,
+        "action_items": action_items,
+        "investigation_url_path": f"/org/{organization.slug}/incidents/{incident.id}?tab=evidence",
     }
 
 
@@ -4495,3 +4651,2385 @@ def get_organization_correlation_overview(
         "cascade_clusters": cascade_clusters,
         "incident_assessments": incident_assessments,
     }
+
+
+def _can_view_evidence_source(
+    *,
+    actor: User,
+    organization: Organization,
+    service: Service | None,
+    environment: Environment | None,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+    perm_cache: dict[tuple[uuid.UUID | None, uuid.UUID | None], bool] | None = None,
+) -> bool:
+    if service is None:
+        return True
+    key = (service.id, environment.id if environment is not None else None)
+    if perm_cache is not None and key in perm_cache:
+        return perm_cache[key]
+    allowed = has_permission(
+        actor,
+        "incident.view",
+        organization,
+        resource=service,
+        environment=environment,
+        resource_access_policy=resource_access_policy,
+    ) or has_permission(
+        actor,
+        "service.view",
+        organization,
+        resource=service,
+        environment=environment,
+        resource_access_policy=resource_access_policy,
+    )
+    if perm_cache is not None:
+        perm_cache[key] = allowed
+    return allowed
+
+
+def _build_safe_evidence_snapshot(
+    source_type: str,
+    source_obj: Any,
+    extra: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Build strictly allowlisted non-secret summary snapshot for an attached evidence item."""
+    if source_type == IncidentEvidenceItem.SourceType.LOG_EVENT:
+        ev: LogEvent = source_obj
+        attrs = ev.attributes if isinstance(ev.attributes, dict) else {}
+        summary = {
+            "severity": ev.severity,
+            "message": (ev.message or "")[:240],
+            "occurred_at": ev.occurred_at.isoformat() if ev.occurred_at else None,
+            "source": (ev.source or "")[:64],
+            "trace_id": str(attrs.get("trace_id") or "").strip()[:128] or None,
+            "request_id": str(attrs.get("request_id") or "").strip()[:128] or None,
+            "correlation_id": str(attrs.get("correlation_id") or "").strip()[:128] or None,
+        }
+        label = f"{ev.severity.upper()} log: {str(ev.message or ev.id)[:160]}"
+        return label[:255], {k: v for k, v in summary.items() if v is not None}
+
+    if source_type == IncidentEvidenceItem.SourceType.TRACE:
+        spans: list[TraceSpan] = source_obj
+        first = spans[0]
+        trace_id = first.trace_id
+        error_count = sum(1 for sp in spans if sp.status_code == TraceSpan.StatusCode.ERROR)
+        max_duration = max((float(sp.duration_ms) for sp in spans), default=0.0)
+        summary = {
+            "trace_id": trace_id,
+            "span_count": len(spans),
+            "error_span_count": error_count,
+            "max_duration_ms": round(max_duration, 2),
+            "root_span_name": (first.name or "")[:160],
+        }
+        label = f"Trace {trace_id[:24]} ({len(spans)} spans)"
+        return label[:255], summary
+
+    if source_type == IncidentEvidenceItem.SourceType.TRACE_SPAN:
+        sp: TraceSpan = source_obj
+        summary = {
+            "trace_id": sp.trace_id,
+            "span_id": sp.span_id,
+            "parent_span_id": sp.parent_span_id or None,
+            "name": (sp.name or "")[:160],
+            "status_code": sp.status_code,
+            "duration_ms": round(float(sp.duration_ms), 2),
+            "started_at": sp.started_at.isoformat() if sp.started_at else None,
+        }
+        label = f"Span {sp.name} ({sp.span_id[:16]})"
+        return label[:255], {k: v for k, v in summary.items() if v is not None}
+
+    if source_type == IncidentEvidenceItem.SourceType.ALERT:
+        alert: Alert = source_obj
+        summary = {
+            "alert_title": (alert.title or "")[:180],
+            "severity": alert.severity,
+            "status": alert.status,
+            "fingerprint": (alert.fingerprint or "")[:64],
+            "last_detected_at": alert.last_detected_at.isoformat() if alert.last_detected_at else None,
+        }
+        label = f"Alert: {str(alert.title or alert.id)[:180]}"
+        return label[:255], {k: v for k, v in summary.items() if v is not None}
+
+    if source_type == IncidentEvidenceItem.SourceType.METRIC_SERIES:
+        series: MetricSeries = source_obj
+        summary = {
+            "metric_name": (series.name or "")[:160],
+            "unit": (series.unit or "")[:32],
+            "last_point_at": series.last_point_at.isoformat() if series.last_point_at else None,
+        }
+        label = f"Metric: {str(series.name or series.id)[:180]}"
+        return label[:255], {k: v for k, v in summary.items() if v is not None}
+
+    return str(extra or ""), {}
+
+
+def _serialize_confirmed_evidence_for_incident(
+    *,
+    organization: Organization,
+    actor: User,
+    incident: Incident,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> list[dict[str, Any]]:
+    """Return active IncidentEvidenceItems enriched with batched live source status and RBAC redaction."""
+    items = list(
+        IncidentEvidenceItem.objects.select_related(
+            "source_service",
+            "source_environment",
+            "attached_by",
+        )
+        .filter(
+            organization=organization,
+            incident=incident,
+            removed_at__isnull=True,
+        )
+        .order_by("-created_at", "-id")
+    )
+    if not items:
+        return []
+
+    log_ids: list[uuid.UUID] = []
+    alert_ids: list[uuid.UUID] = []
+    metric_ids: list[uuid.UUID] = []
+    trace_ids: list[str] = []
+    span_ids: list[str] = []
+    for item in items:
+        if item.source_type == IncidentEvidenceItem.SourceType.LOG_EVENT:
+            try:
+                log_ids.append(uuid.UUID(item.source_identifier))
+            except ValueError:
+                pass
+        elif item.source_type == IncidentEvidenceItem.SourceType.ALERT:
+            try:
+                alert_ids.append(uuid.UUID(item.source_identifier))
+            except ValueError:
+                pass
+        elif item.source_type == IncidentEvidenceItem.SourceType.METRIC_SERIES:
+            try:
+                metric_ids.append(uuid.UUID(item.source_identifier))
+            except ValueError:
+                pass
+        elif item.source_type == IncidentEvidenceItem.SourceType.TRACE:
+            trace_ids.append(item.source_identifier)
+        elif item.source_type == IncidentEvidenceItem.SourceType.TRACE_SPAN:
+            span_ids.append(item.source_identifier)
+
+    existing_logs = (
+        set(
+            str(pk)
+            for pk in LogEvent.objects.filter(organization=organization, id__in=log_ids).values_list(
+                "id", flat=True
+            )
+        )
+        if log_ids
+        else set()
+    )
+    existing_alerts = (
+        set(
+            str(pk)
+            for pk in Alert.objects.filter(organization=organization, id__in=alert_ids).values_list(
+                "id", flat=True
+            )
+        )
+        if alert_ids
+        else set()
+    )
+    existing_metrics = (
+        set(
+            str(pk)
+            for pk in MetricSeries.objects.filter(
+                organization=organization, id__in=metric_ids
+            ).values_list("id", flat=True)
+        )
+        if metric_ids
+        else set()
+    )
+    existing_traces = (
+        set(
+            TraceSpan.objects.filter(organization=organization, trace_id__in=trace_ids).values_list(
+                "trace_id", flat=True
+            )
+        )
+        if trace_ids
+        else set()
+    )
+    existing_spans_by_id = (
+        set(
+            TraceSpan.objects.filter(organization=organization, span_id__in=span_ids).values_list(
+                "span_id", flat=True
+            )
+        )
+        if span_ids
+        else set()
+    )
+
+    perm_cache: dict[tuple[uuid.UUID | None, uuid.UUID | None], bool] = {}
+    results: list[dict[str, Any]] = []
+    for item in items:
+        can_view = _can_view_evidence_source(
+            actor=actor,
+            organization=organization,
+            service=item.source_service,
+            environment=item.source_environment,
+            resource_access_policy=resource_access_policy,
+            perm_cache=perm_cache,
+        )
+        if not can_view:
+            results.append(
+                {
+                    "id": str(item.id),
+                    "incident": str(item.incident_id),
+                    "source_type": item.source_type,
+                    "source_identifier": None,
+                    "source_label": "Restricted evidence source",
+                    "confidence_class": item.confidence_class,
+                    "is_confirmed": True,
+                    "source_status": "restricted",
+                    "source_service_id": None,
+                    "source_service_name": None,
+                    "source_environment_id": None,
+                    "source_environment_name": None,
+                    "evidence_note": "",
+                    "snapshot_summary": {},
+                    "attached_by_email": item.attached_by.email if item.attached_by_id else None,
+                    "created_at": item.created_at.isoformat(),
+                    "redacted": True,
+                }
+            )
+            continue
+
+        if item.source_type == IncidentEvidenceItem.SourceType.LOG_EVENT:
+            available = item.source_identifier in existing_logs
+        elif item.source_type == IncidentEvidenceItem.SourceType.ALERT:
+            available = item.source_identifier in existing_alerts
+        elif item.source_type == IncidentEvidenceItem.SourceType.METRIC_SERIES:
+            available = item.source_identifier in existing_metrics
+        elif item.source_type == IncidentEvidenceItem.SourceType.TRACE:
+            available = item.source_identifier in existing_traces
+        else:
+            available = item.source_identifier in existing_spans_by_id
+
+        results.append(
+            {
+                "id": str(item.id),
+                "incident": str(item.incident_id),
+                "source_type": item.source_type,
+                "source_identifier": item.source_identifier,
+                "source_label": item.source_label,
+                "confidence_class": item.confidence_class,
+                "is_confirmed": True,
+                "source_status": "available" if available else "unavailable",
+                "source_service_id": str(item.source_service_id) if item.source_service_id else None,
+                "source_service_name": item.source_service.name if item.source_service_id else None,
+                "source_environment_id": (
+                    str(item.source_environment_id) if item.source_environment_id else None
+                ),
+                "source_environment_name": (
+                    item.source_environment.name if item.source_environment_id else None
+                ),
+                "evidence_note": item.evidence_note,
+                "snapshot_summary": item.snapshot_summary if isinstance(item.snapshot_summary, dict) else {},
+                "attached_by_email": item.attached_by.email if item.attached_by_id else None,
+                "created_at": item.created_at.isoformat(),
+                "redacted": False,
+            }
+        )
+    return results
+
+
+def list_incident_evidence_items(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> list[dict[str, Any]]:
+    """List explicitly confirmed evidence items attached to a permitted Incident."""
+    incident = get_incident(
+        organization=organization,
+        actor=actor,
+        incident_id=incident_id,
+        resource_access_policy=resource_access_policy,
+    )
+    return _serialize_confirmed_evidence_for_incident(
+        organization=organization,
+        actor=actor,
+        incident=incident,
+        resource_access_policy=resource_access_policy,
+    )
+
+
+def _resolve_evidence_source(
+    *,
+    organization: Organization,
+    source_type: str,
+    source_identifier: str,
+) -> tuple[Any, Service | None, Environment | None, str]:
+    """Resolve real tenant-scoped source record or raise Http404 / ValidationError."""
+    cleaned_id = (source_identifier or "").strip()
+    if not cleaned_id:
+        raise ValidationError({"source_identifier": ["Source identifier is required."]})
+
+    if source_type == IncidentEvidenceItem.SourceType.LOG_EVENT:
+        try:
+            pk = uuid.UUID(cleaned_id)
+        except ValueError as exc:
+            raise ValidationError(
+                {"source_identifier": ["log_event identifier must be a valid UUID."]}
+            ) from exc
+        obj = (
+            LogEvent.objects.select_related("service", "environment")
+            .filter(organization=organization, pk=pk)
+            .first()
+        )
+        if obj is None:
+            raise Http404("Log event not found.")
+        return obj, obj.service, obj.environment, str(obj.id)
+
+    if source_type == IncidentEvidenceItem.SourceType.ALERT:
+        try:
+            pk = uuid.UUID(cleaned_id)
+        except ValueError as exc:
+            raise ValidationError(
+                {"source_identifier": ["alert identifier must be a valid UUID."]}
+            ) from exc
+        obj = (
+            Alert.objects.select_related("service", "environment")
+            .filter(organization=organization, pk=pk)
+            .first()
+        )
+        if obj is None:
+            raise Http404("Alert not found.")
+        return obj, obj.service, obj.environment, str(obj.id)
+
+    if source_type == IncidentEvidenceItem.SourceType.METRIC_SERIES:
+        try:
+            pk = uuid.UUID(cleaned_id)
+        except ValueError as exc:
+            raise ValidationError(
+                {"source_identifier": ["metric_series identifier must be a valid UUID."]}
+            ) from exc
+        obj = (
+            MetricSeries.objects.select_related("service", "environment")
+            .filter(organization=organization, pk=pk)
+            .first()
+        )
+        if obj is None:
+            raise Http404("Metric series not found.")
+        return obj, obj.service, obj.environment, str(obj.id)
+
+    if source_type == IncidentEvidenceItem.SourceType.TRACE:
+        if not _SAFE_CONTEXT_TOKEN_RE.match(cleaned_id):
+            raise ValidationError(
+                {"source_identifier": ["trace identifier contains invalid characters."]}
+            )
+        spans = list(
+            TraceSpan.objects.select_related("service", "environment")
+            .filter(organization=organization, trace_id=cleaned_id)
+            .order_by("started_at", "id")[:50]
+        )
+        if not spans:
+            raise Http404("Trace not found.")
+        return spans, spans[0].service, spans[0].environment, cleaned_id
+
+    if source_type == IncidentEvidenceItem.SourceType.TRACE_SPAN:
+        if not _SAFE_CONTEXT_TOKEN_RE.match(cleaned_id):
+            raise ValidationError(
+                {"source_identifier": ["trace_span identifier contains invalid characters."]}
+            )
+        obj = (
+            TraceSpan.objects.select_related("service", "environment")
+            .filter(organization=organization, span_id=cleaned_id)
+            .order_by("started_at", "id")
+            .first()
+        )
+        if obj is None:
+            raise Http404("Trace span not found.")
+        return obj, obj.service, obj.environment, obj.span_id
+
+    raise ValidationError({"source_type": [f"Unsupported source_type '{source_type}'."]})
+
+
+def attach_incident_evidence(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    source_type: str,
+    source_identifier: str,
+    evidence_note: str = "",
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Attach an existing, permitted, same-org telemetry/alert record as confirmed Incident evidence."""
+    cleaned_note = (evidence_note or "").strip()[:500]
+    try:
+        with transaction.atomic():
+            locked_org, locked_svc, locked_env, incident, actor_membership = _lock_incident_for_mutation(
+                organization=organization,
+                actor=actor,
+                incident_id=incident_id,
+                permission_code="incident.update",
+                denied_action="incident.evidence_attach_denied",
+                correlation_id=correlation_id,
+                resource_access_policy=resource_access_policy,
+            )
+            if incident.status == Incident.Status.CLOSED:
+                raise ValidationError(
+                    {"status": ["Cannot attach evidence to a closed incident."]},
+                    code="incident_closed",
+                )
+
+            source_obj, src_svc, src_env, canonical_id = _resolve_evidence_source(
+                organization=locked_org,
+                source_type=source_type,
+                source_identifier=source_identifier,
+            )
+            if not _can_view_evidence_source(
+                actor=actor,
+                organization=locked_org,
+                service=src_svc,
+                environment=src_env,
+                resource_access_policy=resource_access_policy,
+            ):
+                _record_denied_if_active_member(
+                    organization=locked_org,
+                    actor=actor,
+                    action="incident.evidence_attach_denied",
+                    target_type="incident",
+                    target_id=incident.id,
+                    correlation_id=correlation_id,
+                    metadata={"source_type": source_type, "reason": "source_scope_denied"},
+                )
+                raise PermissionDenied("You do not have permission to attach evidence from this source scope.")
+
+            existing = (
+                IncidentEvidenceItem.objects.select_related(
+                    "source_service",
+                    "source_environment",
+                    "attached_by",
+                )
+                .filter(
+                    organization=locked_org,
+                    incident=incident,
+                    source_type=source_type,
+                    source_identifier=canonical_id,
+                    removed_at__isnull=True,
+                )
+                .first()
+            )
+            if existing is not None:
+                serialized = [
+                    row
+                    for row in _serialize_confirmed_evidence_for_incident(
+                        organization=locked_org,
+                        actor=actor,
+                        incident=incident,
+                        resource_access_policy=resource_access_policy,
+                    )
+                    if row["id"] == str(existing.id)
+                ]
+                return serialized[0], False
+
+            source_label, snapshot_summary = _build_safe_evidence_snapshot(source_type, source_obj)
+            try:
+                item = IncidentEvidenceItem.objects.create(
+                    organization=locked_org,
+                    incident=incident,
+                    source_type=source_type,
+                    source_identifier=canonical_id,
+                    source_label=source_label,
+                    confidence_class=IncidentEvidenceItem.ConfidenceClass.EXPLICIT_CONFIRMED,
+                    source_service=src_svc,
+                    source_environment=src_env,
+                    evidence_note=cleaned_note,
+                    snapshot_summary=snapshot_summary,
+                    attached_by=actor,
+                    attached_by_membership=actor_membership,
+                )
+            except IntegrityError:
+                existing = IncidentEvidenceItem.objects.get(
+                    organization=locked_org,
+                    incident=incident,
+                    source_type=source_type,
+                    source_identifier=canonical_id,
+                    removed_at__isnull=True,
+                )
+                serialized = [
+                    row
+                    for row in _serialize_confirmed_evidence_for_incident(
+                        organization=locked_org,
+                        actor=actor,
+                        incident=incident,
+                        resource_access_policy=resource_access_policy,
+                    )
+                    if row["id"] == str(existing.id)
+                ]
+                return serialized[0], False
+
+            _record_timeline_event(
+                organization=locked_org,
+                incident=incident,
+                actor=actor,
+                actor_membership=actor_membership,
+                event_type=IncidentTimelineEvent.EventType.EVIDENCE_ATTACHED,
+                summary=f"Attached {source_type} evidence: {source_label}"[:500],
+                metadata={
+                    "evidence_item_id": str(item.id),
+                    "source_type": source_type,
+                    "source_identifier": canonical_id,
+                    "confidence_class": item.confidence_class,
+                },
+            )
+            record_authorization_audit(
+                organization=locked_org,
+                actor=actor,
+                action="incident.evidence_attached",
+                target_type="incident",
+                target_id=incident.id,
+                correlation_id=correlation_id,
+                metadata={
+                    "evidence_item_id": str(item.id),
+                    "source_type": source_type,
+                    "service_id": str(locked_svc.id),
+                    "environment_id": str(locked_env.id) if locked_env else None,
+                    "actor_membership_id": str(actor_membership.id),
+                },
+            )
+            serialized = [
+                row
+                for row in _serialize_confirmed_evidence_for_incident(
+                    organization=locked_org,
+                    actor=actor,
+                    incident=incident,
+                    resource_access_policy=resource_access_policy,
+                )
+                if row["id"] == str(item.id)
+            ]
+            return serialized[0], True
+    except PermissionDenied:
+        raise
+
+
+def remove_incident_evidence(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    evidence_id: uuid.UUID,
+    reason: str = "",
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    """Soft-remove a confirmed evidence item while preserving audit history."""
+    cleaned_reason = (reason or "").strip()[:300]
+    with transaction.atomic():
+        locked_org, locked_svc, locked_env, incident, actor_membership = _lock_incident_for_mutation(
+            organization=organization,
+            actor=actor,
+            incident_id=incident_id,
+            permission_code="incident.update",
+            denied_action="incident.evidence_remove_denied",
+            correlation_id=correlation_id,
+            resource_access_policy=resource_access_policy,
+        )
+        if incident.status == Incident.Status.CLOSED:
+            raise ValidationError(
+                {"status": ["Cannot remove evidence from a closed incident."]},
+                code="incident_closed",
+            )
+        item = (
+            IncidentEvidenceItem.objects.select_for_update()
+            .filter(
+                organization=locked_org,
+                incident=incident,
+                pk=evidence_id,
+                removed_at__isnull=True,
+            )
+            .first()
+        )
+        if item is None:
+            raise Http404("Evidence item not found.")
+
+        item.removed_at = timezone.now()
+        item.removed_by = actor
+        item.removed_reason = cleaned_reason
+        item.save(update_fields=["removed_at", "removed_by", "removed_reason", "updated_at"])
+
+        summary_suffix = f" ({cleaned_reason})" if cleaned_reason else ""
+        _record_timeline_event(
+            organization=locked_org,
+            incident=incident,
+            actor=actor,
+            actor_membership=actor_membership,
+            event_type=IncidentTimelineEvent.EventType.EVIDENCE_REMOVED,
+            summary=f"Removed {item.source_type} evidence: {item.source_label}{summary_suffix}"[:500],
+            metadata={
+                "evidence_item_id": str(item.id),
+                "source_type": item.source_type,
+                "source_identifier": item.source_identifier,
+                "removed_reason": cleaned_reason,
+            },
+        )
+        record_authorization_audit(
+            organization=locked_org,
+            actor=actor,
+            action="incident.evidence_removed",
+            target_type="incident",
+            target_id=incident.id,
+            correlation_id=correlation_id,
+            metadata={
+                "evidence_item_id": str(item.id),
+                "source_type": item.source_type,
+                "service_id": str(locked_svc.id),
+                "environment_id": str(locked_env.id) if locked_env else None,
+                "actor_membership_id": str(actor_membership.id),
+            },
+        )
+        return {
+            "id": str(item.id),
+            "removed": True,
+            "removed_at": item.removed_at.isoformat(),
+            "removed_reason": item.removed_reason,
+        }
+
+
+def get_incident_investigation_context(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    trace_id: str | None = None,
+    request_id: str | None = None,
+    correlation_id: str | None = None,
+    service_id: str | None = None,
+    environment_id: str | None = None,
+    evidence_id: str | None = None,
+    time_range: str | None = None,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    """Validate shareable investigation URL parameters against org tenancy and caller RBAC.
+
+    Never leaks cross-org record existence or secrets.
+    """
+    incident = get_incident(
+        organization=organization,
+        actor=actor,
+        incident_id=incident_id,
+        resource_access_policy=resource_access_policy,
+    )
+    issues: list[dict[str, str]] = []
+    validated: dict[str, str | None] = {
+        "trace_id": None,
+        "request_id": None,
+        "correlation_id": None,
+        "service_id": None,
+        "environment_id": None,
+        "evidence_id": None,
+        "range": None,
+    }
+
+    if time_range and time_range.strip():
+        cleaned_range = time_range.strip()
+        if cleaned_range in _ALLOWED_INVESTIGATION_RANGES:
+            validated["range"] = cleaned_range
+        else:
+            issues.append({"param": "range", "code": "invalid_format", "message": "Unsupported time range."})
+
+    if trace_id and trace_id.strip():
+        cleaned_trace = trace_id.strip()
+        if not _SAFE_CONTEXT_TOKEN_RE.match(cleaned_trace):
+            issues.append({"param": "traceId", "code": "invalid_format", "message": "Malformed trace identifier."})
+        else:
+            spans = list(
+                TraceSpan.objects.select_related("service", "environment")
+                .filter(organization=organization, trace_id=cleaned_trace)[:10]
+            )
+            if not spans:
+                issues.append(
+                    {"param": "traceId", "code": "unavailable", "message": "Referenced trace is unavailable."}
+                )
+            elif not any(
+                _can_view_evidence_source(
+                    actor=actor,
+                    organization=organization,
+                    service=sp.service,
+                    environment=sp.environment,
+                    resource_access_policy=resource_access_policy,
+                )
+                for sp in spans
+            ):
+                issues.append(
+                    {"param": "traceId", "code": "unauthorized", "message": "You do not have access to this trace."}
+                )
+            else:
+                validated["trace_id"] = cleaned_trace
+
+    for key, param_name, raw_val in (
+        ("request_id", "requestId", request_id),
+        ("correlation_id", "correlationId", correlation_id),
+    ):
+        if raw_val and raw_val.strip():
+            cleaned = raw_val.strip()
+            if _SAFE_CONTEXT_TOKEN_RE.match(cleaned):
+                validated[key] = cleaned
+            else:
+                issues.append(
+                    {"param": param_name, "code": "invalid_format", "message": f"Malformed {param_name}."}
+                )
+
+    if service_id and service_id.strip():
+        try:
+            svc_pk = uuid.UUID(service_id.strip())
+            svc = Service.objects.filter(organization=organization, pk=svc_pk).first()
+            if svc is None:
+                issues.append(
+                    {"param": "serviceId", "code": "unavailable", "message": "Referenced service is unavailable."}
+                )
+            elif not _can_view_evidence_source(
+                actor=actor,
+                organization=organization,
+                service=svc,
+                environment=None,
+                resource_access_policy=resource_access_policy,
+            ):
+                issues.append(
+                    {"param": "serviceId", "code": "unauthorized", "message": "You do not have access to this service."}
+                )
+            else:
+                validated["service_id"] = str(svc.id)
+        except ValueError:
+            issues.append(
+                {"param": "serviceId", "code": "invalid_format", "message": "serviceId must be a valid UUID."}
+            )
+
+    if environment_id and environment_id.strip():
+        try:
+            env_pk = uuid.UUID(environment_id.strip())
+            env = Environment.objects.select_related("service").filter(
+                service__organization=organization, pk=env_pk
+            ).first()
+            if env is None:
+                issues.append(
+                    {"param": "environmentId", "code": "unavailable", "message": "Referenced environment is unavailable."}
+                )
+            elif not _can_view_evidence_source(
+                actor=actor,
+                organization=organization,
+                service=env.service,
+                environment=env,
+                resource_access_policy=resource_access_policy,
+            ):
+                issues.append(
+                    {
+                        "param": "environmentId",
+                        "code": "unauthorized",
+                        "message": "You do not have access to this environment.",
+                    }
+                )
+            else:
+                validated["environment_id"] = str(env.id)
+        except ValueError:
+            issues.append(
+                {
+                    "param": "environmentId",
+                    "code": "invalid_format",
+                    "message": "environmentId must be a valid UUID.",
+                }
+            )
+
+    if evidence_id and evidence_id.strip():
+        try:
+            ev_pk = uuid.UUID(evidence_id.strip())
+            ev = (
+                IncidentEvidenceItem.objects.select_related("source_service", "source_environment")
+                .filter(
+                    organization=organization,
+                    incident=incident,
+                    pk=ev_pk,
+                    removed_at__isnull=True,
+                )
+                .first()
+            )
+            if ev is None:
+                issues.append(
+                    {"param": "evidenceId", "code": "unavailable", "message": "Referenced evidence item is unavailable."}
+                )
+            elif not _can_view_evidence_source(
+                actor=actor,
+                organization=organization,
+                service=ev.source_service,
+                environment=ev.source_environment,
+                resource_access_policy=resource_access_policy,
+            ):
+                issues.append(
+                    {
+                        "param": "evidenceId",
+                        "code": "unauthorized",
+                        "message": "You do not have access to this evidence item.",
+                    }
+                )
+            else:
+                validated["evidence_id"] = str(ev.id)
+        except ValueError:
+            issues.append(
+                {"param": "evidenceId", "code": "invalid_format", "message": "evidenceId must be a valid UUID."}
+            )
+
+    return {
+        "incident_id": str(incident.id),
+        "validated_context": validated,
+        "issues": issues,
+        "is_complete": len(issues) == 0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# L4 Action Items Tracking, Ownership, Due Dates & Follow-up Verification
+# ---------------------------------------------------------------------------
+
+ALLOWED_ACTION_ITEM_TRANSITIONS: dict[str, frozenset[str]] = {
+    IncidentActionItem.Status.OPEN: frozenset(
+        {
+            IncidentActionItem.Status.IN_PROGRESS,
+            IncidentActionItem.Status.BLOCKED,
+            IncidentActionItem.Status.CANCELLED,
+        }
+    ),
+    IncidentActionItem.Status.IN_PROGRESS: frozenset(
+        {
+            IncidentActionItem.Status.BLOCKED,
+            IncidentActionItem.Status.COMPLETED,
+            IncidentActionItem.Status.CANCELLED,
+        }
+    ),
+    IncidentActionItem.Status.BLOCKED: frozenset(
+        {
+            IncidentActionItem.Status.IN_PROGRESS,
+            IncidentActionItem.Status.CANCELLED,
+        }
+    ),
+    # Reopen from COMPLETED uses explicit reopen_action_item() for audit preservation.
+    IncidentActionItem.Status.COMPLETED: frozenset(),
+    # CANCELLED is terminal to preserve operational accountability.
+    IncidentActionItem.Status.CANCELLED: frozenset(),
+}
+
+DUE_SOON_WINDOW = timedelta(hours=48)
+MAX_ACTION_ITEMS_LIMIT = 100
+DEFAULT_ACTION_ITEMS_LIMIT = 25
+
+
+def compute_action_item_due_state(
+    item: IncidentActionItem,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Compute server-authoritative overdue status and due timing classification.
+
+    Completed and cancelled action items are never marked overdue.
+    """
+    ref_now = now or timezone.now()
+    if item.due_at is None:
+        return {"is_overdue": False, "due_timing": "none"}
+
+    due_at = item.due_at
+    if timezone.is_naive(due_at):
+        due_at = timezone.make_aware(due_at, dt_timezone.utc)
+
+    if item.status == IncidentActionItem.Status.COMPLETED:
+        if item.completed_at is not None:
+            completed_at = item.completed_at
+            if timezone.is_naive(completed_at):
+                completed_at = timezone.make_aware(completed_at, dt_timezone.utc)
+            if completed_at > due_at:
+                return {"is_overdue": False, "due_timing": "completed_late"}
+        return {"is_overdue": False, "due_timing": "completed_on_time"}
+
+    if item.status == IncidentActionItem.Status.CANCELLED:
+        return {"is_overdue": False, "due_timing": "none"}
+
+    if due_at < ref_now:
+        return {"is_overdue": True, "due_timing": "overdue"}
+
+    if due_at.date() == ref_now.date():
+        return {"is_overdue": False, "due_timing": "due_today"}
+
+    if due_at <= ref_now + DUE_SOON_WINDOW:
+        return {"is_overdue": False, "due_timing": "due_soon"}
+
+    return {"is_overdue": False, "due_timing": "on_track"}
+
+
+def _normalize_due_at(raw_due_at: datetime | None) -> datetime | None:
+    if raw_due_at is None:
+        return None
+    if timezone.is_naive(raw_due_at):
+        raise ValidationError(
+            {"due_at": ["due_at must include a timezone offset (UTC recommended)."]},
+            code="naive_due_at",
+        )
+    return raw_due_at.astimezone(dt_timezone.utc)
+
+
+def _assert_action_item_write_permission(
+    *,
+    organization: Organization,
+    actor: User,
+    service: Service,
+    environment: Environment | None,
+    denied_action: str,
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> OrganizationMembership:
+    for perm_code in (
+        "incident.update",
+        "incident.investigate",
+        "incident.resolve",
+        "incident.close",
+    ):
+        if has_permission(
+            actor,
+            perm_code,
+            organization,
+            resource=service,
+            environment=environment,
+            require_operational=True,
+            resource_access_policy=resource_access_policy,
+        ):
+            return require_permission(
+                actor,
+                perm_code,
+                organization,
+                resource=service,
+                environment=environment,
+                require_operational=True,
+                resource_access_policy=resource_access_policy,
+            )
+    _record_denied_if_active_member(
+        actor=actor,
+        organization=organization,
+        action=denied_action,
+        permission_code="incident.update",
+        resource=service,
+        environment=environment,
+        correlation_id=correlation_id,
+    )
+    raise PermissionDenied(
+        "You do not have permission to manage action items for this incident scope.",
+        code="action_item_permission_denied",
+    )
+
+
+def _assert_action_item_verify_permission(
+    *,
+    organization: Organization,
+    actor: User,
+    service: Service,
+    environment: Environment | None,
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> OrganizationMembership:
+    for perm_code in ("incident.resolve", "incident.close", "incident.update"):
+        if has_permission(
+            actor,
+            perm_code,
+            organization,
+            resource=service,
+            environment=environment,
+            require_operational=True,
+            resource_access_policy=resource_access_policy,
+        ):
+            return require_permission(
+                actor,
+                perm_code,
+                organization,
+                resource=service,
+                environment=environment,
+                require_operational=True,
+                resource_access_policy=resource_access_policy,
+            )
+    _record_denied_if_active_member(
+        actor=actor,
+        organization=organization,
+        action="incident.action_item.verify",
+        permission_code="incident.resolve",
+        resource=service,
+        environment=environment,
+        correlation_id=correlation_id,
+    )
+    raise PermissionDenied(
+        "You do not have permission to verify action items for this incident scope.",
+        code="action_item_verify_permission_denied",
+    )
+
+
+def _validate_and_resolve_action_item_evidence(
+    *,
+    organization: Organization,
+    incident: Incident,
+    evidence_ids: list[uuid.UUID],
+) -> list[IncidentEvidenceItem]:
+    if not evidence_ids:
+        return []
+    unique_ids = list(dict.fromkeys(evidence_ids))
+    items = list(
+        IncidentEvidenceItem.objects.select_related("source_service", "source_environment").filter(
+            organization=organization,
+            incident=incident,
+            pk__in=unique_ids,
+            removed_at__isnull=True,
+        )
+    )
+    found_ids = {item.id for item in items}
+    missing = [str(eid) for eid in unique_ids if eid not in found_ids]
+    if missing:
+        raise ValidationError(
+            {
+                "linked_evidence_ids": [
+                    "One or more linked evidence items are missing, removed, or belong to another incident/organization."
+                ]
+            },
+            code="invalid_evidence_reference",
+        )
+    return items
+
+
+def _serialize_action_items(
+    *,
+    items: list[IncidentActionItem],
+    organization: Organization,
+    actor: User,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    ref_now = now or timezone.now()
+    perm_cache: dict[tuple[Any, Any], bool] = {}
+    results: list[dict[str, Any]] = []
+    for item in items:
+        due_state = compute_action_item_due_state(item, now=ref_now)
+        linked_evidence_payload: list[dict[str, Any]] = []
+        for ev in item.linked_evidence.all():
+            if ev.removed_at is not None:
+                continue
+            can_view = _can_view_evidence_source(
+                actor=actor,
+                organization=organization,
+                service=ev.source_service,
+                environment=ev.source_environment,
+                resource_access_policy=resource_access_policy,
+                perm_cache=perm_cache,
+            )
+            if not can_view:
+                linked_evidence_payload.append(
+                    {
+                        "id": str(ev.id),
+                        "source_type": ev.source_type,
+                        "source_identifier": None,
+                        "source_label": "Restricted evidence source",
+                        "redacted": True,
+                    }
+                )
+            else:
+                linked_evidence_payload.append(
+                    {
+                        "id": str(ev.id),
+                        "source_type": ev.source_type,
+                        "source_identifier": ev.source_identifier,
+                        "source_label": ev.source_label,
+                        "redacted": False,
+                    }
+                )
+
+        results.append(
+            {
+                "id": str(item.id),
+                "organization": str(item.organization_id),
+                "incident": str(item.incident_id),
+                "incident_title": item.incident.title,
+                "incident_status": item.incident.status,
+                "service_id": str(item.incident.service_id),
+                "service_name": item.incident.service.name,
+                "environment_id": (
+                    str(item.incident.environment_id) if item.incident.environment_id else None
+                ),
+                "environment_name": (
+                    item.incident.environment.name if item.incident.environment_id else None
+                ),
+                "post_incident_review": (
+                    str(item.post_incident_review_id) if item.post_incident_review_id else None
+                ),
+                "legacy_task_id": item.legacy_task_id or None,
+                "title": item.title,
+                "description": item.description,
+                "status": item.status,
+                "priority": item.priority,
+                "category": item.category,
+                "assignee_id": str(item.assignee_id) if item.assignee_id else None,
+                "assignee_membership_id": (
+                    str(item.assignee_membership_id) if item.assignee_membership_id else None
+                ),
+                "assignee_email": item.assignee.email if item.assignee_id else None,
+                "due_at": item.due_at.isoformat() if item.due_at else None,
+                "is_overdue": due_state["is_overdue"],
+                "due_timing": due_state["due_timing"],
+                "started_at": item.started_at.isoformat() if item.started_at else None,
+                "completed_at": item.completed_at.isoformat() if item.completed_at else None,
+                "completed_by_id": str(item.completed_by_id) if item.completed_by_id else None,
+                "completed_by_email": item.completed_by.email if item.completed_by_id else None,
+                "completion_summary": item.completion_summary,
+                "cancelled_at": item.cancelled_at.isoformat() if item.cancelled_at else None,
+                "cancelled_by_email": item.cancelled_by.email if item.cancelled_by_id else None,
+                "cancellation_reason": item.cancellation_reason,
+                "requires_verification": item.requires_verification,
+                "verification_status": item.verification_status,
+                "verified_at": item.verified_at.isoformat() if item.verified_at else None,
+                "verified_by_id": str(item.verified_by_id) if item.verified_by_id else None,
+                "verified_by_email": item.verified_by.email if item.verified_by_id else None,
+                "verification_notes": item.verification_notes,
+                "reopened_at": item.reopened_at.isoformat() if item.reopened_at else None,
+                "reopen_reason": item.reopen_reason,
+                "last_completion_snapshot": (
+                    item.last_completion_snapshot
+                    if isinstance(item.last_completion_snapshot, dict)
+                    else {}
+                ),
+                "linked_evidence": linked_evidence_payload,
+                "allowed_transitions": sorted(ALLOWED_ACTION_ITEM_TRANSITIONS.get(item.status, frozenset())),
+                "can_verify": (
+                    item.status == IncidentActionItem.Status.COMPLETED
+                    and item.verification_status
+                    in {
+                        IncidentActionItem.VerificationStatus.PENDING,
+                        IncidentActionItem.VerificationStatus.FAILED,
+                    }
+                    and (item.completed_by_id is None or item.completed_by_id != actor.id)
+                ),
+                "created_by_email": item.created_by.email if item.created_by_id else None,
+                "created_at": item.created_at.isoformat(),
+                "updated_at": item.updated_at.isoformat(),
+            }
+        )
+    return results
+
+
+def _action_item_base_queryset(organization: Organization):
+    return (
+        IncidentActionItem.objects.select_related(
+            "organization",
+            "incident",
+            "incident__service",
+            "incident__environment",
+            "post_incident_review",
+            "assignee",
+            "assignee_membership",
+            "created_by",
+            "completed_by",
+            "cancelled_by",
+            "verified_by",
+        )
+        .prefetch_related(
+            "linked_evidence",
+            "linked_evidence__source_service",
+            "linked_evidence__source_environment",
+        )
+        .filter(organization=organization)
+    )
+
+
+def _serialize_action_items_for_incident(
+    *,
+    organization: Organization,
+    actor: User,
+    incident: Incident,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> list[dict[str, Any]]:
+    items = list(
+        _action_item_base_queryset(organization)
+        .filter(incident=incident)
+        .order_by("-created_at", "-id")
+    )
+    return _serialize_action_items(
+        items=items,
+        organization=organization,
+        actor=actor,
+        resource_access_policy=resource_access_policy,
+    )
+
+
+def _filter_visible_action_items_qs(
+    *,
+    organization: Organization,
+    actor: User,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+    status: str | None = None,
+    priority: str | None = None,
+    category: str | None = None,
+    verification_status: str | None = None,
+    assignee_membership_id: uuid.UUID | None = None,
+    incident_id: uuid.UUID | None = None,
+    overdue: bool | None = None,
+    due_before: datetime | None = None,
+    due_after: datetime | None = None,
+    search: str | None = None,
+    now: datetime | None = None,
+):
+    ref_now = now or timezone.now()
+    qs = _action_item_base_queryset(organization)
+
+    if incident_id is not None:
+        qs = qs.filter(incident_id=incident_id)
+    if status:
+        cleaned_status = status.strip().lower()
+        if cleaned_status not in IncidentActionItem.Status.values:
+            raise ValidationError({"status": [f"Unsupported status '{cleaned_status}'."]})
+        qs = qs.filter(status=cleaned_status)
+    if priority:
+        cleaned_priority = priority.strip().lower()
+        if cleaned_priority not in IncidentActionItem.Priority.values:
+            raise ValidationError({"priority": [f"Unsupported priority '{cleaned_priority}'."]})
+        qs = qs.filter(priority=cleaned_priority)
+    if category:
+        cleaned_category = category.strip().lower()
+        if cleaned_category not in IncidentActionItem.Category.values:
+            raise ValidationError({"category": [f"Unsupported category '{cleaned_category}'."]})
+        qs = qs.filter(category=cleaned_category)
+    if verification_status:
+        cleaned_vs = verification_status.strip().lower()
+        if cleaned_vs not in IncidentActionItem.VerificationStatus.values:
+            raise ValidationError(
+                {"verification_status": [f"Unsupported verification_status '{cleaned_vs}'."]}
+            )
+        qs = qs.filter(verification_status=cleaned_vs)
+    if assignee_membership_id is not None:
+        qs = qs.filter(assignee_membership_id=assignee_membership_id)
+    if due_before is not None:
+        qs = qs.filter(due_at__lte=_normalize_due_at(due_before))
+    if due_after is not None:
+        qs = qs.filter(due_at__gte=_normalize_due_at(due_after))
+    if overdue is True:
+        qs = qs.filter(
+            status__in=list(IncidentActionItem.ACTIVE_STATUSES),
+            due_at__isnull=False,
+            due_at__lt=ref_now,
+        )
+    elif overdue is False:
+        qs = qs.exclude(
+            status__in=list(IncidentActionItem.ACTIVE_STATUSES),
+            due_at__isnull=False,
+            due_at__lt=ref_now,
+        )
+    if search and search.strip():
+        needle = search.strip()[:120]
+        qs = qs.filter(
+            Q(title__icontains=needle)
+            | Q(description__icontains=needle)
+            | Q(incident__title__icontains=needle)
+        )
+
+    # Filter strictly by incident.view permission on each (service, environment) scope.
+    perm_cache: dict[tuple[Any, Any], bool] = {}
+    visible_items: list[IncidentActionItem] = []
+    for item in qs:
+        key = (item.incident.service_id, item.incident.environment_id)
+        if key not in perm_cache:
+            perm_cache[key] = has_permission(
+                actor,
+                "incident.view",
+                organization,
+                resource=item.incident.service,
+                environment=item.incident.environment,
+                resource_access_policy=resource_access_policy,
+            )
+        if perm_cache[key]:
+            visible_items.append(item)
+    return visible_items
+
+
+def list_org_action_items(
+    *,
+    organization: Organization,
+    actor: User,
+    status: str | None = None,
+    priority: str | None = None,
+    category: str | None = None,
+    verification_status: str | None = None,
+    assignee_membership_id: uuid.UUID | None = None,
+    incident_id: uuid.UUID | None = None,
+    overdue: bool | None = None,
+    due_before: datetime | None = None,
+    due_after: datetime | None = None,
+    search: str | None = None,
+    limit: int = DEFAULT_ACTION_ITEMS_LIMIT,
+    offset: int = 0,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    """List RBAC-filtered corrective action items across an organization with bounded pagination."""
+    safe_limit = max(1, min(int(limit or DEFAULT_ACTION_ITEMS_LIMIT), MAX_ACTION_ITEMS_LIMIT))
+    safe_offset = max(0, int(offset or 0))
+    now = timezone.now()
+
+    visible = _filter_visible_action_items_qs(
+        organization=organization,
+        actor=actor,
+        resource_access_policy=resource_access_policy,
+        status=status,
+        priority=priority,
+        category=category,
+        verification_status=verification_status,
+        assignee_membership_id=assignee_membership_id,
+        incident_id=incident_id,
+        overdue=overdue,
+        due_before=due_before,
+        due_after=due_after,
+        search=search,
+        now=now,
+    )
+    total = len(visible)
+    page_items = visible[safe_offset : safe_offset + safe_limit]
+    return {
+        "results": _serialize_action_items(
+            items=page_items,
+            organization=organization,
+            actor=actor,
+            resource_access_policy=resource_access_policy,
+            now=now,
+        ),
+        "count": total,
+        "limit": safe_limit,
+        "offset": safe_offset,
+        "has_more": (safe_offset + safe_limit) < total,
+    }
+
+
+def get_org_action_items_summary(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID | None = None,
+    assignee_membership_id: uuid.UUID | None = None,
+    priority: str | None = None,
+    category: str | None = None,
+    due_before: datetime | None = None,
+    due_after: datetime | None = None,
+    search: str | None = None,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, int]:
+    """Return consistent server-authoritative summary counts for RBAC-visible action items."""
+    now = timezone.now()
+    visible = _filter_visible_action_items_qs(
+        organization=organization,
+        actor=actor,
+        resource_access_policy=resource_access_policy,
+        incident_id=incident_id,
+        assignee_membership_id=assignee_membership_id,
+        priority=priority,
+        category=category,
+        due_before=due_before,
+        due_after=due_after,
+        search=search,
+        now=now,
+    )
+    summary = {
+        "total_active": 0,
+        "open": 0,
+        "in_progress": 0,
+        "blocked": 0,
+        "overdue": 0,
+        "completed": 0,
+        "cancelled": 0,
+        "awaiting_verification": 0,
+        "failed_verification": 0,
+    }
+    for item in visible:
+        if item.status == IncidentActionItem.Status.OPEN:
+            summary["open"] += 1
+            summary["total_active"] += 1
+        elif item.status == IncidentActionItem.Status.IN_PROGRESS:
+            summary["in_progress"] += 1
+            summary["total_active"] += 1
+        elif item.status == IncidentActionItem.Status.BLOCKED:
+            summary["blocked"] += 1
+            summary["total_active"] += 1
+        elif item.status == IncidentActionItem.Status.COMPLETED:
+            summary["completed"] += 1
+            if item.verification_status == IncidentActionItem.VerificationStatus.PENDING:
+                summary["awaiting_verification"] += 1
+            elif item.verification_status == IncidentActionItem.VerificationStatus.FAILED:
+                summary["failed_verification"] += 1
+        elif item.status == IncidentActionItem.Status.CANCELLED:
+            summary["cancelled"] += 1
+
+        if compute_action_item_due_state(item, now=now)["is_overdue"]:
+            summary["overdue"] += 1
+    return summary
+
+
+def list_incident_action_items(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> list[dict[str, Any]]:
+    """List structured action items attached to a permitted Incident."""
+    incident = get_incident(
+        organization=organization,
+        actor=actor,
+        incident_id=incident_id,
+        resource_access_policy=resource_access_policy,
+    )
+    return _serialize_action_items_for_incident(
+        organization=organization,
+        actor=actor,
+        incident=incident,
+        resource_access_policy=resource_access_policy,
+    )
+
+
+def get_action_item(
+    *,
+    organization: Organization,
+    actor: User,
+    action_item_id: uuid.UUID,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    """Retrieve a single action item with strict org and (service, environment) RBAC check."""
+    item = (
+        _action_item_base_queryset(organization)
+        .filter(pk=action_item_id)
+        .first()
+    )
+    if item is None:
+        raise Http404("Action item not found.")
+    if not has_permission(
+        actor,
+        "incident.view",
+        organization,
+        resource=item.incident.service,
+        environment=item.incident.environment,
+        resource_access_policy=resource_access_policy,
+    ):
+        raise PermissionDenied("You do not have permission to view this action item.")
+    return _serialize_action_items(
+        items=[item],
+        organization=organization,
+        actor=actor,
+        resource_access_policy=resource_access_policy,
+    )[0]
+
+
+def _lock_action_item_for_mutation(
+    *,
+    organization: Organization,
+    actor: User,
+    action_item_id: uuid.UUID,
+    denied_action: str,
+    require_verify: bool = False,
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> tuple[Organization, Service, Environment | None, Incident, IncidentActionItem, OrganizationMembership]:
+    locked_org = Organization.objects.select_for_update(no_key=True).get(pk=organization.pk)
+    target = (
+        IncidentActionItem.objects.select_related(
+            "incident",
+            "incident__service",
+            "incident__environment",
+        )
+        .filter(organization=locked_org, pk=action_item_id)
+        .first()
+    )
+    if target is None:
+        raise Http404("Action item not found.")
+
+    locked_svc = Service.objects.select_for_update(no_key=True).get(pk=target.incident.service_id)
+    locked_env = (
+        Environment.objects.select_for_update(no_key=True).get(pk=target.incident.environment_id)
+        if target.incident.environment_id is not None
+        else None
+    )
+    incident = (
+        Incident.objects.select_for_update(of=("self",), no_key=True)
+        .select_related("service", "environment")
+        .get(pk=target.incident_id)
+    )
+    item = (
+        IncidentActionItem.objects.select_for_update(of=("self",), no_key=True)
+        .select_related("assignee", "assignee_membership", "completed_by", "verified_by", "cancelled_by")
+        .get(pk=target.pk)
+    )
+    if require_verify:
+        actor_membership = _assert_action_item_verify_permission(
+            organization=locked_org,
+            actor=actor,
+            service=locked_svc,
+            environment=locked_env,
+            correlation_id=correlation_id,
+            resource_access_policy=resource_access_policy,
+        )
+    else:
+        actor_membership = _assert_action_item_write_permission(
+            organization=locked_org,
+            actor=actor,
+            service=locked_svc,
+            environment=locked_env,
+            denied_action=denied_action,
+            correlation_id=correlation_id,
+            resource_access_policy=resource_access_policy,
+        )
+    return locked_org, locked_svc, locked_env, incident, item, actor_membership
+
+
+def create_action_item(
+    *,
+    organization: Organization,
+    actor: User,
+    incident_id: uuid.UUID,
+    title: str,
+    description: str = "",
+    priority: str = IncidentActionItem.Priority.MEDIUM,
+    category: str = IncidentActionItem.Category.RELIABILITY,
+    assignee_membership_id: uuid.UUID | None = None,
+    due_at: datetime | None = None,
+    linked_evidence_ids: list[uuid.UUID] | None = None,
+    requires_verification: bool = True,
+    attach_to_pir: bool = False,
+    legacy_task_id: str = "",
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Create a structured corrective action item tied to an Incident (and optionally its PIR)."""
+    cleaned_title = (title or "").strip()[:240]
+    if not cleaned_title:
+        raise ValidationError({"title": ["Action item title cannot be blank."]})
+    cleaned_priority = (priority or IncidentActionItem.Priority.MEDIUM).strip().lower()
+    if cleaned_priority not in IncidentActionItem.Priority.values:
+        raise ValidationError({"priority": [f"Unsupported priority '{cleaned_priority}'."]})
+    cleaned_category = (category or IncidentActionItem.Category.RELIABILITY).strip().lower()
+    if cleaned_category not in IncidentActionItem.Category.values:
+        raise ValidationError({"category": [f"Unsupported category '{cleaned_category}'."]})
+    normalized_due_at = _normalize_due_at(due_at)
+    cleaned_legacy_id = (legacy_task_id or "").strip()[:128]
+
+    with transaction.atomic():
+        locked_org = Organization.objects.select_for_update(no_key=True).get(pk=organization.pk)
+        target = (
+            Incident.objects.select_related("service", "environment")
+            .filter(organization=locked_org, pk=incident_id)
+            .first()
+        )
+        if target is None:
+            raise Http404("Incident not found.")
+        locked_svc = Service.objects.select_for_update(no_key=True).get(pk=target.service_id)
+        locked_env = (
+            Environment.objects.select_for_update(no_key=True).get(pk=target.environment_id)
+            if target.environment_id is not None
+            else None
+        )
+        incident = (
+            Incident.objects.select_for_update(of=("self",), no_key=True)
+            .select_related("service", "environment")
+            .get(pk=target.pk)
+        )
+        actor_membership = _assert_action_item_write_permission(
+            organization=locked_org,
+            actor=actor,
+            service=locked_svc,
+            environment=locked_env,
+            denied_action="incident.action_item.create",
+            correlation_id=correlation_id,
+            resource_access_policy=resource_access_policy,
+        )
+
+        # Idempotent retry guard for legacy_task_id
+        if cleaned_legacy_id:
+            existing = (
+                _action_item_base_queryset(locked_org)
+                .filter(incident=incident, legacy_task_id=cleaned_legacy_id)
+                .first()
+            )
+            if existing is not None:
+                return (
+                    _serialize_action_items(
+                        items=[existing],
+                        organization=locked_org,
+                        actor=actor,
+                        resource_access_policy=resource_access_policy,
+                    )[0],
+                    False,
+                )
+
+        assignee_membership = None
+        if assignee_membership_id is not None:
+            assignee_membership = _validate_and_resolve_assignee(
+                organization=locked_org,
+                service=locked_svc,
+                environment=locked_env,
+                assignee_membership_id=assignee_membership_id,
+                resource_access_policy=resource_access_policy,
+            )
+
+        evidence_objs = _validate_and_resolve_action_item_evidence(
+            organization=locked_org,
+            incident=incident,
+            evidence_ids=linked_evidence_ids or [],
+        )
+
+        pir = None
+        if attach_to_pir:
+            pir = PostIncidentReview.objects.filter(
+                organization=locked_org,
+                incident=incident,
+            ).first()
+
+        try:
+            item = IncidentActionItem.objects.create(
+                organization=locked_org,
+                incident=incident,
+                post_incident_review=pir,
+                legacy_task_id=cleaned_legacy_id,
+                title=cleaned_title,
+                description=(description or "").strip()[:4000],
+                status=IncidentActionItem.Status.OPEN,
+                priority=cleaned_priority,
+                category=cleaned_category,
+                assignee=assignee_membership.user if assignee_membership else None,
+                assignee_membership=assignee_membership,
+                due_at=normalized_due_at,
+                requires_verification=bool(requires_verification),
+                verification_status=(
+                    IncidentActionItem.VerificationStatus.PENDING
+                    if requires_verification
+                    else IncidentActionItem.VerificationStatus.NOT_REQUIRED
+                ),
+                created_by=actor,
+                created_by_membership=actor_membership,
+            )
+        except DjangoValidationError as exc:
+            _raise_drf_validation(exc)
+        except IntegrityError as exc:
+            raise ValidationError(
+                {"legacy_task_id": ["An action item with this legacy task identifier already exists."]}
+            ) from exc
+
+        if evidence_objs:
+            item.linked_evidence.set(evidence_objs)
+
+        IncidentTimelineEvent.objects.create(
+            organization=locked_org,
+            incident=incident,
+            actor=actor,
+            actor_membership=actor_membership,
+            event_type=IncidentTimelineEvent.EventType.ACTION_ITEM_CREATED,
+            summary=f"Action item created: {item.title}"[:500],
+            metadata=_sanitize_audit_metadata(
+                {
+                    "action_item_id": str(item.id),
+                    "title": item.title,
+                    "priority": item.priority,
+                    "category": item.category,
+                    "assignee_email": assignee_membership.user.email if assignee_membership else None,
+                    "due_at": item.due_at.isoformat() if item.due_at else None,
+                    "requires_verification": item.requires_verification,
+                    "linked_evidence_count": len(evidence_objs),
+                }
+            ),
+            occurred_at=timezone.now(),
+        )
+        record_authorization_audit(
+            organization=locked_org,
+            actor=actor,
+            action="incident.action_item.create",
+            decision=AuthorizationAuditLog.Decision.ALLOWED,
+            permission_code="incident.update",
+            resource=locked_svc,
+            environment=locked_env,
+            correlation_id=correlation_id,
+            metadata={"incident_id": str(incident.id), "action_item_id": str(item.id)},
+        )
+
+        refreshed = _action_item_base_queryset(locked_org).get(pk=item.pk)
+        return (
+            _serialize_action_items(
+                items=[refreshed],
+                organization=locked_org,
+                actor=actor,
+                resource_access_policy=resource_access_policy,
+            )[0],
+            True,
+        )
+
+
+def update_action_item(
+    *,
+    organization: Organization,
+    actor: User,
+    action_item_id: uuid.UUID,
+    data: dict[str, Any],
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    """Update editable fields of a non-cancelled action item with field-level audit diff."""
+    with transaction.atomic():
+        locked_org, locked_svc, locked_env, incident, item, actor_membership = (
+            _lock_action_item_for_mutation(
+                organization=organization,
+                actor=actor,
+                action_item_id=action_item_id,
+                denied_action="incident.action_item.update",
+                correlation_id=correlation_id,
+                resource_access_policy=resource_access_policy,
+            )
+        )
+        if item.status == IncidentActionItem.Status.CANCELLED:
+            raise ValidationError(
+                {"status": ["Cancelled action items are read-only and cannot be edited."]},
+                code="action_item_cancelled",
+            )
+
+        changes: dict[str, dict[str, Any]] = {}
+        if "title" in data and data["title"] is not None:
+            new_title = str(data["title"]).strip()[:240]
+            if not new_title:
+                raise ValidationError({"title": ["Action item title cannot be blank."]})
+            if new_title != item.title:
+                changes["title"] = {"from": item.title, "to": new_title}
+                item.title = new_title
+        if "description" in data and data["description"] is not None:
+            new_desc = str(data["description"]).strip()[:4000]
+            if new_desc != item.description:
+                changes["description"] = {"updated": True}
+                item.description = new_desc
+        if "priority" in data and data["priority"] is not None:
+            new_priority = str(data["priority"]).strip().lower()
+            if new_priority not in IncidentActionItem.Priority.values:
+                raise ValidationError({"priority": [f"Unsupported priority '{new_priority}'."]})
+            if new_priority != item.priority:
+                changes["priority"] = {"from": item.priority, "to": new_priority}
+                item.priority = new_priority
+        if "category" in data and data["category"] is not None:
+            new_category = str(data["category"]).strip().lower()
+            if new_category not in IncidentActionItem.Category.values:
+                raise ValidationError({"category": [f"Unsupported category '{new_category}'."]})
+            if new_category != item.category:
+                changes["category"] = {"from": item.category, "to": new_category}
+                item.category = new_category
+        if "due_at" in data:
+            new_due_at = _normalize_due_at(data["due_at"])
+            if new_due_at != item.due_at:
+                changes["due_at"] = {
+                    "from": item.due_at.isoformat() if item.due_at else None,
+                    "to": new_due_at.isoformat() if new_due_at else None,
+                }
+                item.due_at = new_due_at
+        if "requires_verification" in data and data["requires_verification"] is not None:
+            new_req = bool(data["requires_verification"])
+            if new_req != item.requires_verification:
+                if item.status == IncidentActionItem.Status.COMPLETED and item.verification_status == IncidentActionItem.VerificationStatus.VERIFIED:
+                    raise ValidationError(
+                        {"requires_verification": ["Cannot alter verification requirement after item is already verified."]}
+                    )
+                changes["requires_verification"] = {"from": item.requires_verification, "to": new_req}
+                item.requires_verification = new_req
+                if item.status != IncidentActionItem.Status.COMPLETED:
+                    item.verification_status = (
+                        IncidentActionItem.VerificationStatus.PENDING
+                        if new_req
+                        else IncidentActionItem.VerificationStatus.NOT_REQUIRED
+                    )
+
+        if "linked_evidence_ids" in data and data["linked_evidence_ids"] is not None:
+            evidence_objs = _validate_and_resolve_action_item_evidence(
+                organization=locked_org,
+                incident=incident,
+                evidence_ids=list(data["linked_evidence_ids"]),
+            )
+            old_ids = set(item.linked_evidence.values_list("id", flat=True))
+            new_ids = {ev.id for ev in evidence_objs}
+            if old_ids != new_ids:
+                item.linked_evidence.set(evidence_objs)
+                changes["linked_evidence_count"] = {"from": len(old_ids), "to": len(new_ids)}
+
+        if changes:
+            try:
+                item.save()
+            except DjangoValidationError as exc:
+                _raise_drf_validation(exc)
+            IncidentTimelineEvent.objects.create(
+                organization=locked_org,
+                incident=incident,
+                actor=actor,
+                actor_membership=actor_membership,
+                event_type=IncidentTimelineEvent.EventType.ACTION_ITEM_UPDATED,
+                summary=f"Action item updated: {item.title}"[:500],
+                metadata=_sanitize_audit_metadata(
+                    {
+                        "action_item_id": str(item.id),
+                        "changes": changes,
+                    }
+                ),
+                occurred_at=timezone.now(),
+            )
+            record_authorization_audit(
+                organization=locked_org,
+                actor=actor,
+                action="incident.action_item.update",
+                decision=AuthorizationAuditLog.Decision.ALLOWED,
+                permission_code="incident.update",
+                resource=locked_svc,
+                environment=locked_env,
+                correlation_id=correlation_id,
+                metadata={"incident_id": str(incident.id), "action_item_id": str(item.id), "fields": sorted(changes.keys())},
+            )
+
+        refreshed = _action_item_base_queryset(locked_org).get(pk=item.pk)
+        return _serialize_action_items(
+            items=[refreshed],
+            organization=locked_org,
+            actor=actor,
+            resource_access_policy=resource_access_policy,
+        )[0]
+
+
+def assign_action_item(
+    *,
+    organization: Organization,
+    actor: User,
+    action_item_id: uuid.UUID,
+    assignee_membership_id: uuid.UUID | None,
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    """Assign or unassign an action item using same-org active membership validation."""
+    with transaction.atomic():
+        locked_org, locked_svc, locked_env, incident, item, actor_membership = (
+            _lock_action_item_for_mutation(
+                organization=organization,
+                actor=actor,
+                action_item_id=action_item_id,
+                denied_action="incident.action_item.assign",
+                correlation_id=correlation_id,
+                resource_access_policy=resource_access_policy,
+            )
+        )
+        if item.status == IncidentActionItem.Status.CANCELLED:
+            raise ValidationError(
+                {"status": ["Cancelled action items cannot be reassigned."]},
+                code="action_item_cancelled",
+            )
+
+        new_membership = None
+        if assignee_membership_id is not None:
+            new_membership = _validate_and_resolve_assignee(
+                organization=locked_org,
+                service=locked_svc,
+                environment=locked_env,
+                assignee_membership_id=assignee_membership_id,
+                resource_access_policy=resource_access_policy,
+            )
+
+        old_membership_id = item.assignee_membership_id
+        old_email = item.assignee.email if item.assignee_id else None
+        new_membership_id = new_membership.id if new_membership else None
+        new_email = new_membership.user.email if new_membership else None
+
+        if old_membership_id != new_membership_id:
+            item.assignee_membership = new_membership
+            item.assignee = new_membership.user if new_membership else None
+            item.save()
+
+            IncidentTimelineEvent.objects.create(
+                organization=locked_org,
+                incident=incident,
+                actor=actor,
+                actor_membership=actor_membership,
+                event_type=IncidentTimelineEvent.EventType.ACTION_ITEM_ASSIGNED,
+                summary=(
+                    f"Action item assigned to {new_email}: {item.title}"
+                    if new_email
+                    else f"Action item unassigned: {item.title}"
+                )[:500],
+                metadata=_sanitize_audit_metadata(
+                    {
+                        "action_item_id": str(item.id),
+                        "old_assignee_email": old_email,
+                        "new_assignee_email": new_email,
+                    }
+                ),
+                occurred_at=timezone.now(),
+            )
+            record_authorization_audit(
+                organization=locked_org,
+                actor=actor,
+                action="incident.action_item.assign",
+                decision=AuthorizationAuditLog.Decision.ALLOWED,
+                permission_code="incident.update",
+                resource=locked_svc,
+                environment=locked_env,
+                correlation_id=correlation_id,
+                metadata={
+                    "incident_id": str(incident.id),
+                    "action_item_id": str(item.id),
+                    "old_assignee_email": old_email,
+                    "new_assignee_email": new_email,
+                },
+            )
+
+        refreshed = _action_item_base_queryset(locked_org).get(pk=item.pk)
+        return _serialize_action_items(
+            items=[refreshed],
+            organization=locked_org,
+            actor=actor,
+            resource_access_policy=resource_access_policy,
+        )[0]
+
+
+def transition_action_item_status(
+    *,
+    organization: Organization,
+    actor: User,
+    action_item_id: uuid.UUID,
+    target_status: str,
+    reason: str = "",
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    """Perform a validated action item status transition (in_progress, blocked, cancelled)."""
+    cleaned_status = (target_status or "").strip().lower()
+    if cleaned_status == IncidentActionItem.Status.COMPLETED:
+        raise ValidationError(
+            {"status": ["Use the complete endpoint with a completion_summary to complete an action item."]},
+            code="use_complete_endpoint",
+        )
+    if cleaned_status not in IncidentActionItem.Status.values:
+        raise ValidationError({"status": [f"Unsupported status '{cleaned_status}'."]})
+    cleaned_reason = (reason or "").strip()[:500]
+
+    with transaction.atomic():
+        locked_org, locked_svc, locked_env, incident, item, actor_membership = (
+            _lock_action_item_for_mutation(
+                organization=organization,
+                actor=actor,
+                action_item_id=action_item_id,
+                denied_action="incident.action_item.status",
+                correlation_id=correlation_id,
+                resource_access_policy=resource_access_policy,
+            )
+        )
+        old_status = item.status
+        if old_status == cleaned_status:
+            refreshed = _action_item_base_queryset(locked_org).get(pk=item.pk)
+            return _serialize_action_items(
+                items=[refreshed],
+                organization=locked_org,
+                actor=actor,
+                resource_access_policy=resource_access_policy,
+            )[0]
+
+        allowed = ALLOWED_ACTION_ITEM_TRANSITIONS.get(old_status, frozenset())
+        if cleaned_status not in allowed:
+            raise ValidationError(
+                {
+                    "status": [
+                        f"Invalid action item transition from '{old_status}' to '{cleaned_status}'."
+                    ]
+                },
+                code="invalid_action_item_transition",
+            )
+
+        now = timezone.now()
+        item.status = cleaned_status
+        if cleaned_status == IncidentActionItem.Status.IN_PROGRESS and item.started_at is None:
+            item.started_at = now
+        if cleaned_status == IncidentActionItem.Status.CANCELLED:
+            item.cancelled_at = now
+            item.cancelled_by = actor
+            item.cancellation_reason = cleaned_reason
+        item.save()
+
+        event_type = (
+            IncidentTimelineEvent.EventType.ACTION_ITEM_CANCELLED
+            if cleaned_status == IncidentActionItem.Status.CANCELLED
+            else IncidentTimelineEvent.EventType.ACTION_ITEM_STATUS_CHANGED
+        )
+        summary = (
+            f"Action item cancelled: {item.title}"
+            if cleaned_status == IncidentActionItem.Status.CANCELLED
+            else f"Action item moved from {old_status} to {cleaned_status}: {item.title}"
+        )[:500]
+        IncidentTimelineEvent.objects.create(
+            organization=locked_org,
+            incident=incident,
+            actor=actor,
+            actor_membership=actor_membership,
+            event_type=event_type,
+            summary=summary,
+            metadata=_sanitize_audit_metadata(
+                {
+                    "action_item_id": str(item.id),
+                    "old_status": old_status,
+                    "new_status": cleaned_status,
+                    "reason": cleaned_reason,
+                }
+            ),
+            occurred_at=now,
+        )
+        record_authorization_audit(
+            organization=locked_org,
+            actor=actor,
+            action="incident.action_item.status",
+            decision=AuthorizationAuditLog.Decision.ALLOWED,
+            permission_code="incident.update",
+            resource=locked_svc,
+            environment=locked_env,
+            correlation_id=correlation_id,
+            metadata={
+                "incident_id": str(incident.id),
+                "action_item_id": str(item.id),
+                "old_status": old_status,
+                "new_status": cleaned_status,
+            },
+        )
+
+        refreshed = _action_item_base_queryset(locked_org).get(pk=item.pk)
+        return _serialize_action_items(
+            items=[refreshed],
+            organization=locked_org,
+            actor=actor,
+            resource_access_policy=resource_access_policy,
+        )[0]
+
+
+def complete_action_item(
+    *,
+    organization: Organization,
+    actor: User,
+    action_item_id: uuid.UUID,
+    completion_summary: str,
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    """Complete an in-progress action item WITHOUT resolving the parent Incident or self-verifying."""
+    cleaned_summary = (completion_summary or "").strip()[:2000]
+    if len(cleaned_summary) < 3:
+        raise ValidationError(
+            {"completion_summary": ["A completion summary of at least 3 characters is required."]},
+            code="completion_summary_required",
+        )
+
+    with transaction.atomic():
+        locked_org, locked_svc, locked_env, incident, item, actor_membership = (
+            _lock_action_item_for_mutation(
+                organization=organization,
+                actor=actor,
+                action_item_id=action_item_id,
+                denied_action="incident.action_item.complete",
+                correlation_id=correlation_id,
+                resource_access_policy=resource_access_policy,
+            )
+        )
+        if item.status == IncidentActionItem.Status.COMPLETED:
+            refreshed = _action_item_base_queryset(locked_org).get(pk=item.pk)
+            return _serialize_action_items(
+                items=[refreshed],
+                organization=locked_org,
+                actor=actor,
+                resource_access_policy=resource_access_policy,
+            )[0]
+
+        allowed = ALLOWED_ACTION_ITEM_TRANSITIONS.get(item.status, frozenset())
+        if IncidentActionItem.Status.COMPLETED not in allowed:
+            raise ValidationError(
+                {
+                    "status": [
+                        f"Cannot complete an action item from '{item.status}'. Move it to 'in_progress' first."
+                    ]
+                },
+                code="invalid_action_item_transition",
+            )
+
+        now = timezone.now()
+        old_status = item.status
+        item.status = IncidentActionItem.Status.COMPLETED
+        item.completed_at = now
+        item.completed_by = actor
+        item.completion_summary = cleaned_summary
+        item.verification_status = (
+            IncidentActionItem.VerificationStatus.PENDING
+            if item.requires_verification
+            else IncidentActionItem.VerificationStatus.NOT_REQUIRED
+        )
+        # Clear any stale prior verification verdict upon a fresh completion submission.
+        item.verified_at = None
+        item.verified_by = None
+        item.verification_notes = ""
+        item.save()
+
+        IncidentTimelineEvent.objects.create(
+            organization=locked_org,
+            incident=incident,
+            actor=actor,
+            actor_membership=actor_membership,
+            event_type=IncidentTimelineEvent.EventType.ACTION_ITEM_COMPLETED,
+            summary=f"Action item completed: {item.title}"[:500],
+            metadata=_sanitize_audit_metadata(
+                {
+                    "action_item_id": str(item.id),
+                    "old_status": old_status,
+                    "new_status": item.status,
+                    "verification_status": item.verification_status,
+                    "completion_summary": cleaned_summary[:300],
+                    "incident_status_unchanged": incident.status,
+                }
+            ),
+            occurred_at=now,
+        )
+        record_authorization_audit(
+            organization=locked_org,
+            actor=actor,
+            action="incident.action_item.complete",
+            decision=AuthorizationAuditLog.Decision.ALLOWED,
+            permission_code="incident.update",
+            resource=locked_svc,
+            environment=locked_env,
+            correlation_id=correlation_id,
+            metadata={
+                "incident_id": str(incident.id),
+                "action_item_id": str(item.id),
+                "verification_status": item.verification_status,
+            },
+        )
+
+        refreshed = _action_item_base_queryset(locked_org).get(pk=item.pk)
+        return _serialize_action_items(
+            items=[refreshed],
+            organization=locked_org,
+            actor=actor,
+            resource_access_policy=resource_access_policy,
+        )[0]
+
+
+def verify_action_item(
+    *,
+    organization: Organization,
+    actor: User,
+    action_item_id: uuid.UUID,
+    decision: str,
+    verification_notes: str = "",
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    """Independently verify or fail verification of a completed action item.
+
+    Enforces separation of duties: the user who completed the item cannot
+    verify their own completion. Failing verification preserves completion details.
+    """
+    cleaned_decision = (decision or "").strip().lower()
+    if cleaned_decision not in {"verified", "failed"}:
+        raise ValidationError({"decision": ["Decision must be 'verified' or 'failed'."]})
+    cleaned_notes = (verification_notes or "").strip()[:2000]
+    if cleaned_decision == "failed" and len(cleaned_notes) < 3:
+        raise ValidationError(
+            {"verification_notes": ["A failure reason of at least 3 characters is required."]},
+            code="verification_failure_reason_required",
+        )
+
+    with transaction.atomic():
+        locked_org, locked_svc, locked_env, incident, item, actor_membership = (
+            _lock_action_item_for_mutation(
+                organization=organization,
+                actor=actor,
+                action_item_id=action_item_id,
+                denied_action="incident.action_item.verify",
+                require_verify=True,
+                correlation_id=correlation_id,
+                resource_access_policy=resource_access_policy,
+            )
+        )
+        if item.status != IncidentActionItem.Status.COMPLETED:
+            raise ValidationError(
+                {"status": ["Only completed action items can be verified."]},
+                code="action_item_not_completed",
+            )
+        if item.completed_by_id is not None and item.completed_by_id == actor.id:
+            record_authorization_audit(
+                organization=locked_org,
+                actor=actor,
+                action="incident.action_item.verify",
+                decision=AuthorizationAuditLog.Decision.DENIED,
+                permission_code="incident.resolve",
+                resource=locked_svc,
+                environment=locked_env,
+                correlation_id=correlation_id,
+                metadata={
+                    "incident_id": str(incident.id),
+                    "action_item_id": str(item.id),
+                    "reason": "self_verification_forbidden",
+                },
+            )
+            raise PermissionDenied(
+                "Independent verification required: the user who completed this action item cannot verify it themselves.",
+                code="self_verification_forbidden",
+            )
+
+        if item.verification_status == cleaned_decision and item.verification_notes == cleaned_notes:
+            refreshed = _action_item_base_queryset(locked_org).get(pk=item.pk)
+            return _serialize_action_items(
+                items=[refreshed],
+                organization=locked_org,
+                actor=actor,
+                resource_access_policy=resource_access_policy,
+            )[0]
+
+        now = timezone.now()
+        old_verif = item.verification_status
+        item.verification_status = cleaned_decision
+        item.verified_at = now
+        item.verified_by = actor
+        item.verification_notes = cleaned_notes
+        item.save()
+
+        event_type = (
+            IncidentTimelineEvent.EventType.ACTION_ITEM_VERIFIED
+            if cleaned_decision == "verified"
+            else IncidentTimelineEvent.EventType.ACTION_ITEM_VERIFICATION_FAILED
+        )
+        summary = (
+            f"Action item verified: {item.title}"
+            if cleaned_decision == "verified"
+            else f"Action item verification failed: {item.title}"
+        )[:500]
+        IncidentTimelineEvent.objects.create(
+            organization=locked_org,
+            incident=incident,
+            actor=actor,
+            actor_membership=actor_membership,
+            event_type=event_type,
+            summary=summary,
+            metadata=_sanitize_audit_metadata(
+                {
+                    "action_item_id": str(item.id),
+                    "old_verification_status": old_verif,
+                    "new_verification_status": cleaned_decision,
+                    "verification_notes": cleaned_notes[:300],
+                    "completed_by_id": str(item.completed_by_id) if item.completed_by_id else None,
+                    "verified_by_id": str(actor.id),
+                }
+            ),
+            occurred_at=now,
+        )
+        record_authorization_audit(
+            organization=locked_org,
+            actor=actor,
+            action="incident.action_item.verify",
+            decision=AuthorizationAuditLog.Decision.ALLOWED,
+            permission_code="incident.resolve",
+            resource=locked_svc,
+            environment=locked_env,
+            correlation_id=correlation_id,
+            metadata={
+                "incident_id": str(incident.id),
+                "action_item_id": str(item.id),
+                "decision": cleaned_decision,
+            },
+        )
+
+        refreshed = _action_item_base_queryset(locked_org).get(pk=item.pk)
+        return _serialize_action_items(
+            items=[refreshed],
+            organization=locked_org,
+            actor=actor,
+            resource_access_policy=resource_access_policy,
+        )[0]
+
+
+def reopen_action_item(
+    *,
+    organization: Organization,
+    actor: User,
+    action_item_id: uuid.UUID,
+    reason: str,
+    correlation_id: str = "",
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> dict[str, Any]:
+    """Reopen a completed action item to in_progress while preserving completion & verification audit history."""
+    cleaned_reason = (reason or "").strip()[:500]
+    if len(cleaned_reason) < 3:
+        raise ValidationError(
+            {"reason": ["A reopen reason of at least 3 characters is required."]},
+            code="reopen_reason_required",
+        )
+
+    with transaction.atomic():
+        locked_org, locked_svc, locked_env, incident, item, actor_membership = (
+            _lock_action_item_for_mutation(
+                organization=organization,
+                actor=actor,
+                action_item_id=action_item_id,
+                denied_action="incident.action_item.reopen",
+                correlation_id=correlation_id,
+                resource_access_policy=resource_access_policy,
+            )
+        )
+        if item.status != IncidentActionItem.Status.COMPLETED:
+            raise ValidationError(
+                {"status": ["Only completed action items can be reopened."]},
+                code="action_item_not_completed",
+            )
+
+        now = timezone.now()
+        snapshot = _sanitize_audit_metadata(
+            {
+                "completed_at": item.completed_at.isoformat() if item.completed_at else None,
+                "completed_by_id": str(item.completed_by_id) if item.completed_by_id else None,
+                "completed_by_email": item.completed_by.email if item.completed_by_id else None,
+                "completion_summary": item.completion_summary[:500],
+                "previous_verification_status": item.verification_status,
+                "verified_at": item.verified_at.isoformat() if item.verified_at else None,
+                "verified_by_email": item.verified_by.email if item.verified_by_id else None,
+                "verification_notes": item.verification_notes[:300],
+                "reopened_at": now.isoformat(),
+                "reopened_by_email": actor.email,
+                "reason": cleaned_reason,
+            }
+        )
+        item.last_completion_snapshot = snapshot
+        item.status = IncidentActionItem.Status.IN_PROGRESS
+        item.verification_status = IncidentActionItem.VerificationStatus.REOPENED
+        item.reopened_at = now
+        item.reopen_reason = cleaned_reason
+        item.save()
+
+        IncidentTimelineEvent.objects.create(
+            organization=locked_org,
+            incident=incident,
+            actor=actor,
+            actor_membership=actor_membership,
+            event_type=IncidentTimelineEvent.EventType.ACTION_ITEM_REOPENED,
+            summary=f"Action item reopened: {item.title}"[:500],
+            metadata=snapshot,
+            occurred_at=now,
+        )
+        record_authorization_audit(
+            organization=locked_org,
+            actor=actor,
+            action="incident.action_item.reopen",
+            decision=AuthorizationAuditLog.Decision.ALLOWED,
+            permission_code="incident.update",
+            resource=locked_svc,
+            environment=locked_env,
+            correlation_id=correlation_id,
+            metadata={
+                "incident_id": str(incident.id),
+                "action_item_id": str(item.id),
+                "reason": cleaned_reason[:200],
+            },
+        )
+
+        refreshed = _action_item_base_queryset(locked_org).get(pk=item.pk)
+        return _serialize_action_items(
+            items=[refreshed],
+            organization=locked_org,
+            actor=actor,
+            resource_access_policy=resource_access_policy,
+        )[0]
+
+

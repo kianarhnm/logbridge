@@ -4,10 +4,15 @@
  */
 
 import React from 'react';
-import { Clock, Pause, Play, Radio, RefreshCw, WifiOff } from 'lucide-react';
+import { AlertTriangle, Clock, Pause, Play, Radio, RefreshCw, WifiOff } from 'lucide-react';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
 import type { TelemetryStreamStatus } from '../../hooks/useAdaptiveLogTail';
-import type { LogStreamFreshnessDto } from '../../services/otelApiService';
+import type {
+  LogStreamDataCompleteness,
+  LogStreamFreshnessDto,
+  LogStreamRetrievalWindowDto,
+  LogStreamTailState,
+} from '../../services/otelApiService';
 
 interface TelemetryStreamStatusBarProps {
   status: TelemetryStreamStatus;
@@ -20,6 +25,18 @@ interface TelemetryStreamStatusBarProps {
   isPaused: boolean;
   loading: boolean;
   deliveryNote?: string;
+  truncated?: boolean;
+  tailTruncated?: boolean;
+  tailState?: LogStreamTailState | null;
+  backlogRemaining?: boolean;
+  scanBudgetExhausted?: boolean;
+  cursorExpiredReset?: boolean;
+  scanLimit?: number | null;
+  dataCompleteness?: LogStreamDataCompleteness | null;
+  retrievalWindow?: LogStreamRetrievalWindowDto | null;
+  requestId?: string | null;
+  isStale?: boolean;
+  currentPollIntervalMs?: number;
   onTogglePause: () => void;
   onRefresh: () => void;
 }
@@ -78,11 +95,27 @@ export const TelemetryStreamStatusBar: React.FC<TelemetryStreamStatusBarProps> =
   isPaused,
   loading,
   deliveryNote,
+  truncated = false,
+  tailTruncated = false,
+  tailState = null,
+  backlogRemaining = false,
+  scanBudgetExhausted = false,
+  cursorExpiredReset = false,
+  scanLimit = null,
+  dataCompleteness = null,
+  retrievalWindow = null,
+  requestId = null,
+  isStale = false,
+  currentPollIntervalMs,
   onTogglePause,
   onRefresh,
 }) => {
   const { t } = useUiPreferences();
   const cfg = STATUS_STYLE[status];
+  const pollSeconds =
+    typeof currentPollIntervalMs === 'number' && currentPollIntervalMs > 0
+      ? Math.round(currentPollIntervalMs / 1000)
+      : null;
 
   return (
     <div
@@ -119,6 +152,75 @@ export const TelemetryStreamStatusBar: React.FC<TelemetryStreamStatusBarProps> =
           {t('آخرین همگام‌سازی:', 'synced:')} {formatClock(lastUpdatedAt)}
         </span>
 
+        {pollSeconds !== null && !isPaused && !isHidden && status !== 'disconnected' && (
+          <span className="font-mono tabular-nums text-[var(--text-muted)]">
+            {t('بازه:', 'poll:')} {pollSeconds}s
+          </span>
+        )}
+
+        {retrievalWindow && retrievalWindow.overlap_seconds > 0 && (
+          <span className="font-mono tabular-nums text-[var(--text-muted)]">
+            {t('هم‌پوشانی:', 'overlap:')} {retrievalWindow.overlap_seconds}s
+          </span>
+        )}
+
+        {scanLimit !== null && (truncated || dataCompleteness === 'partial') && (
+          <span className="font-mono tabular-nums text-[var(--text-muted)]">
+            {t('سقف اسکن:', 'limit:')} {scanLimit}
+          </span>
+        )}
+
+        {scanBudgetExhausted || tailState === 'scan_limit_reached' ? (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 font-mono font-bold">
+            <AlertTriangle className="w-3 h-3" aria-hidden="true" />
+            <span>
+              {t('سقف اسکن پر شد — ادامه خودکار', 'Scan budget reached — resuming')}
+            </span>
+          </span>
+        ) : backlogRemaining || tailState === 'backlog_detected' || tailState === 'backlog_paging' ? (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 font-mono font-bold">
+            <RefreshCw className="w-3 h-3 animate-spin" aria-hidden="true" />
+            <span>
+              {t('در حال بازیابی صف رویدادها', 'Recovering backlog')}
+            </span>
+          </span>
+        ) : tailTruncated ? (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 font-mono font-bold">
+            <AlertTriangle className="w-3 h-3" aria-hidden="true" />
+            <span>
+              {t('دسته زنده بریده شد (افزایش حجم)', 'Tail truncated (burst > limit)')}
+            </span>
+          </span>
+        ) : null}
+
+        {tailState === 'late_arrival_recovery' && !backlogRemaining && (
+          <span className="font-mono text-sky-700 dark:text-sky-300">
+            {t('(بررسی رویدادهای دیررس)', '(late-arrival check)')}
+          </span>
+        )}
+
+        {cursorExpiredReset && (
+          <span className="font-mono text-amber-700 dark:text-amber-300">
+            {t('(مکان‌نما نامعتبر/منقضی — بازنشانی شد)', '(cursor expired/invalid — reset)')}
+          </span>
+        )}
+
+        {isStale && status !== 'delayed' && (
+          <span className="font-mono text-amber-700 dark:text-amber-300">
+            {t('(داده‌های قبلی — کهنه)', '(stale cached view)')}
+          </span>
+        )}
+
+        {requestId && (
+          <span
+            dir="ltr"
+            title={requestId}
+            className="hidden lg:inline font-mono text-[10px] text-[var(--text-muted)]"
+          >
+            req:{requestId.slice(0, 12)}
+          </span>
+        )}
+
         {isHidden && !isPaused && (
           <span className="font-mono text-amber-700 dark:text-amber-300">
             {t('(تب مرورگر پنهان — متوقف)', '(tab hidden — idle)')}
@@ -133,7 +235,10 @@ export const TelemetryStreamStatusBar: React.FC<TelemetryStreamStatusBarProps> =
 
         {deliveryNote && (
           <span className="hidden xl:inline text-[10px] text-[var(--text-muted)]">
-            {t('تحویل بهترین‌تلاش (حذف تکراری با ID)', 'best-effort · deduplicated by ID')}
+            {t(
+              'تحویل حداقل‌یک‌باره محدود (حذف تکراری با ID)',
+              'bounded at-least-once · deduplicated by ID'
+            )}
           </span>
         )}
       </div>

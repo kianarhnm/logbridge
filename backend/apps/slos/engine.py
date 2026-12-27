@@ -798,6 +798,54 @@ def compute_slo_evaluation(
         or (burn_rate >= burn_threshold)
     )
 
+    effective_burn = max(
+        [b for b in (burn_rate, short_window_burn_rate) if b is not None],
+        default=0.0,
+    )
+    if total_int < min_events:
+        burn_rate_state = "insufficient_data"
+    elif is_exhausted:
+        burn_rate_state = "exhausted"
+    elif effective_burn >= max(burn_threshold, 4.0):
+        burn_rate_state = "rapid"
+    elif effective_burn >= min(burn_threshold, 1.5):
+        burn_rate_state = "elevated"
+    else:
+        burn_rate_state = "normal"
+
+    is_confirmed_breach = bool(
+        total_int >= min_events
+        and not is_incomplete
+        and (is_exhausted or breaching_burn or not is_meeting_target)
+    )
+    metadata["burn_rate_state"] = burn_rate_state
+    metadata["burn_rate_thresholds_rationale"] = {
+        "normal_max": 1.5,
+        "elevated_min": 1.5,
+        "rapid_min": max(burn_threshold, 4.0),
+        "critical_min": 6.0,
+        "explanation": (
+            "1.0x consumes the full error budget over the rolling window; "
+            "1.5x indicates elevated consumption; >=4.0x exhausts the budget in <=25% of the window; "
+            ">=6.0x signals acute fast-burn requiring immediate review."
+        ),
+    }
+    metadata["is_confirmed_breach"] = is_confirmed_breach
+    metadata["is_provisional_measurement"] = bool(is_incomplete or total_int < min_events)
+    metadata["measurement_model"] = {
+        "sli_type": slo.sli_type,
+        "formula": (
+            "bad_events / total_events * 100"
+            if slo.sli_type == ServiceLevelObjective.SLIType.ERROR_RATE
+            else "good_events / total_events * 100"
+        ),
+        "good_events": good_int,
+        "bad_events": bad_int,
+        "total_events": total_int,
+        "data_completeness_pct": coverage_pct,
+        "min_events_required": min_events,
+    }
+
     if total_int < min_events:
         data_status = SLOEvaluationSnapshot.DataStatus.INSUFFICIENT_TELEMETRY
         status_reason = (
@@ -806,16 +854,26 @@ def compute_slo_evaluation(
         )
     elif is_exhausted:
         data_status = SLOEvaluationSnapshot.DataStatus.EXHAUSTED
+        suffix = (
+            " (measurement window is incomplete; treat as provisional until full coverage)."
+            if is_incomplete
+            else ""
+        )
         status_reason = (
             f"Error budget exhausted ({consumed_budget_pct:.2f}% consumed; "
-            f"SLI={sli_value:.4f}% vs target {slo.target_pct}%)."
+            f"SLI={sli_value:.4f}% vs target {slo.target_pct}%).{suffix}"
         )
     elif breaching_burn or not is_meeting_target:
         data_status = SLOEvaluationSnapshot.DataStatus.BREACHING
+        suffix = (
+            " (provisional: measurement window is incomplete; not a confirmed breach)."
+            if is_incomplete
+            else ""
+        )
         status_reason = (
             f"SLO breaching threshold (burn_rate={burn_rate:.2f}x, "
             f"short_burn={short_window_burn_rate if short_window_burn_rate is not None else 'n/a'}x, "
-            f"SLI={sli_value:.4f}% vs target {slo.target_pct}%)."
+            f"SLI={sli_value:.4f}% vs target {slo.target_pct}%).{suffix}"
         )
     elif consumed_budget_pct >= 75.0 or (
         short_window_burn_rate is not None and short_window_burn_rate >= burn_threshold * 0.75

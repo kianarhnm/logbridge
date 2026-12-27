@@ -83,10 +83,15 @@ describe('University of Yazd 4-Phase E-Commerce Project (71 Assessment Component
     // Core structural completeness assertions
     expect(PHASE2_INTERMEDIARY_FUNCTIONS).toHaveLength(4);
     expect(PHASE2_BMC_BLOCKS).toHaveLength(9);
-    expect(PHASE2_COMPETITORS.length).toBeGreaterThanOrEqual(3);
+    expect(PHASE2_COMPETITORS.length).toBeGreaterThanOrEqual(7);
+    expect(PHASE2_COMPETITORS.every((c) => !c.name.includes(' / '))).toBe(true);
+    const classifications = new Set(PHASE2_COMPETITORS.map((c) => c.classification));
+    expect(classifications.has('direct')).toBe(true);
+    expect(classifications.has('indirect')).toBe(true);
+    expect(classifications.has('substitute')).toBe(true);
     expect(PHASE3_PERSONAS.length).toBeGreaterThanOrEqual(2);
     expect(PHASE3_AIDA_FUNNEL).toHaveLength(4);
-    expect(EXECUTABLE_SCENARIOS).toHaveLength(8);
+    expect(EXECUTABLE_SCENARIOS).toHaveLength(10);
   });
 
   it('exposes dual navigation paths (Business Dossier & MVP) from Landing Page and Public Header', () => {
@@ -130,20 +135,32 @@ describe('University of Yazd 4-Phase E-Commerce Project (71 Assessment Component
     p4.unmount();
   });
 
-  it('executes all 8 scenarios in Scenario Lab and persists results in localStorage', async () => {
+  it('executes all 10 scenarios reproducibly in Scenario Lab without duplicating persisted records', async () => {
     renderAt('/dossier/scenarios');
-    fireEvent.click(screen.getByRole('button', { name: /Run All 8 Scenarios/i }));
+    const runAllBtn = screen.getByRole('button', { name: /Run All 10 Scenarios/i });
+    fireEvent.click(runAllBtn);
 
     await waitFor(() => {
       const passedBadges = screen.getAllByText(/^PASSED$/);
-      expect(passedBadges.length).toBe(8);
+      expect(passedBadges.length).toBe(10);
+    });
+
+    // Run a second time to verify idempotency (zero duplicate records in sandbox storage)
+    fireEvent.click(runAllBtn);
+    await waitFor(() => {
+      expect(screen.getAllByText(/^PASSED$/).length).toBe(10);
     });
 
     const persisted = window.localStorage.getItem('logbridge_v3_dossier_scenario_runs');
     expect(persisted).toBeTruthy();
     const parsed = JSON.parse(persisted || '{}') as Record<string, { status: string }>;
-    expect(Object.keys(parsed)).toHaveLength(8);
+    expect(Object.keys(parsed)).toHaveLength(10);
     expect(Object.values(parsed).every((r) => r.status === 'passed')).toBe(true);
+
+    const sandbox = JSON.parse(
+      window.localStorage.getItem('logbridge_v3_dossier_scenario_sandbox') || '{}'
+    ) as { sc01?: unknown[] };
+    expect(sandbox.sc01).toHaveLength(1);
   });
 
   it('filters the 71-item rubric tracker accurately by phase and status', () => {

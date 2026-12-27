@@ -71,13 +71,28 @@ assert(
   '3. Security Operator can enter Security module but is restricted from Database module'
 );
 
+const futureSupportExpiry = new Date(Date.now() + 2 * 60 * 60 * 1000)
+  .toISOString()
+  .replace('T', ' ')
+  .slice(0, 16);
+const expiredSupportExpiry = new Date(Date.now() - 60 * 60 * 1000)
+  .toISOString()
+  .replace('T', ' ')
+  .slice(0, 16);
+
 assert(
   !canAccessOrganization(platformAdmin, 'org-ecom') &&
     canAccessOrganization(platformAdmin, 'org-dev', {
       ...SEED_SUPPORT_SESSIONS[0],
+      expiresAt: futureSupportExpiry,
+      active: true,
+    }) &&
+    !canAccessOrganization(platformAdmin, 'org-dev', {
+      ...SEED_SUPPORT_SESSIONS[0],
+      expiresAt: expiredSupportExpiry,
       active: true,
     }),
-  '4. Platform Admin requires an active consented Support Session to inspect a tenant organization'
+  '4. Platform Admin requires an active, unexpired consented Support Session to inspect a tenant organization'
 );
 
 assert(

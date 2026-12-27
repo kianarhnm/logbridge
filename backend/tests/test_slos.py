@@ -1925,3 +1925,312 @@ def test_phase442_reliability_intelligence_explanations_history_actions_and_blas
     org_intel = owner_client.get("/api/v1/organizations/intel-p442/slos/intelligence/").json()
     assert org_intel["summary"]["status_transitions_detected"] >= 1
     assert org_intel["summary"]["degraded_upstream_impacted_slos"] >= 1
+
+
+@pytest.mark.django_db
+def test_l6_slo_revisions_pause_resume_and_immutability() -> None:
+    """Editing, pausing, resuming, and archiving preserve immutable historical policy periods."""
+    from apps.slos.models import SLOPolicyRevision
+
+    owner = _create_verified_user(email="l6.rev.owner@example.com")
+    viewer = _create_verified_user(email="l6.rev.viewer@example.com")
+    outsider = _create_verified_user(email="l6.rev.outsider@example.com")
+
+    owner_client = _auth_client(owner)
+    org = _create_org(owner_client, name="L6 Rev Org", slug="l6-rev-org")
+    svc = create_service(organization=org, actor=owner, name="Orders API")
+    viewer_mem = _add_member(org, viewer)
+    view_role = create_custom_role(
+        organization=org,
+        actor=owner,
+        name="L6 Reader",
+        scope_type=ScopeType.SERVICE,
+        permission_codes=["slo.view"],
+    )
+    grant_service_access(
+        organization=org,
+        actor=owner,
+        service_id=svc.id,
+        organization_membership_id=viewer_mem.id,
+        role_ids=[view_role.id],
+    )
+    viewer_client = _auth_client(viewer)
+    outsider_client = _auth_client(outsider)
+
+    created = owner_client.post(
+        "/api/v1/organizations/l6-rev-org/slos/",
+        {
+            "service_id": str(svc.id),
+            "name": "Orders Availability",
+            "sli_type": "availability",
+            "target_pct": 99.9,
+            "window_days": 30,
+        },
+        format="json",
+    )
+    assert created.status_code == 201
+    slo_id = created.json()["slo"]["id"]
+    assert created.json()["slo"]["current_version"] == 1
+
+    # Update target -> creates revision v2 and closes v1 effective_until
+    patched = owner_client.patch(
+        f"/api/v1/organizations/l6-rev-org/slos/{slo_id}/",
+        {"target_pct": 99.5, "window_days": 7},
+        format="json",
+    )
+    assert patched.status_code == 200
+    assert patched.json()["slo"]["current_version"] == 2
+
+    # Pause -> RBAC enforced, disables backing rule, rejects evaluate
+    assert (
+        viewer_client.post(f"/api/v1/organizations/l6-rev-org/slos/{slo_id}/pause/").status_code
+        == 403
+    )
+    assert (
+        outsider_client.post(f"/api/v1/organizations/l6-rev-org/slos/{slo_id}/pause/").status_code
+        == 404
+    )
+    paused = owner_client.post(
+        f"/api/v1/organizations/l6-rev-org/slos/{slo_id}/pause/",
+        {"reason": "Maintenance window"},
+        format="json",
+    )
+    assert paused.status_code == 200
+    assert paused.json()["status"] == "paused"
+    slo_obj = ServiceLevelObjective.objects.get(pk=slo_id)
+    assert slo_obj.alert_rule is not None and slo_obj.alert_rule.is_enabled is False
+    assert (
+        owner_client.post(f"/api/v1/organizations/l6-rev-org/slos/{slo_id}/evaluate/").status_code
+        == 400
+    )
+
+    # Resume -> restores active status & alerting
+    resumed = owner_client.post(
+        f"/api/v1/organizations/l6-rev-org/slos/{slo_id}/resume/",
+        {"reason": "Maintenance finished"},
+        format="json",
+    )
+    assert resumed.status_code == 200
+    assert resumed.json()["status"] == "active"
+
+    # Revisions endpoint returns bounded ordered history (v4..v1)
+    revs_resp = owner_client.get(
+        f"/api/v1/organizations/l6-rev-org/slos/{slo_id}/revisions/?limit=2&offset=0"
+    )
+    assert revs_resp.status_code == 200
+    revs_body = revs_resp.json()
+    assert revs_body["total"] == 4
+    assert len(revs_body["results"]) == 2
+    assert revs_body["results"][0]["version"] == 4
+    rev_v1 = SLOPolicyRevision.objects.get(slo_id=slo_id, version=1)
+    assert rev_v1.target_pct == 99.9
+    assert rev_v1.effective_until is not None
+    with pytest.raises(DjangoValidationError):
+        rev_v1.delete()
+
+
+@pytest.mark.django_db
+def test_l6_incomplete_window_never_confirmed_breach_and_burn_rate_states() -> None:
+    """Incomplete telemetry windows never report confirmed breaches; zero-denominator returns null ratios."""
+    from apps.slos.governance import classify_burn_rate_state, is_confirmed_breach
+
+    owner = _create_verified_user(email="l6.guard.owner@example.com")
+    owner_client = _auth_client(owner)
+    org = _create_org(owner_client, name="L6 Guard Org", slug="l6-guard-org")
+    svc = create_service(organization=org, actor=owner, name="Search")
+    env = create_environment(organization=org, service_id=svc.id, actor=owner, name="Prod", slug="prod")
+    cred = _create_credential(org=org, service=svc, env=env, actor=owner)
+
+    # Zero-telemetry SLO -> insufficient_data, not confirmed breach, null ratios
+    nodata = owner_client.post(
+        "/api/v1/organizations/l6-guard-org/slos/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(env.id),
+            "name": "Search Zero Data",
+            "sli_type": "availability",
+            "target_pct": 99.0,
+            "window_days": 30,
+            "evaluation_config": {"telemetry_source": "logs", "min_events": 10, "alerting_enabled": False},
+        },
+        format="json",
+    )
+    assert nodata.status_code == 201
+    nd_snap = SLOEvaluationSnapshot.objects.get(pk=nodata.json()["latest_evaluation"]["id"])
+    assert classify_burn_rate_state(nd_snap) == "insufficient_data"
+    assert is_confirmed_breach(nd_snap) is False
+    assert nd_snap.consumed_error_budget_pct is None
+
+    # Failing logs packed into last 10 min of 30d window -> is_incomplete_window=True -> NOT confirmed breach!
+    now = timezone.now()
+    for idx in range(18):
+        _seed_log_event(
+            org=org, service=svc, env=env, cred=cred,
+            event_type="search.q", severity="info",
+            occurred_at=now - timedelta(minutes=10 - (idx % 9)), source_event_id=f"s-ok-{idx}",
+        )
+    for idx in range(2):
+        _seed_log_event(
+            org=org, service=svc, env=env, cred=cred,
+            event_type="search.q", severity="error",
+            occurred_at=now - timedelta(minutes=2 + idx), source_event_id=f"s-err-{idx}",
+        )
+    short_slo = owner_client.post(
+        "/api/v1/organizations/l6-guard-org/slos/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(env.id),
+            "name": "Search Short Window",
+            "sli_type": "availability",
+            "target_pct": 99.0,
+            "window_days": 30,
+            "evaluation_config": {"telemetry_source": "logs", "event_type": "search.q", "min_events": 10, "alerting_enabled": False},
+        },
+        format="json",
+    )
+    assert short_slo.status_code == 201
+    short_snap = SLOEvaluationSnapshot.objects.get(pk=short_slo.json()["latest_evaluation"]["id"])
+    assert short_snap.is_incomplete_window is True
+    assert short_snap.evaluation_metadata["is_confirmed_breach"] is False
+    assert is_confirmed_breach(short_snap) is False
+
+
+@pytest.mark.django_db
+def test_l6_reliability_policies_review_queue_and_service_detail_l4_l5_integration() -> None:
+    """Advisory policies evaluate safely, deduplicate review items, record human decisions, and join L4/L5/Incidents."""
+    from apps.incidents.models import IncidentActionItem, IncidentRecurrenceLink
+    from apps.incidents.services import create_incident
+
+    owner = _create_verified_user(email="l6.pol.owner@example.com")
+    outsider = _create_verified_user(email="l6.pol.outsider@example.com")
+    owner_client = _auth_client(owner)
+    outsider_client = _auth_client(outsider)
+
+    org = _create_org(owner_client, name="L6 Policy Org", slug="l6-policy-org")
+    svc = create_service(organization=org, actor=owner, name="Billing API")
+    env = create_environment(organization=org, service_id=svc.id, actor=owner, name="Prod", slug="prod")
+
+    # Cross-tenant isolation
+    assert (
+        outsider_client.get("/api/v1/organizations/l6-policy-org/reliability-policies/").status_code
+        == 404
+    )
+
+    # Create org-wide reliability policy (invalid threshold order rejected)
+    bad_pol = owner_client.post(
+        "/api/v1/organizations/l6-policy-org/reliability-policies/",
+        {
+            "name": "Bad Order",
+            "elevated_burn_rate_threshold": 5.0,
+            "rapid_burn_rate_threshold": 2.0,
+            "critical_burn_rate_threshold": 1.0,
+        },
+        format="json",
+    )
+    assert bad_pol.status_code == 400
+
+    pol_resp = owner_client.post(
+        "/api/v1/organizations/l6-policy-org/reliability-policies/",
+        {
+            "name": "Standard Reliability Policy",
+            "warning_budget_consumed_pct": 70.0,
+            "elevated_burn_rate_threshold": 1.5,
+            "rapid_burn_rate_threshold": 4.0,
+            "critical_burn_rate_threshold": 6.0,
+            "min_window_coverage_pct": 90.0,
+        },
+        format="json",
+    )
+    assert pol_resp.status_code == 201
+
+    slo_resp = owner_client.post(
+        "/api/v1/organizations/l6-policy-org/slos/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(env.id),
+            "name": "Billing Avail",
+            "sli_type": "availability",
+            "target_pct": 99.9,
+            "window_days": 30,
+        },
+        format="json",
+    )
+    assert slo_resp.status_code == 201
+
+    # Seed Incidents + L5 confirmed recurrence + L4 action item
+    inc1 = create_incident(
+        organization=org, actor=owner, service_id=svc.id, environment_id=env.id,
+        title="Billing Timeout 1", severity=LogEvent.Severity.ERROR,
+    )
+    inc2 = create_incident(
+        organization=org, actor=owner, service_id=svc.id, environment_id=env.id,
+        title="Billing Timeout 2", severity=LogEvent.Severity.ERROR,
+    )
+    IncidentRecurrenceLink.objects.create(
+        organization=org,
+        incident=inc2,
+        related_incident=inc1,
+        classification=IncidentRecurrenceLink.Classification.CONFIRMED_RELATIONSHIP,
+        origin=IncidentRecurrenceLink.Origin.OPERATOR_CONFIRMED,
+        rationale="Same upstream timeout signature",
+        decided_by=owner,
+    )
+    IncidentActionItem.objects.create(
+        organization=org,
+        incident=inc2,
+        title="Add circuit breaker timeout guard",
+        created_by=owner,
+    )
+
+    # Evaluate policies twice -> deduplicated open review item, advisory_only=True
+    eval1 = owner_client.post(
+        "/api/v1/organizations/l6-policy-org/reliability-policies/evaluate/",
+        {"persist_review_items": True},
+        format="json",
+    )
+    assert eval1.status_code == 200
+    assert eval1.json()["advisory_only"] is True
+    assert eval1.json()["review_items_created"] == 1
+
+    eval2 = owner_client.post(
+        "/api/v1/organizations/l6-policy-org/reliability-policies/evaluate/",
+        {"persist_review_items": True},
+        format="json",
+    )
+    assert eval2.status_code == 200
+    assert eval2.json()["review_items_created"] == 0
+
+    reviews = owner_client.get(
+        "/api/v1/organizations/l6-policy-org/reliability-policies/review-items/?limit=5&offset=0"
+    ).json()
+    assert reviews["total"] == 1
+    item_id = reviews["results"][0]["id"]
+    assert reviews["results"][0]["condition_code"] == "insufficient_data"
+
+    # Explicit operator decision does not alter Incidents
+    decided = owner_client.post(
+        f"/api/v1/organizations/l6-policy-org/reliability-policies/review-items/{item_id}/decide/",
+        {"decision": "acknowledged", "note": "Investigating missing log shipper"},
+        format="json",
+    )
+    assert decided.status_code == 200
+    assert decided.json()["status"] == "acknowledged"
+    assert Incident.objects.get(pk=inc2.id).status == Incident.Status.OPEN
+
+    # Governance dashboard + Service-level reliability detail
+    dash = owner_client.get(
+        "/api/v1/organizations/l6-policy-org/slos/governance/dashboard/?limit=10&offset=0"
+    )
+    assert dash.status_code == 200
+    assert dash.json()["summary"]["insufficient_data"] == 1
+    assert dash.json()["summary"]["confirmed_breaches"] == 0
+
+    detail = owner_client.get(
+        f"/api/v1/organizations/l6-policy-org/slos/services/{svc.id}/reliability/?window_days=30"
+    )
+    assert detail.status_code == 200
+    d_json = detail.json()
+    assert d_json["recurrence_summary"]["confirmed_recurrence_links"] == 1
+    assert d_json["action_items_summary"]["total"] == 1
+    assert len(d_json["related_incidents"]) == 2
+

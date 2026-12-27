@@ -15,6 +15,7 @@ import {
   canAccessModule,
   canAccessOrganization,
   hasOrgPermission,
+  isSupportSessionActive,
   PermissionAction,
 } from '../services/rbacService';
 import {
@@ -421,7 +422,7 @@ export const AuthSessionProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const activeOrganization = resolvedActive?.org;
 
   const activeSupportSession = currentAccount?.isPlatformAdmin
-    ? supportSessions.find((s) => s.active)
+    ? supportSessions.find((s) => isSupportSessionActive(s))
     : undefined;
 
   const getDefaultRouteForAccount = (account: DemoAccount): string => {

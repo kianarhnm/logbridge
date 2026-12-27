@@ -754,6 +754,14 @@ def create_slo(
                 code="duplicate_slo_name",
             ) from exc
 
+        from apps.slos.governance import record_slo_revision
+
+        record_slo_revision(
+            slo=slo,
+            actor=actor,
+            actor_membership=actor_membership,
+            change_reason="Initial SLO definition",
+        )
         _sync_backing_alert_rule(slo=slo, actor=actor, actor_membership=actor_membership)
         snapshot = _evaluate_locked_slo(
             locked_org=locked_org,
@@ -864,6 +872,10 @@ def update_slo(
                 code="environment_archived",
             )
 
+        prev_target = locked_slo.target_pct
+        prev_window = locked_slo.window_days
+        prev_config = dict(locked_slo.evaluation_config or {})
+
         if name is not None:
             locked_slo.name = name
         if description is not None:
@@ -874,6 +886,14 @@ def update_slo(
             locked_slo.window_days = window_days
         if evaluation_config is not None:
             locked_slo.evaluation_config = evaluation_config
+
+        definition_changed = (
+            locked_slo.target_pct != prev_target
+            or locked_slo.window_days != prev_window
+            or (evaluation_config is not None and dict(evaluation_config) != prev_config)
+        )
+        if definition_changed:
+            locked_slo.current_version = (locked_slo.current_version or 1) + 1
 
         locked_slo.updated_by = actor
         locked_slo.updated_by_membership = actor_membership
@@ -888,6 +908,16 @@ def update_slo(
                 {"name": ["An active SLO with this name already exists for this service."]},
                 code="duplicate_slo_name",
             ) from exc
+
+        if definition_changed:
+            from apps.slos.governance import record_slo_revision
+
+            record_slo_revision(
+                slo=locked_slo,
+                actor=actor,
+                actor_membership=actor_membership,
+                change_reason="SLO target/window/config updated",
+            )
 
         _sync_backing_alert_rule(slo=locked_slo, actor=actor, actor_membership=actor_membership)
         snapshot = _evaluate_locked_slo(
@@ -988,10 +1018,20 @@ def archive_slo(
         locked_slo.archived_at = now
         locked_slo.archived_by = actor
         locked_slo.archived_by_membership = actor_membership
+        locked_slo.current_version = (locked_slo.current_version or 1) + 1
         locked_slo.updated_by = actor
         locked_slo.updated_by_membership = actor_membership
         locked_slo.save()
 
+        from apps.slos.governance import record_slo_revision
+
+        record_slo_revision(
+            slo=locked_slo,
+            actor=actor,
+            actor_membership=actor_membership,
+            change_reason="SLO archived",
+            effective_from=now,
+        )
         _sync_backing_alert_rule(slo=locked_slo, actor=actor, actor_membership=actor_membership)
 
         record_authorization_audit(
@@ -1379,6 +1419,11 @@ def _evaluate_slo_transactional(
             raise ValidationError(
                 {"status": ["Archived SLOs cannot be evaluated."]},
                 code="slo_archived",
+            )
+        if locked_slo.is_paused:
+            raise ValidationError(
+                {"status": ["Paused SLOs cannot be evaluated; resume the SLO first."]},
+                code="slo_paused",
             )
         if locked_svc.is_archived:
             raise ValidationError(

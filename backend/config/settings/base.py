@@ -198,6 +198,7 @@ INSTALLED_APPS = [
     "apps.analytics.apps.AnalyticsConfig",
     "apps.slos.apps.SlosConfig",
     "apps.changes.apps.ChangesConfig",
+    "apps.policies.apps.PoliciesConfig",
     "apps.platform_admin.apps.PlatformAdminConfig",
 ]
 

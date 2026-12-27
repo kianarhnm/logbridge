@@ -13,11 +13,29 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.accounts.permissions import IsEligibleAccount, IsVerifiedAccount
+from apps.alerts.intelligence import (
+    create_incident_from_alert,
+    create_or_update_alert_group,
+    decide_alert_group_membership,
+    get_alert_history_timeline,
+    get_alert_intelligence_dashboard,
+    get_incident_alert_context,
+    get_persisted_alert_group,
+    link_alert_to_incident,
+    list_alert_correlation_candidates,
+    list_persisted_alert_groups,
+    record_duplicate_or_fp_decision,
+)
 from apps.alerts.serializers import (
     AlertAssignSerializer,
+    AlertCreateIncidentSerializer,
+    AlertDuplicateDecisionSerializer,
     AlertEscalateSerializer,
     AlertEvaluateRulesSerializer,
+    AlertGroupMemberDecideSerializer,
     AlertGroupSerializer,
+    AlertLinkIncidentSerializer,
+    AlertPersistedGroupCreateSerializer,
     AlertRuleCreateSerializer,
     AlertRuleEvaluationSerializer,
     AlertRuleSerializer,
@@ -780,3 +798,342 @@ class AlertSuppressionRevokeView(APIView):
             {"alert_suppression": AlertSuppressionRuleSerializer(supp).data},
             status=status.HTTP_200_OK,
         )
+
+
+# ---------------------------------------------------------------------------
+# L7 Alert Intelligence, Persisted Groups, Dedup & Incident Coordination Views
+# ---------------------------------------------------------------------------
+
+
+def _parse_optional_int_query_param(raw_value: str | None, param_name: str, default: int) -> int:
+    if raw_value is None or not raw_value.strip():
+        return default
+    try:
+        return int(raw_value.strip())
+    except ValueError as exc:
+        raise ValidationError({param_name: [f"Query parameter '{param_name}' must be an integer."]}) from exc
+
+
+class AlertIntelligenceDashboardView(APIView):
+    """Org-level bounded Alert Intelligence & Noise Reduction analytics dashboard."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Alerts"],
+        summary="Alert Intelligence & noise analytics dashboard",
+        parameters=[
+            OpenApiParameter(name="service_id", type=str, required=False),
+            OpenApiParameter(name="window_days", type=int, required=False),
+            OpenApiParameter(name="limit", type=int, required=False),
+        ],
+        responses={200: OpenApiResponse(description="Alert intelligence dashboard metrics.")},
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        payload = get_alert_intelligence_dashboard(
+            organization=org,
+            actor=request.user,
+            service_id=_parse_optional_uuid_query_param(
+                request.query_params.get("service_id"),
+                "service_id",
+            ),
+            window_days=_parse_optional_int_query_param(
+                request.query_params.get("window_days"),
+                "window_days",
+                30,
+            ),
+            limit=_parse_optional_int_query_param(
+                request.query_params.get("limit"),
+                "limit",
+                20,
+            ),
+        )
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class AlertHistoryView(APIView):
+    """Immutable transition, evaluation, and decision audit timeline for an Alert."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Alerts"],
+        summary="Retrieve alert audit & transition timeline",
+        responses={200: OpenApiResponse(description="Alert history timeline and escalation state.")},
+    )
+    def get(self, request: Request, slug: str, alert_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        payload = get_alert_history_timeline(
+            organization=org,
+            actor=request.user,
+            alert_id=alert_id,
+            limit=_parse_optional_int_query_param(
+                request.query_params.get("limit"),
+                "limit",
+                100,
+            ),
+        )
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class AlertCorrelationsView(APIView):
+    """On-demand explainable correlation & duplicate candidates for an Alert."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Alerts"],
+        summary="List structured correlation and duplicate candidates for an alert",
+        responses={200: OpenApiResponse(description="Correlation candidates and escalation state.")},
+    )
+    def get(self, request: Request, slug: str, alert_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        payload = list_alert_correlation_candidates(
+            organization=org,
+            actor=request.user,
+            alert_id=alert_id,
+            limit=_parse_optional_int_query_param(
+                request.query_params.get("limit"),
+                "limit",
+                20,
+            ),
+        )
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class AlertDuplicateDecisionView(APIView):
+    """Record explicit operator duplicate or false-positive decision for two alerts."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Alerts"],
+        summary="Record duplicate or false-positive decision",
+        request=AlertDuplicateDecisionSerializer,
+        responses={200: OpenApiResponse(description="Recorded duplicate link.")},
+    )
+    def post(self, request: Request, slug: str, alert_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = AlertDuplicateDecisionSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        link = record_duplicate_or_fp_decision(
+            organization=org,
+            actor=request.user,
+            source_alert_id=alert_id,
+            target_alert_id=serializer.validated_data["target_alert_id"],
+            classification=serializer.validated_data["classification"],
+            is_false_positive_confirmed=serializer.validated_data.get(
+                "is_false_positive_confirmed", False
+            ),
+            operator_note=serializer.validated_data.get("operator_note", ""),
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {
+                "duplicate_link": {
+                    "id": str(link.id),
+                    "source_alert_id": str(link.source_alert_id),
+                    "target_alert_id": str(link.target_alert_id),
+                    "classification": link.classification,
+                    "origin": link.origin,
+                    "is_false_positive_confirmed": link.is_false_positive_confirmed,
+                    "operator_note": link.operator_note,
+                    "supporting_signals": link.supporting_signals,
+                    "missing_information": link.missing_information,
+                    "explanation": link.explanation,
+                    "decided_at": link.decided_at.isoformat() if link.decided_at else None,
+                }
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class AlertCreateIncidentView(APIView):
+    """Idempotently create an Incident from an Alert without duplicating active incidents."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Alerts"],
+        summary="Create incident from alert (idempotent)",
+        request=AlertCreateIncidentSerializer,
+        responses={200: OpenApiResponse(description="Existing active incident."), 201: OpenApiResponse(description="Created incident.")},
+    )
+    def post(self, request: Request, slug: str, alert_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = AlertCreateIncidentSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        incident, created = create_incident_from_alert(
+            organization=org,
+            actor=request.user,
+            alert_id=alert_id,
+            title=serializer.validated_data.get("title", ""),
+            description=serializer.validated_data.get("description", ""),
+            priority=serializer.validated_data.get("priority"),
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {
+                "created": created,
+                "incident": {
+                    "id": str(incident.id),
+                    "title": incident.title,
+                    "status": incident.status,
+                    "severity": incident.severity,
+                    "priority": incident.priority,
+                },
+            },
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
+
+
+class AlertLinkIncidentView(APIView):
+    """Idempotently link an Alert to an existing Incident."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Alerts"],
+        summary="Link alert to existing incident",
+        request=AlertLinkIncidentSerializer,
+        responses={200: OpenApiResponse(description="Linked incident alert record.")},
+    )
+    def post(self, request: Request, slug: str, alert_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = AlertLinkIncidentSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        link, created = link_alert_to_incident(
+            organization=org,
+            actor=request.user,
+            alert_id=alert_id,
+            incident_id=serializer.validated_data["incident_id"],
+            reason=serializer.validated_data.get("reason", ""),
+            correlation_id=_get_correlation_id(request),
+        )
+        return Response(
+            {
+                "created": created,
+                "incident_alert": {
+                    "id": str(link.id),
+                    "incident_id": str(link.incident_id),
+                    "alert_id": str(link.alert_id),
+                    "is_primary": link.is_primary,
+                },
+            },
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
+
+
+class AlertPersistedGroupListCreateView(APIView):
+    """List or create/update persisted explainable AlertGroup records."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Alerts"],
+        summary="List persisted alert groups",
+        responses={200: OpenApiResponse(description="Persisted alert groups.")},
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        groups = list_persisted_alert_groups(
+            organization=org,
+            actor=request.user,
+            status_filter=request.query_params.get("status"),
+            limit=_parse_optional_int_query_param(
+                request.query_params.get("limit"),
+                "limit",
+                50,
+            ),
+        )
+        return Response({"results": groups}, status=status.HTTP_200_OK)
+
+    @extend_schema(
+        tags=["Alerts"],
+        summary="Create or update a persisted alert group",
+        request=AlertPersistedGroupCreateSerializer,
+        responses={201: OpenApiResponse(description="Persisted alert group.")},
+    )
+    def post(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = AlertPersistedGroupCreateSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        group = create_or_update_alert_group(
+            organization=org,
+            actor=request.user,
+            correlation_id=_get_correlation_id(request),
+            **serializer.validated_data,
+        )
+        payload = get_persisted_alert_group(
+            organization=org,
+            actor=request.user,
+            group_id=group.id,
+        )
+        return Response({"alert_group": payload}, status=status.HTTP_201_CREATED)
+
+
+class AlertPersistedGroupDetailView(APIView):
+    """Retrieve a single persisted AlertGroup strictly scoped to caller permissions."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Alerts"],
+        summary="Retrieve persisted alert group detail",
+        responses={200: OpenApiResponse(description="Persisted alert group detail.")},
+    )
+    def get(self, request: Request, slug: str, group_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        payload = get_persisted_alert_group(
+            organization=org,
+            actor=request.user,
+            group_id=group_id,
+        )
+        return Response({"alert_group": payload}, status=status.HTTP_200_OK)
+
+
+class AlertGroupMemberDecideView(APIView):
+    """Record explicit operator confirm/reject decision for a group membership."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Alerts"],
+        summary="Decide alert group membership relationship",
+        request=AlertGroupMemberDecideSerializer,
+        responses={200: OpenApiResponse(description="Updated persisted alert group.")},
+    )
+    def post(self, request: Request, slug: str, group_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        serializer = AlertGroupMemberDecideSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        payload = decide_alert_group_membership(
+            organization=org,
+            actor=request.user,
+            group_id=group_id,
+            correlation_id=_get_correlation_id(request),
+            **serializer.validated_data,
+        )
+        return Response({"alert_group": payload}, status=status.HTTP_200_OK)
+
+
+class AlertIncidentContextView(APIView):
+    """Return RBAC-filtered alerts and persisted alert groups linked to an Incident."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Alerts"],
+        summary="Retrieve alerts and alert groups linked to an incident",
+        responses={200: OpenApiResponse(description="Incident alert context.")},
+    )
+    def get(self, request: Request, slug: str, incident_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        payload = get_incident_alert_context(
+            organization=org,
+            actor=request.user,
+            incident_id=incident_id,
+        )
+        return Response(payload, status=status.HTTP_200_OK)
+

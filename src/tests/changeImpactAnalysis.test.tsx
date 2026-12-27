@@ -783,11 +783,20 @@ describe('Change Impact Analysis UI', () => {
     await waitFor(() => {
       expect(postedChange).not.toBeNull();
       expect(postedChange?.title).toBe('Upgrade Redis Cache 7.2');
+      expect(screen.queryByPlaceholderText(/Deploy Checkout API/i)).toBeNull();
+    });
+
+    // Wait for post-registration refresh to settle before editing the Re-analyze form
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Refresh/i }).querySelector('.animate-spin')).toBeNull();
     });
 
     // 2. Re-analyze
-    const baselineSelect = await screen.findByLabelText('Baseline window minutes');
+    const baselineSelect = (await screen.findByLabelText('Baseline window minutes')) as HTMLSelectElement;
     fireEvent.change(baselineSelect, { target: { value: '120' } });
+    await waitFor(() => {
+      expect(baselineSelect.value).toBe('120');
+    });
     fireEvent.click(screen.getByRole('button', { name: /Re-analyze/i }));
     await waitFor(() => {
       expect(postedAnalyze).not.toBeNull();
@@ -797,7 +806,8 @@ describe('Change Impact Analysis UI', () => {
     // 3. Link Incident
     const incidentSelect = await screen.findByLabelText('Select incident to link');
     fireEvent.change(incidentSelect, { target: { value: 'inc-2' } });
-    fireEvent.change(screen.getByPlaceholderText(/Evidence note/i), { target: { value: 'Correlated timeout' } });
+    const evidenceNoteInput = await screen.findByPlaceholderText(/Evidence note/i);
+    fireEvent.change(evidenceNoteInput, { target: { value: 'Correlated timeout' } });
     fireEvent.click(screen.getByRole('button', { name: /Link Incident/i }));
     await waitFor(() => {
       expect(postedLink).not.toBeNull();

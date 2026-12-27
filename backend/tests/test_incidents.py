@@ -1719,3 +1719,1196 @@ def test_pir_affected_services_rbac_filtered_and_patch_denied_audited() -> None:
         str(svc.id),
         str(restricted_svc.id),
     }
+
+
+@pytest.mark.django_db
+def test_l3_evidence_attach_duplicate_remove_and_audit_trail() -> None:
+    """L3: explicit confirmed evidence attach, idempotent duplicate, soft removal, and audit trail."""
+    from apps.incidents.models import IncidentEvidenceItem
+    from apps.telemetry.models import TraceSpan
+
+    owner, owner_client, org, svc, staging, _, _ = _setup_org_stack(prefix="l3-ev")
+    staging_cred = org.ingestion_credentials.filter(environment=staging).first()
+    raw_rec = RawTelemetryRecord.objects.create(
+        organization=org,
+        service=svc,
+        environment=staging,
+        credential=staging_cred,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        source_identifier="generic_webhook",
+        payload_bytes=24,
+        payload={"secret_raw_token": "MUST_NOT_LEAK"},
+        payload_hash="1" * 64,
+    )
+    now = timezone.now()
+    log_with_trace = LogEvent.objects.create(
+        organization=org,
+        service=svc,
+        environment=staging,
+        raw_record=raw_rec,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        source="generic_webhook",
+        source_event_id="l3-ev-log-1",
+        event_type="checkout.error",
+        severity=LogEvent.Severity.ERROR,
+        message="Payment timeout",
+        attributes={"trace_id": "trace_l3_alpha_0001", "request_id": "req-l3-001"},
+        occurred_at=now - timedelta(seconds=30),
+        received_at=now,
+        fingerprint="a" * 64,
+    )
+    log_without_id = LogEvent.objects.create(
+        organization=org,
+        service=svc,
+        environment=staging,
+        raw_record=raw_rec,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        source="generic_webhook",
+        source_event_id="l3-ev-log-2",
+        event_type="checkout.warn",
+        severity=LogEvent.Severity.WARNING,
+        message="Retry scheduled",
+        attributes={},
+        occurred_at=now - timedelta(seconds=20),
+        received_at=now,
+        fingerprint="b" * 64,
+    )
+    TraceSpan.objects.create(
+        organization=org,
+        service=svc,
+        environment=staging,
+        raw_record=raw_rec,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        source="opentelemetry_otlp",
+        trace_id="trace_l3_alpha_0001",
+        span_id="span_l3_0001",
+        parent_span_id="",
+        name="POST /checkout",
+        kind=TraceSpan.SpanKind.SERVER,
+        status_code=TraceSpan.StatusCode.ERROR,
+        started_at=now - timedelta(seconds=30),
+        ended_at=now - timedelta(seconds=29),
+        duration_ms=1000.0,
+        fingerprint="c" * 64,
+    )
+
+    create_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(staging.id),
+            "title": "L3 Investigation Incident",
+            "severity": "error",
+        },
+        format="json",
+    )
+    assert create_resp.status_code == 201
+    inc_id = create_resp.json()["incident"]["id"]
+
+    # Attach log evidence
+    attach_log = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/evidence/items/",
+        {
+            "source_type": "log_event",
+            "source_identifier": str(log_with_trace.id),
+            "evidence_note": "Primary timeout log",
+        },
+        format="json",
+    )
+    assert attach_log.status_code == 201
+    ev_item = attach_log.json()["evidence_item"]
+    assert attach_log.json()["created"] is True
+    assert ev_item["confidence_class"] == "explicit_confirmed"
+    assert ev_item["source_status"] == "available"
+    assert "secret_raw_token" not in json.dumps(ev_item)
+    assert "MUST_NOT_LEAK" not in json.dumps(ev_item)
+
+    # Idempotent duplicate attach
+    dup_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/evidence/items/",
+        {
+            "source_type": "log_event",
+            "source_identifier": str(log_with_trace.id),
+            "evidence_note": "Duplicate attempt",
+        },
+        format="json",
+    )
+    assert dup_resp.status_code == 200
+    assert dup_resp.json()["created"] is False
+    assert dup_resp.json()["evidence_item"]["id"] == ev_item["id"]
+
+    # Attach trace evidence
+    attach_trace = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/evidence/items/",
+        {
+            "source_type": "trace",
+            "source_identifier": "trace_l3_alpha_0001",
+            "evidence_note": "Correlated checkout trace",
+        },
+        format="json",
+    )
+    assert attach_trace.status_code == 201
+
+    # Evidence endpoint separates confirmed vs automatically discovered candidates
+    ev_ctx = owner_client.get(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/evidence/"
+    )
+    assert ev_ctx.status_code == 200
+    body = ev_ctx.json()
+    assert len(body["confirmed_evidence"]) == 2
+    classifications = body["candidate_classifications"]
+    assert classifications[str(log_with_trace.id)]["confidence_class"] == "identifier_correlation"
+    assert classifications[str(log_with_trace.id)]["is_confirmed"] is False
+    assert classifications[str(log_without_id.id)]["confidence_class"] == "time_window_service_overlap"
+    assert classifications[str(log_without_id.id)]["is_confirmed"] is False
+
+    # Hard deletion is blocked
+    db_item = IncidentEvidenceItem.objects.get(pk=ev_item["id"])
+    with pytest.raises(DjangoValidationError):
+        db_item.delete()
+    with pytest.raises(DjangoValidationError):
+        IncidentEvidenceItem.objects.filter(pk=db_item.pk).delete()
+
+    # Soft removal preserves audit trail
+    rm_resp = owner_client.delete(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/evidence/items/{ev_item['id']}/",
+        {"reason": "Superseded by root span"},
+        format="json",
+    )
+    assert rm_resp.status_code == 200
+    assert rm_resp.json()["removed"] is True
+
+    tl_types = list(
+        IncidentTimelineEvent.objects.filter(incident_id=inc_id).values_list("event_type", flat=True)
+    )
+    assert "evidence_attached" in tl_types
+    assert "evidence_removed" in tl_types
+    assert AuthorizationAuditLog.objects.filter(
+        organization=org, action="incident.evidence_attached"
+    ).exists()
+    assert AuthorizationAuditLog.objects.filter(
+        organization=org, action="incident.evidence_removed"
+    ).exists()
+
+    # Resolve & close incident, confirm mutations are locked
+    res_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/resolve/",
+        {"resolution_summary": "Mitigated payment timeout."},
+        format="json",
+    )
+    assert res_resp.status_code == 200
+    close_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/close/",
+        {},
+        format="json",
+    )
+    assert close_resp.status_code == 200
+
+    closed_attach = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/evidence/items/",
+        {"source_type": "log_event", "source_identifier": str(log_without_id.id)},
+        format="json",
+    )
+    assert closed_attach.status_code == 400
+    closed_note = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/notes/",
+        {"note": "Late note on closed incident"},
+        format="json",
+    )
+    assert closed_note.status_code == 400
+
+
+@pytest.mark.django_db
+def test_l3_evidence_tenant_isolation_rbac_and_validation() -> None:
+    """L3: cross-org anti-enumeration (404), viewer denied (403), invalid source rejected (400/404)."""
+    owner_a, client_a, org_a, svc_a, staging_a, prod_a, _ = _setup_org_stack(prefix="l3-iso-a")
+    _, _, org_b, svc_b, staging_b, _, _ = _setup_org_stack(prefix="l3-iso-b")
+
+    cred_b = org_b.ingestion_credentials.filter(environment=staging_b).first()
+    raw_b = RawTelemetryRecord.objects.create(
+        organization=org_b,
+        service=svc_b,
+        environment=staging_b,
+        credential=cred_b,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        source_identifier="generic_webhook",
+        payload_bytes=8,
+        payload={"ok": True},
+        payload_hash="2" * 64,
+    )
+    foreign_log = LogEvent.objects.create(
+        organization=org_b,
+        service=svc_b,
+        environment=staging_b,
+        raw_record=raw_b,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        source="generic_webhook",
+        source_event_id="foreign-1",
+        event_type="x.err",
+        severity=LogEvent.Severity.ERROR,
+        message="Foreign org secret log",
+        occurred_at=timezone.now(),
+        received_at=timezone.now(),
+        fingerprint="3" * 64,
+    )
+
+    inc_resp = client_a.post(
+        f"/api/v1/organizations/{org_a.slug}/incidents/",
+        {"service_id": str(svc_a.id), "environment_id": str(staging_a.id), "title": "Org A Incident"},
+        format="json",
+    )
+    inc_id = inc_resp.json()["incident"]["id"]
+
+    # Cross-org log attach returns 404 (never leaks existence)
+    cross_org = client_a.post(
+        f"/api/v1/organizations/{org_a.slug}/incidents/{inc_id}/evidence/items/",
+        {"source_type": "log_event", "source_identifier": str(foreign_log.id)},
+        format="json",
+    )
+    assert cross_org.status_code == 404
+
+    # Malformed UUID rejected with 400
+    bad_uuid = client_a.post(
+        f"/api/v1/organizations/{org_a.slug}/incidents/{inc_id}/evidence/items/",
+        {"source_type": "log_event", "source_identifier": "not-a-uuid"},
+        format="json",
+    )
+    assert bad_uuid.status_code == 400
+
+    # Non-existent trace returns 404
+    missing_trace = client_a.post(
+        f"/api/v1/organizations/{org_a.slug}/incidents/{inc_id}/evidence/items/",
+        {"source_type": "trace", "source_identifier": "missing_trace_9999"},
+        format="json",
+    )
+    assert missing_trace.status_code == 404
+
+    # Viewer without incident.update cannot attach evidence; restricted prod evidence is redacted
+    viewer = _create_verified_user(email="l3.viewer@logbridge.dev")
+    viewer_mem = _add_member(org=org_a, user=viewer)
+    viewer_role = create_custom_role(
+        organization=org_a,
+        actor=owner_a,
+        name="L3 Staging Viewer",
+        slug="l3-staging-viewer",
+        permission_codes=["incident.view", "incident.timeline.view", "service.view"],
+    )
+    stg_grant = grant_environment_access(
+        organization=org_a,
+        actor=owner_a,
+        organization_membership_id=viewer_mem.id,
+        service_id=svc_a.id,
+        environment_id=staging_a.id,
+    )
+    assign_role_to_environment_grant(
+        organization=org_a,
+        actor=owner_a,
+        environment_id=staging_a.id,
+        grant_id=stg_grant.id,
+        role_id=viewer_role.id,
+    )
+    viewer_client = _auth_client(viewer)
+    denied = viewer_client.post(
+        f"/api/v1/organizations/{org_a.slug}/incidents/{inc_id}/evidence/items/",
+        {"source_type": "trace", "source_identifier": "trace_does_not_matter"},
+        format="json",
+    )
+    assert denied.status_code == 403
+
+
+@pytest.mark.django_db
+def test_l3_timeline_pagination_ordering_and_postmortem_refs() -> None:
+    """L3: deterministic timeline pagination, actor_kind, group filter, and PIR evidence refs."""
+    owner, owner_client, org, svc, staging, _, _ = _setup_org_stack(prefix="l3-tl")
+    cred = org.ingestion_credentials.filter(environment=staging).first()
+    raw_rec = RawTelemetryRecord.objects.create(
+        organization=org,
+        service=svc,
+        environment=staging,
+        credential=cred,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        source_identifier="generic_webhook",
+        payload_bytes=8,
+        payload={"ok": True},
+        payload_hash="4" * 64,
+    )
+    le = LogEvent.objects.create(
+        organization=org,
+        service=svc,
+        environment=staging,
+        raw_record=raw_rec,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        source="generic_webhook",
+        source_event_id="l3-tl-log",
+        event_type="svc.fail",
+        severity=LogEvent.Severity.ERROR,
+        message="Database pool exhausted",
+        occurred_at=timezone.now(),
+        received_at=timezone.now(),
+        fingerprint="5" * 64,
+    )
+
+    inc_id = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/",
+        {"service_id": str(svc.id), "environment_id": str(staging.id), "title": "Timeline Pagination Test"},
+        format="json",
+    ).json()["incident"]["id"]
+
+    # Add notes & attach evidence
+    for idx in range(3):
+        nr = owner_client.post(
+            f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/notes/",
+            {"note": f"Investigation finding #{idx}"},
+            format="json",
+        )
+        assert nr.status_code == 201
+
+    att = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/evidence/items/",
+        {"source_type": "log_event", "source_identifier": str(le.id), "evidence_note": "Pool exhaustion log"},
+        format="json",
+    )
+    assert att.status_code == 201
+    ev_id = att.json()["evidence_item"]["id"]
+
+    # Bounded pagination
+    page1 = owner_client.get(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/timeline/?limit=2&offset=0"
+    )
+    assert page1.status_code == 200
+    p1 = page1.json()
+    assert len(p1["results"]) == 2
+    assert p1["total"] >= 5
+    assert p1["has_more"] is True
+    assert p1["results"][0]["actor_kind"] in {"user", "system", "external"}
+
+    # Group filtering
+    notes_only = owner_client.get(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/timeline/?event_group=notes"
+    )
+    assert notes_only.status_code == 200
+    assert notes_only.json()["total"] == 3
+    assert all(r["event_type"] == "note_added" and r["actor_kind"] == "user" for r in notes_only.json()["results"])
+
+    ev_only = owner_client.get(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/timeline/?event_group=evidence"
+    )
+    assert ev_only.status_code == 200
+    assert ev_only.json()["total"] == 1
+    assert ev_only.json()["results"][0]["event_type"] == "evidence_attached"
+
+    # Post-Incident Review references confirmed evidence directly without duplicating
+    pir = owner_client.get(f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/postmortem/")
+    assert pir.status_code == 200
+    pir_body = pir.json()
+    assert [e["id"] for e in pir_body["confirmed_evidence"]] == [ev_id]
+    assert f"/org/{org.slug}/incidents/{inc_id}?tab=evidence" == pir_body["investigation_url_path"]
+
+
+@pytest.mark.django_db
+def test_l3_investigation_context_validation() -> None:
+    """L3: shareable investigation URL params are validated safely without cross-org leaks."""
+    from apps.telemetry.models import TraceSpan
+
+    _, owner_client, org, svc, staging, _, _ = _setup_org_stack(prefix="l3-ctx")
+    _, _, org_b, svc_b, staging_b, _, _ = _setup_org_stack(prefix="l3-ctx-b")
+    now = timezone.now()
+    TraceSpan.objects.create(
+        organization=org,
+        service=svc,
+        environment=staging,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        source="opentelemetry_otlp",
+        trace_id="trace_valid_ctx_01",
+        span_id="span_valid_ctx_01",
+        name="GET /health",
+        started_at=now - timedelta(seconds=5),
+        ended_at=now,
+        duration_ms=50.0,
+        fingerprint="6" * 64,
+    )
+    TraceSpan.objects.create(
+        organization=org_b,
+        service=svc_b,
+        environment=staging_b,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        source="opentelemetry_otlp",
+        trace_id="trace_foreign_ctx_01",
+        span_id="span_foreign_ctx_01",
+        name="GET /secret",
+        started_at=now - timedelta(seconds=5),
+        ended_at=now,
+        duration_ms=50.0,
+        fingerprint="7" * 64,
+    )
+
+    inc_id = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/",
+        {"service_id": str(svc.id), "environment_id": str(staging.id), "title": "Context Test"},
+        format="json",
+    ).json()["incident"]["id"]
+
+    ok_ctx = owner_client.get(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/investigation-context/"
+        f"?traceId=trace_valid_ctx_01&requestId=req-123&serviceId={svc.id}&environmentId={staging.id}&range=1h"
+    )
+    assert ok_ctx.status_code == 200
+    assert ok_ctx.json()["is_complete"] is True
+    assert ok_ctx.json()["issues"] == []
+
+    bad_ctx = owner_client.get(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/investigation-context/"
+        f"?traceId=trace_foreign_ctx_01&serviceId=bad-uuid&range=99y&evidenceId=00000000-0000-0000-0000-000000000001"
+    )
+    assert bad_ctx.status_code == 200
+    body = bad_ctx.json()
+    assert body["is_complete"] is False
+    issue_map = {item["param"]: item["code"] for item in body["issues"]}
+    assert issue_map["traceId"] == "unavailable"
+    assert issue_map["serviceId"] == "invalid_format"
+    assert issue_map["range"] == "invalid_format"
+    assert issue_map["evidenceId"] == "unavailable"
+
+
+# ---------------------------------------------------------------------------
+# L4 Action Items Tracking, Ownership, Due Dates & Follow-up Verification
+# ---------------------------------------------------------------------------
+
+
+def _add_active_member_with_role(
+    *,
+    org,
+    owner,
+    email: str,
+    permissions: list[str],
+):
+    from apps.organizations.models import OrganizationMembership
+    from apps.rbac.models import Role, RoleAssignment, RolePermission
+
+    user = _create_verified_user(email=email)
+    membership = OrganizationMembership.objects.create(
+        organization=org,
+        user=user,
+        status=OrganizationMembership.Status.ACTIVE,
+        invited_by=owner,
+    )
+    role = Role.objects.create(
+        organization=org,
+        name=f"Role {email.split('@')[0]}",
+        slug=f"role-{email.split('@')[0]}".replace(".", "-")[:60],
+        description="Scoped test role for L4 action items.",
+        created_by=owner,
+    )
+    for code in permissions:
+        RolePermission.objects.create(role=role, permission_code=code)
+    RoleAssignment.objects.create(
+        organization=org,
+        membership=membership,
+        role=role,
+        assigned_by=owner,
+    )
+    return user, membership, _auth_client(user)
+
+
+@pytest.mark.django_db
+def test_l4_action_item_lifecycle_completion_verification_sod_and_reopen() -> None:
+    """L4: full lifecycle enforces transitions, non-auto-resolve completion, SoD verification, and reopen audit."""
+    from apps.incidents.models import Incident, IncidentActionItem, IncidentTimelineEvent
+
+    owner, owner_client, org, svc, staging, _, _ = _setup_org_stack(prefix="l4-life")
+    reviewer, reviewer_mem, reviewer_client = _add_active_member_with_role(
+        org=org,
+        owner=owner,
+        email="l4.life.reviewer@logbridge.dev",
+        permissions=["incident.view", "incident.update", "incident.resolve"],
+    )
+    viewer, _, viewer_client = _add_active_member_with_role(
+        org=org,
+        owner=owner,
+        email="l4.life.viewer@logbridge.dev",
+        permissions=["incident.view"],
+    )
+
+    inc_id = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/",
+        {"service_id": str(svc.id), "environment_id": str(staging.id), "title": "DB Pool Exhaustion"},
+        format="json",
+    ).json()["incident"]["id"]
+
+    # Unauthorized viewer cannot create an action item
+    unauth = viewer_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/action-items/",
+        {"title": "Should fail"},
+        format="json",
+    )
+    assert unauth.status_code == 403
+
+    # Create action item with future UTC due_at and optional idempotent legacy_task_id
+    due_future = (timezone.now() + timedelta(days=3)).isoformat()
+    create_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/action-items/",
+        {
+            "title": "Increase connection pool cap",
+            "description": "Tune PgBouncer pool size and add timeout alerts.",
+            "priority": "high",
+            "category": "infrastructure",
+            "assignee_membership_id": str(reviewer_mem.id),
+            "due_at": due_future,
+            "requires_verification": True,
+            "legacy_task_id": "legacy-abc-1",
+        },
+        format="json",
+    )
+    assert create_resp.status_code == 201
+    act = create_resp.json()["action_item"]
+    act_id = act["id"]
+    assert act["status"] == "open"
+    assert act["is_overdue"] is False
+    assert act["verification_status"] == "pending"
+
+    # Idempotent retry with same legacy_task_id returns 200 without duplication
+    retry_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/action-items/",
+        {
+            "title": "Increase connection pool cap",
+            "legacy_task_id": "legacy-abc-1",
+        },
+        format="json",
+    )
+    assert retry_resp.status_code == 200
+    assert retry_resp.json()["created"] is False
+    assert retry_resp.json()["action_item"]["id"] == act_id
+
+    # Invalid direct open -> completed rejected
+    bad_complete = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/action-items/{act_id}/complete/",
+        {"completion_summary": "Skipped in_progress"},
+        format="json",
+    )
+    assert bad_complete.status_code == 400
+
+    # Transition open -> in_progress -> blocked -> in_progress
+    assert (
+        owner_client.post(
+            f"/api/v1/organizations/{org.slug}/action-items/{act_id}/status/",
+            {"status": "in_progress"},
+            format="json",
+        ).status_code
+        == 200
+    )
+    assert (
+        owner_client.post(
+            f"/api/v1/organizations/{org.slug}/action-items/{act_id}/status/",
+            {"status": "blocked", "reason": "Waiting on DB maintenance window"},
+            format="json",
+        ).status_code
+        == 200
+    )
+    assert (
+        owner_client.post(
+            f"/api/v1/organizations/{org.slug}/action-items/{act_id}/status/",
+            {"status": "in_progress"},
+            format="json",
+        ).status_code
+        == 200
+    )
+
+    # Complete action item as owner: MUST NOT resolve parent incident
+    done_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/action-items/{act_id}/complete/",
+        {"completion_summary": "Raised PgBouncer pool limit to 250."},
+        format="json",
+    )
+    assert done_resp.status_code == 200
+    assert done_resp.json()["action_item"]["status"] == "completed"
+    assert done_resp.json()["action_item"]["verification_status"] == "pending"
+    inc_after = Incident.objects.get(pk=inc_id)
+    assert inc_after.status == Incident.Status.OPEN
+
+    # Separation of duties: completer (owner) CANNOT verify their own task
+    self_ver = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/action-items/{act_id}/verify/",
+        {"decision": "verified", "verification_notes": "Self approved"},
+        format="json",
+    )
+    assert self_ver.status_code == 403
+
+    # Independent reviewer marks failed without reason -> 400
+    bad_fail = reviewer_client.post(
+        f"/api/v1/organizations/{org.slug}/action-items/{act_id}/verify/",
+        {"decision": "failed", "verification_notes": ""},
+        format="json",
+    )
+    assert bad_fail.status_code == 400
+
+    # Independent reviewer marks failed with reason: completion details preserved
+    fail_resp = reviewer_client.post(
+        f"/api/v1/organizations/{org.slug}/action-items/{act_id}/verify/",
+        {"decision": "failed", "verification_notes": "Still seeing saturation spikes."},
+        format="json",
+    )
+    assert fail_resp.status_code == 200
+    f_item = fail_resp.json()["action_item"]
+    assert f_item["verification_status"] == "failed"
+    assert f_item["completion_summary"] == "Raised PgBouncer pool limit to 250."
+    assert f_item["completed_by_email"] == owner.email
+
+    # Reopen preserves completion snapshot and transitions back to in_progress
+    reopen_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/action-items/{act_id}/reopen/",
+        {"reason": "Need connection recycling tuning."},
+        format="json",
+    )
+    assert reopen_resp.status_code == 200
+    r_item = reopen_resp.json()["action_item"]
+    assert r_item["status"] == "in_progress"
+    assert r_item["verification_status"] == "reopened"
+    assert r_item["last_completion_snapshot"]["completion_summary"] == "Raised PgBouncer pool limit to 250."
+
+    # Complete again and pass independent verification
+    owner_client.post(
+        f"/api/v1/organizations/{org.slug}/action-items/{act_id}/complete/",
+        {"completion_summary": "Applied pool cap + idle timeout recycling."},
+        format="json",
+    )
+    pass_resp = reviewer_client.post(
+        f"/api/v1/organizations/{org.slug}/action-items/{act_id}/verify/",
+        {"decision": "verified", "verification_notes": "Verified clean under load."},
+        format="json",
+    )
+    assert pass_resp.status_code == 200
+    assert pass_resp.json()["action_item"]["verification_status"] == "verified"
+
+    # Reassignment & timeline event audit trail
+    reassign = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/action-items/{act_id}/assign/",
+        {"assignee_membership_id": None},
+        format="json",
+    )
+    assert reassign.status_code == 200
+    ev_types = list(
+        IncidentTimelineEvent.objects.filter(incident_id=inc_id).values_list("event_type", flat=True)
+    )
+    for expected in (
+        "action_item_created",
+        "action_item_status_changed",
+        "action_item_completed",
+        "action_item_verification_failed",
+        "action_item_reopened",
+        "action_item_verified",
+        "action_item_assigned",
+    ):
+        assert expected in ev_types
+
+    # Hard deletion is blocked
+    with pytest.raises(Exception):
+        IncidentActionItem.objects.filter(pk=act_id).delete()
+
+    # Keep viewer referenced cleanly
+    assert viewer.is_active is True
+
+
+@pytest.mark.django_db
+def test_l4_cross_org_isolation_evidence_validation_and_overdue_summary() -> None:
+    """L4: enforce tenant isolation, reject removed/foreign evidence, and exclude completed/cancelled from overdue."""
+    from apps.incidents.models import IncidentActionItem
+    from apps.telemetry.models import LogEvent
+
+    _, owner_a, org_a, svc_a, staging_a, _, _ = _setup_org_stack(prefix="l4-iso-a")
+    owner_b_user, owner_b, org_b, svc_b, staging_b, _, _ = _setup_org_stack(prefix="l4-iso-b")
+    from apps.organizations.models import OrganizationMembership
+
+    mem_b = OrganizationMembership.objects.get(organization=org_b, user=owner_b_user)
+    now = timezone.now()
+
+    inc_a = owner_a.post(
+        f"/api/v1/organizations/{org_a.slug}/incidents/",
+        {"service_id": str(svc_a.id), "environment_id": str(staging_a.id), "title": "Org A Incident"},
+        format="json",
+    ).json()["incident"]["id"]
+    inc_b = owner_b.post(
+        f"/api/v1/organizations/{org_b.slug}/incidents/",
+        {"service_id": str(svc_b.id), "environment_id": str(staging_b.id), "title": "Org B Incident"},
+        format="json",
+    ).json()["incident"]["id"]
+
+    # Cross-org assignee rejected
+    cross_assign = owner_a.post(
+        f"/api/v1/organizations/{org_a.slug}/incidents/{inc_a}/action-items/",
+        {"title": "Cross org owner", "assignee_membership_id": str(mem_b.id)},
+        format="json",
+    )
+    assert cross_assign.status_code == 400
+
+    # Create log evidence on inc_a and soft-remove one item
+    le1 = LogEvent.objects.create(
+        organization=org_a,
+        service=svc_a,
+        environment=staging_a,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        source="opentelemetry_otlp",
+        timestamp=now,
+        severity_text="ERROR",
+        body="Timeout A1",
+        fingerprint="a" * 64,
+    )
+    le2 = LogEvent.objects.create(
+        organization=org_a,
+        service=svc_a,
+        environment=staging_a,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        source="opentelemetry_otlp",
+        timestamp=now,
+        severity_text="ERROR",
+        body="Timeout A2",
+        fingerprint="b" * 64,
+    )
+    ev1 = owner_a.post(
+        f"/api/v1/organizations/{org_a.slug}/incidents/{inc_a}/evidence/items/",
+        {"source_type": "log_event", "source_identifier": str(le1.id)},
+        format="json",
+    ).json()["evidence_item"]["id"]
+    ev2 = owner_a.post(
+        f"/api/v1/organizations/{org_a.slug}/incidents/{inc_a}/evidence/items/",
+        {"source_type": "log_event", "source_identifier": str(le2.id)},
+        format="json",
+    ).json()["evidence_item"]["id"]
+    owner_a.delete(
+        f"/api/v1/organizations/{org_a.slug}/incidents/{inc_a}/evidence/items/{ev2}/",
+        {"reason": "Superseded"},
+        format="json",
+    )
+
+    # Reject soft-removed evidence link
+    bad_ev = owner_a.post(
+        f"/api/v1/organizations/{org_a.slug}/incidents/{inc_a}/action-items/",
+        {"title": "Bad evidence", "linked_evidence_ids": [ev2]},
+        format="json",
+    )
+    assert bad_ev.status_code == 400
+
+    # Overdue active item linked to active confirmed evidence
+    past_due = (now - timedelta(days=2)).isoformat()
+    overdue_item = owner_a.post(
+        f"/api/v1/organizations/{org_a.slug}/incidents/{inc_a}/action-items/",
+        {"title": "Overdue Active", "due_at": past_due, "linked_evidence_ids": [ev1]},
+        format="json",
+    ).json()["action_item"]
+    assert overdue_item["is_overdue"] is True
+
+    # Completed past-due item MUST NOT be counted as overdue
+    done_past = owner_a.post(
+        f"/api/v1/organizations/{org_a.slug}/incidents/{inc_a}/action-items/",
+        {"title": "Completed Past Due", "due_at": past_due},
+        format="json",
+    ).json()["action_item"]["id"]
+    owner_a.post(
+        f"/api/v1/organizations/{org_a.slug}/action-items/{done_past}/status/",
+        {"status": "in_progress"},
+        format="json",
+    )
+    owner_a.post(
+        f"/api/v1/organizations/{org_a.slug}/action-items/{done_past}/complete/",
+        {"completion_summary": "Done on rollback."},
+        format="json",
+    )
+
+    # Cancelled past-due item MUST NOT be counted as overdue
+    cancelled_past = owner_a.post(
+        f"/api/v1/organizations/{org_a.slug}/incidents/{inc_a}/action-items/",
+        {"title": "Cancelled Past Due", "due_at": past_due},
+        format="json",
+    ).json()["action_item"]["id"]
+    owner_a.post(
+        f"/api/v1/organizations/{org_a.slug}/action-items/{cancelled_past}/status/",
+        {"status": "cancelled", "reason": "No longer relevant"},
+        format="json",
+    )
+
+    # Org B cannot access Org A's action item
+    assert (
+        owner_b.get(f"/api/v1/organizations/{org_b.slug}/action-items/{overdue_item['id']}/").status_code
+        == 404
+    )
+    assert inc_b is not None
+
+    # Org A summary & overdue filter exclude completed/cancelled
+    summary = owner_a.get(f"/api/v1/organizations/{org_a.slug}/action-items/summary/").json()["summary"]
+    assert summary["overdue"] == 1
+    assert summary["open"] == 1
+    assert summary["completed"] == 1
+    assert summary["cancelled"] == 1
+    assert summary["awaiting_verification"] == 1
+
+    overdue_list = owner_a.get(
+        f"/api/v1/organizations/{org_a.slug}/action-items/?overdue=true&limit=10&offset=0"
+    ).json()
+    assert overdue_list["count"] == 1
+    assert overdue_list["results"][0]["title"] == "Overdue Active"
+
+    # Legacy PIR compatibility returns structured action_items alongside preserved follow_up_tasks
+    owner_a.put(
+        f"/api/v1/organizations/{org_a.slug}/incidents/{inc_a}/postmortem/",
+        {
+            "summary": "PIR Summary",
+            "follow_up_tasks": [{"id": "leg-1", "title": "Legacy Task", "status": "done", "priority": "P1"}],
+        },
+        format="json",
+    )
+    pir = owner_a.get(f"/api/v1/organizations/{org_a.slug}/incidents/{inc_a}/postmortem/").json()
+    assert len(pir["action_items"]) == 3
+    assert pir["review"]["follow_up_tasks"][0]["title"] == "Legacy Task"
+    assert IncidentActionItem.objects.filter(organization=org_a).count() == 3
+
+
+@pytest.mark.django_db
+def test_l4_legacy_follow_up_migration_is_idempotent_and_safe() -> None:
+    """L4: data migration handles malformed JSON safely and is strictly idempotent."""
+    import importlib
+    from django.apps import apps as django_apps
+    from apps.incidents.models import Incident, IncidentActionItem, PostIncidentReview
+
+    mig = importlib.import_module("apps.incidents.migrations.0005_l4_incident_action_items")
+    _, owner_client, org, svc, staging, _, _ = _setup_org_stack(prefix="l4-mig")
+    inc_id = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/",
+        {"service_id": str(svc.id), "environment_id": str(staging.id), "title": "Migration Test"},
+        format="json",
+    ).json()["incident"]["id"]
+    incident = Incident.objects.get(pk=inc_id)
+    PostIncidentReview.objects.create(
+        organization=org,
+        incident=incident,
+        summary="Legacy review",
+        follow_up_tasks=[
+            {"id": "t-1", "title": "Valid P1 task", "status": "done", "priority": "P1", "due_date": "2026-12-31"},
+            {"id": "t-2", "title": "   ", "status": "open", "priority": "P3"},
+            {"id": "t-3", "title": "Bad date task", "status": "in_progress", "priority": "P4", "due_date": "not-a-date"},
+        ],
+    )
+
+    mig.migrate_legacy_follow_up_tasks(django_apps, None)
+    mig.migrate_legacy_follow_up_tasks(django_apps, None)  # idempotent second run
+
+    migrated = list(IncidentActionItem.objects.filter(incident=incident).order_by("legacy_task_id"))
+    assert len(migrated) == 2
+    assert migrated[0].legacy_task_id == "t-1"
+    assert migrated[0].status == "completed"
+    assert migrated[0].priority == "critical"
+    assert migrated[0].completion_summary
+    assert migrated[1].legacy_task_id == "t-3"
+    assert migrated[1].status == "in_progress"
+    assert migrated[1].priority == "low"
+    assert migrated[1].due_at is None
+    # Legacy JSON preserved untouched
+    review = PostIncidentReview.objects.get(incident=incident)
+    assert len(review.follow_up_tasks) == 3
+
+
+# ---------------------------------------------------------------------------
+# L5 Reliability Intelligence, Recurrence Analysis & Action Effectiveness
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.django_db
+def test_l5_recurrence_title_similarity_not_sufficient_and_operator_decision() -> None:
+    """L5: identical titles without structured evidence must NOT auto-confirm or match as potential; explicit decision persists timeline event."""
+    from apps.incidents.models import Incident, IncidentRecurrenceLink, IncidentTimelineEvent
+
+    owner, owner_client, org, svc, staging, _, _ = _setup_org_stack(prefix="l5-title")
+    _, _, viewer_client = _add_active_member_with_role(
+        org=org,
+        owner=owner,
+        email="l5.title.viewer@logbridge.dev",
+        permissions=["incident.view"],
+    )
+
+    inc1_id = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(staging.id),
+            "title": "Database connection timeout spike",
+            "severity": "error",
+        },
+        format="json",
+    ).json()["incident"]["id"]
+    inc2_id = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(staging.id),
+            "title": "Database connection timeout spike",
+            "severity": "error",
+        },
+        format="json",
+    ).json()["incident"]["id"]
+
+    # Ensure distinct chronological order without any alert rule, correlation key, evidence, or RCA.
+    now = timezone.now()
+    Incident.objects.filter(pk=inc1_id).update(first_detected_at=now - timedelta(days=5))
+    Incident.objects.filter(pk=inc2_id).update(first_detected_at=now - timedelta(days=1))
+
+    detail = owner_client.get(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc2_id}/recurrence/"
+    )
+    assert detail.status_code == 200
+    body = detail.json()
+    assert body["summary"]["confirmed_related_count"] == 0
+    assert body["summary"]["potential_match_count"] == 0
+    prior_match = next(m for m in body["prior_incidents"] if m["incident_id"] == inc1_id)
+    assert prior_match["classification"] == "insufficient_data"
+    assert prior_match["is_human_confirmed"] is False
+
+    # Viewer cannot submit an operator recurrence decision (403)
+    denied = viewer_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc2_id}/recurrence/decisions/",
+        {
+            "related_incident_id": inc1_id,
+            "classification": "confirmed_relationship",
+            "rationale": "Viewer should be rejected",
+        },
+        format="json",
+    )
+    assert denied.status_code == 403
+
+    # Self-link is rejected (400)
+    self_link = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc2_id}/recurrence/decisions/",
+        {
+            "related_incident_id": inc2_id,
+            "classification": "confirmed_relationship",
+            "rationale": "Self link invalid",
+        },
+        format="json",
+    )
+    assert self_link.status_code == 400
+
+    # Explicit operator decision confirms the relationship without mutating incident status
+    dec_resp = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc2_id}/recurrence/decisions/",
+        {
+            "related_incident_id": inc1_id,
+            "classification": "confirmed_relationship",
+            "rationale": "Verified same connection leak in on-call logs.",
+        },
+        format="json",
+    )
+    assert dec_resp.status_code == 200
+    assert dec_resp.json()["decision"]["classification"] == "confirmed_relationship"
+    assert Incident.objects.get(pk=inc2_id).status == Incident.Status.OPEN
+
+    # Timeline event reused cleanly with metadata.l5_kind
+    assert IncidentTimelineEvent.objects.filter(
+        incident_id=inc2_id,
+        event_type=IncidentTimelineEvent.EventType.CORRELATION_UPDATED,
+        metadata__l5_kind="recurrence_decision",
+    ).exists()
+
+    # Re-reading recurrence detail now shows confirmed_relationship + human reviewed
+    after = owner_client.get(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc2_id}/recurrence/"
+    ).json()
+    assert after["summary"]["confirmed_related_count"] == 1
+    confirmed = next(m for m in after["prior_incidents"] if m["incident_id"] == inc1_id)
+    assert confirmed["classification"] == "confirmed_relationship"
+    assert confirmed["is_human_confirmed"] is True
+
+    # Hard deletion of recurrence links is blocked
+    with pytest.raises(Exception):
+        IncidentRecurrenceLink.objects.filter(incident_id=inc2_id).delete()
+
+
+@pytest.mark.django_db
+def test_l5_cross_org_isolation_empty_dataset_and_invalid_params() -> None:
+    """L5: strict org isolation, null recurrence_rate_pct on empty datasets, and 400 on invalid params."""
+    _, owner_a, org_a, svc_a, staging_a, _, _ = _setup_org_stack(prefix="l5-iso-a")
+    _, owner_b, org_b, svc_b, staging_b, _, _ = _setup_org_stack(prefix="l5-iso-b")
+
+    # Empty dataset -> zero-denominator safe (None, never 0 or ZeroDivisionError)
+    empty_ov = owner_a.get(f"/api/v1/organizations/{org_a.slug}/reliability/overview/")
+    assert empty_ov.status_code == 200
+    ov_body = empty_ov.json()
+    assert ov_body["metrics"]["total_incidents"] == 0
+    assert ov_body["metrics"]["recurrence_rate_pct"] is None
+    assert ov_body["metrics"]["potential_recurrence_rate_pct"] is None
+    assert ov_body["is_statistically_reliable"] is False
+
+    # Invalid query params rejected with 400
+    assert (
+        owner_a.get(f"/api/v1/organizations/{org_a.slug}/reliability/overview/?window_days=abc").status_code
+        == 400
+    )
+    assert (
+        owner_a.get(f"/api/v1/organizations/{org_a.slug}/reliability/overview/?service_id=bad-uuid").status_code
+        == 400
+    )
+
+    inc_a = owner_a.post(
+        f"/api/v1/organizations/{org_a.slug}/incidents/",
+        {"service_id": str(svc_a.id), "environment_id": str(staging_a.id), "title": "Org A Only"},
+        format="json",
+    ).json()["incident"]["id"]
+    inc_b = owner_b.post(
+        f"/api/v1/organizations/{org_b.slug}/incidents/",
+        {"service_id": str(svc_b.id), "environment_id": str(staging_b.id), "title": "Org B Only"},
+        format="json",
+    ).json()["incident"]["id"]
+
+    # Cross-org access & linking rejected with 404
+    assert (
+        owner_b.get(f"/api/v1/organizations/{org_b.slug}/incidents/{inc_a}/recurrence/").status_code
+        == 404
+    )
+    assert (
+        owner_a.post(
+            f"/api/v1/organizations/{org_a.slug}/incidents/{inc_a}/recurrence/decisions/",
+            {
+                "related_incident_id": inc_b,
+                "classification": "confirmed_relationship",
+                "rationale": "Cross tenant attempt",
+            },
+            format="json",
+        ).status_code
+        == 404
+    )
+    assert (
+        owner_a.get(
+            f"/api/v1/organizations/{org_a.slug}/reliability/overview/?service_id={svc_b.id}"
+        ).status_code
+        == 404
+    )
+    assert (
+        owner_a.get(
+            f"/api/v1/organizations/{org_a.slug}/reliability/action-effectiveness/?service_id={svc_b.id}"
+        ).status_code
+        == 404
+    )
+
+
+@pytest.mark.django_db
+def test_l5_action_effectiveness_states_pagination_and_review_questions() -> None:
+    """L5: verify all effectiveness states without mutating verification history, bounded pagination, and 7-question review."""
+    from apps.incidents.models import Incident, IncidentActionItem
+
+    owner, owner_client, org, svc, staging, _, _ = _setup_org_stack(prefix="l5-eff")
+    reviewer, _, reviewer_client = _add_active_member_with_role(
+        org=org,
+        owner=owner,
+        email="l5.eff.reviewer@logbridge.dev",
+        permissions=["incident.view", "incident.update", "incident.resolve"],
+    )
+
+    now = timezone.now()
+    # Earlier incident with 4 action items
+    inc_old_id = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(staging.id),
+            "title": "Cache stampede",
+            "severity": "error",
+            "correlation_key": "cache-stampede-key",
+        },
+        format="json",
+    ).json()["incident"]["id"]
+    Incident.objects.filter(pk=inc_old_id).update(first_detected_at=now - timedelta(days=40))
+
+    # Later incident sharing correlation_key -> potential recurrence
+    inc_new_id = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/",
+        {
+            "service_id": str(svc.id),
+            "environment_id": str(staging.id),
+            "title": "Cache stampede returned",
+            "severity": "error",
+            "correlation_key": "cache-stampede-key",
+        },
+        format="json",
+    ).json()["incident"]["id"]
+    Incident.objects.filter(pk=inc_new_id).update(first_detected_at=now - timedelta(days=10))
+
+    # Action 1: Verified before recurrence -> recurrence_after_verification
+    a1 = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_old_id}/action-items/",
+        {"title": "Verified then recurred"},
+        format="json",
+    ).json()["action_item"]["id"]
+    owner_client.post(f"/api/v1/organizations/{org.slug}/action-items/{a1}/status/", {"status": "in_progress"}, format="json")
+    owner_client.post(f"/api/v1/organizations/{org.slug}/action-items/{a1}/complete/", {"completion_summary": "Done A1"}, format="json")
+    reviewer_client.post(f"/api/v1/organizations/{org.slug}/action-items/{a1}/verify/", {"decision": "verified", "verification_notes": "Checked"}, format="json")
+    IncidentActionItem.objects.filter(pk=a1).update(
+        completed_at=now - timedelta(days=35),
+        verified_at=now - timedelta(days=30),
+    )
+
+    # Action 2: Completed (unverified) before recurrence -> recurrence_after_completion
+    a2 = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_old_id}/action-items/",
+        {"title": "Completed unverified then recurred"},
+        format="json",
+    ).json()["action_item"]["id"]
+    owner_client.post(f"/api/v1/organizations/{org.slug}/action-items/{a2}/status/", {"status": "in_progress"}, format="json")
+    owner_client.post(f"/api/v1/organizations/{org.slug}/action-items/{a2}/complete/", {"completion_summary": "Done A2"}, format="json")
+    IncidentActionItem.objects.filter(pk=a2).update(completed_at=now - timedelta(days=25))
+
+    # Action 3: Incomplete -> effectiveness_unknown
+    a3 = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_old_id}/action-items/",
+        {"title": "Still open action"},
+        format="json",
+    ).json()["action_item"]["id"]
+
+    # Action 4: Verified very recently with no subsequent incident -> insufficient_observation_period
+    a4 = owner_client.post(
+        f"/api/v1/organizations/{org.slug}/incidents/{inc_new_id}/action-items/",
+        {"title": "Recently verified action"},
+        format="json",
+    ).json()["action_item"]["id"]
+    owner_client.post(f"/api/v1/organizations/{org.slug}/action-items/{a4}/status/", {"status": "in_progress"}, format="json")
+    owner_client.post(f"/api/v1/organizations/{org.slug}/action-items/{a4}/complete/", {"completion_summary": "Done A4"}, format="json")
+    reviewer_client.post(f"/api/v1/organizations/{org.slug}/action-items/{a4}/verify/", {"decision": "verified", "verification_notes": "Recent check"}, format="json")
+
+    # Paginated list
+    page1 = owner_client.get(
+        f"/api/v1/organizations/{org.slug}/reliability/action-effectiveness/?window_days=90&observation_window_days=30&limit=2&offset=0"
+    )
+    assert page1.status_code == 200
+    p1 = page1.json()
+    assert p1["count"] == 4
+    assert len(p1["results"]) == 2
+    assert p1["has_more"] is True
+
+    # Full list status verification
+    all_rows = owner_client.get(
+        f"/api/v1/organizations/{org.slug}/reliability/action-effectiveness/?window_days=90&observation_window_days=30&limit=20&offset=0"
+    ).json()["results"]
+    by_id = {r["action_item_id"]: r for r in all_rows}
+    assert by_id[a1]["effectiveness_status"] == "recurrence_after_verification"
+    assert by_id[a1]["is_human_confirmed_conclusion"] is False
+    assert by_id[a2]["effectiveness_status"] == "recurrence_after_completion"
+    assert by_id[a3]["effectiveness_status"] == "effectiveness_unknown"
+    assert by_id[a4]["effectiveness_status"] == "insufficient_observation_period"
+
+    # Historical verification records remain untouched
+    assert IncidentActionItem.objects.get(pk=a1).verification_status == "verified"
+
+    # Reliability Review returns all 7 operational sections
+    rev = owner_client.get(
+        f"/api/v1/organizations/{org.slug}/reliability/review/?window_days=90&observation_window_days=30"
+    )
+    assert rev.status_code == 200
+    sections = rev.json()["review_sections"]
+    for key in (
+        "recurring_incidents",
+        "repeated_services",
+        "sufficient_evidence_patterns",
+        "completed_actions",
+        "verified_actions",
+        "recurred_after_action",
+        "needs_investigation",
+    ):
+        assert key in sections
+    assert len(sections["recurred_after_action"]) == 2
+    assert reviewer.is_active is True
+

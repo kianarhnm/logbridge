@@ -1539,3 +1539,218 @@ def test_alert_to_incident_correlation_concurrent_creation() -> None:
     non_empty = {iid for iid in incident_ids if iid}
     assert len(non_empty) == 1
     assert Incident.objects.filter(organization=org, service=svc, status__in=Incident.ACTIVE_STATUSES).count() == 1
+
+
+# ---------------------------------------------------------------------------
+# L7 Alert Intelligence, Correlation, Dedup & Incident Coordination Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.django_db
+def test_l7_alert_transition_history_preserved_on_reopen_and_resolve_never_closes_incident() -> None:
+    from apps.alerts.intelligence import (
+        create_incident_from_alert,
+        get_alert_history_timeline,
+    )
+    from apps.alerts.models import AlertStateTransition
+    from apps.alerts.services import acknowledge_alert, reopen_alert, resolve_alert
+
+    org = _make_org("l7-lifecycle")
+    owner = _make_verified_user("l7-owner@example.com")
+    _add_member(org, owner, role_slug="owner")
+    svc = _make_service(org, "payments", "Payments")
+    now = timezone.now()
+    rule = AlertRule.objects.create(
+        organization=org,
+        service=svc,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        name="High 5xx",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={"severity_in": ["error", "critical"]},
+        severity=LogEvent.Severity.ERROR,
+    )
+    alert = Alert.objects.create(
+        organization=org,
+        service=svc,
+        rule=rule,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Payments 5xx spike",
+        severity=LogEvent.Severity.ERROR,
+        status=Alert.Status.OPEN,
+        fingerprint="a" * 64,
+        first_detected_at=now - timedelta(minutes=20),
+        last_detected_at=now,
+    )
+
+    incident, created = create_incident_from_alert(
+        organization=org,
+        actor=owner,
+        alert_id=alert.id,
+        title="Payments Outage",
+        priority="P2",
+    )
+    assert created is True
+    # Idempotency: calling again returns the same active incident without duplicating
+    same_incident, created_again = create_incident_from_alert(
+        organization=org,
+        actor=owner,
+        alert_id=alert.id,
+    )
+    assert created_again is False
+    assert same_incident.id == incident.id
+
+    acknowledge_alert(organization=org, actor=owner, alert_id=alert.id)
+    resolve_alert(organization=org, actor=owner, alert_id=alert.id)
+    incident.refresh_from_db()
+    assert incident.status == Incident.Status.OPEN  # NEVER auto-resolved!
+
+    reopen_alert(organization=org, actor=owner, alert_id=alert.id)
+    actions = list(
+        AlertStateTransition.objects.filter(organization=org, alert=alert)
+        .order_by("occurred_at")
+        .values_list("action", flat=True)
+    )
+    assert AlertStateTransition.Action.INCIDENT_CREATED in actions
+    assert AlertStateTransition.Action.ACKNOWLEDGED in actions
+    assert AlertStateTransition.Action.RESOLVED in actions
+    assert AlertStateTransition.Action.REOPENED in actions
+
+    timeline = get_alert_history_timeline(organization=org, actor=owner, alert_id=alert.id)
+    assert timeline["escalation"]["on_demand_calculated"] is True
+    assert timeline["escalation"]["external_notification_delivered"] is False
+
+
+@pytest.mark.django_db
+def test_l7_correlation_never_confirms_from_title_only_and_dedup_fp_requires_rationale() -> None:
+    from django.core.exceptions import ValidationError as DjangoValidationError
+    from apps.alerts.intelligence import (
+        compute_alert_correlation_signals,
+        record_duplicate_or_fp_decision,
+    )
+    from apps.alerts.models import AlertDuplicateLink, AlertGroupMembership
+
+    org = _make_org("l7-corr")
+    owner = _make_verified_user("l7-corr-owner@example.com")
+    _add_member(org, owner, role_slug="owner")
+    svc_a = _make_service(org, "checkout", "Checkout")
+    svc_b = _make_service(org, "billing", "Billing")
+    now = timezone.now()
+    rule_a = AlertRule.objects.create(
+        organization=org,
+        service=svc_a,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        name="Latency rule A",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={"severity_in": ["error"]},
+        severity=LogEvent.Severity.ERROR,
+    )
+    rule_b = AlertRule.objects.create(
+        organization=org,
+        service=svc_b,
+        monitoring_module=CanonicalModule.INFRASTRUCTURE,
+        name="Latency rule B",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={"severity_in": ["error"]},
+        severity=LogEvent.Severity.ERROR,
+    )
+    alert_a = Alert.objects.create(
+        organization=org,
+        service=svc_a,
+        rule=rule_a,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Database timeout spike",
+        description="Identical description text",
+        severity=LogEvent.Severity.ERROR,
+        status=Alert.Status.OPEN,
+        fingerprint="b" * 64,
+        first_detected_at=now,
+        last_detected_at=now,
+    )
+    alert_b = Alert.objects.create(
+        organization=org,
+        service=svc_b,
+        rule=rule_b,
+        monitoring_module=CanonicalModule.INFRASTRUCTURE,
+        title="Database timeout spike",
+        description="Identical description text",
+        severity=LogEvent.Severity.ERROR,
+        status=Alert.Status.OPEN,
+        fingerprint="c" * 64,
+        first_detected_at=now,
+        last_detected_at=now,
+    )
+
+    corr = compute_alert_correlation_signals(alert_a, alert_b)
+    assert corr["classification"] != AlertGroupMembership.RelationshipClassification.CONFIRMED_RELATIONSHIP
+
+    # Model invariant: false positive cannot be auto-confirmed
+    fp_link = AlertDuplicateLink(
+        organization=org,
+        source_alert=alert_a,
+        target_alert=alert_b,
+        classification=AlertDuplicateLink.Classification.POTENTIAL_DUPLICATE,
+        origin=AlertDuplicateLink.Origin.SYSTEM_PROPOSED,
+        is_false_positive_confirmed=True,
+        operator_note="Trying automatic FP",
+    )
+    with pytest.raises(DjangoValidationError):
+        fp_link.full_clean()
+
+    # Valid explicit operator confirmation preserves both Alert records
+    saved = record_duplicate_or_fp_decision(
+        organization=org,
+        actor=owner,
+        source_alert_id=alert_a.id,
+        target_alert_id=alert_b.id,
+        classification=AlertDuplicateLink.Classification.RELATED_DISTINCT,
+        is_false_positive_confirmed=True,
+        operator_note="Verified synthetic canary probe noise.",
+    )
+    assert saved.is_false_positive_confirmed is True
+    assert Alert.objects.filter(id__in=[alert_a.id, alert_b.id]).count() == 2
+
+
+@pytest.mark.django_db
+def test_l7_dashboard_zero_denominators_and_on_demand_overdue_escalation() -> None:
+    from apps.alerts.intelligence import get_alert_intelligence_dashboard
+
+    org = _make_org("l7-dash")
+    owner = _make_verified_user("l7-dash-owner@example.com")
+    _add_member(org, owner, role_slug="owner")
+
+    empty = get_alert_intelligence_dashboard(organization=org, actor=owner, window_days=30)
+    assert empty["summary"]["total_alerts"] == 0
+    assert empty["summary"]["alert_to_incident_conversion_rate"] is None
+    assert empty["summary"]["mean_ack_seconds"] is None
+    assert empty["summary"]["median_resolution_seconds"] is None
+    assert empty["on_demand_calculated"] is True
+    assert empty["external_notification_delivered"] is False
+
+    svc = _make_service(org, "auth", "Auth")
+    rule = AlertRule.objects.create(
+        organization=org,
+        service=svc,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        name="Critical auth errors",
+        rule_type=AlertRule.RuleType.EVENT_MATCH,
+        condition_config={"severity_in": ["critical"]},
+        severity=LogEvent.Severity.CRITICAL,
+    )
+    Alert.objects.create(
+        organization=org,
+        service=svc,
+        rule=rule,
+        monitoring_module=CanonicalModule.SOFTWARE,
+        title="Auth outage",
+        severity=LogEvent.Severity.CRITICAL,
+        status=Alert.Status.OPEN,
+        fingerprint="d" * 64,
+        first_detected_at=timezone.now() - timedelta(minutes=45),
+        last_detected_at=timezone.now() - timedelta(minutes=2),
+    )
+
+    populated = get_alert_intelligence_dashboard(organization=org, actor=owner, window_days=30)
+    assert populated["summary"]["overdue_ack_count"] == 1
+    assert populated["overdue_alerts"][0]["escalation"]["is_ack_overdue"] is True
+    assert populated["overdue_alerts"][0]["escalation"]["external_notification_delivered"] is False
+

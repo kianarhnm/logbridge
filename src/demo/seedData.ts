@@ -1786,7 +1786,7 @@ export const SEED_AUDIT_EVENTS: PlatformAuditEvent[] = [
     action: 'APPROVE_SANITIZED_ARTIFACT',
     target: 'art-ecom-101-v1 (INC-2026-4091)',
     severity: 'security',
-    detail: 'Digest fnv1a approved for matched_experts scope (expiry +72h).',
+    detail: 'Digest sha256 approved for matched_experts scope (expiry +72h).',
   },
   {
     id: 'aud-02',

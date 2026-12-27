@@ -118,8 +118,12 @@ SENSITIVE_ATTRIBUTE_SUBSTRINGS: tuple[str, ...] = (
     "credential",
     "authorization",
     "cookie",
+    "set-cookie",
     "private_key",
     "api_key",
+    "api-key",
+    "auth-token",
+    "client-secret",
 )
 
 
