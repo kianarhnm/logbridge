@@ -32,6 +32,7 @@ import { EnterpriseApiError } from '../../services/enterpriseApiClient';
 import {
   createIncidentEscalation,
   getIncidentGovernance,
+  getIncidentSocAssessment,
   type IncidentBreachAssessmentStatus,
   type IncidentCategory,
   type IncidentEscalationHistoryDto,
@@ -39,6 +40,8 @@ import {
   type IncidentGovernanceUpdatePayload,
   type IncidentImpactLevel,
   listIncidentEscalations,
+  type SocAssessmentDto,
+  type ThreeStatePolicyOutcome,
   updateIncidentGovernance,
   verifyIncidentClosure,
 } from '../../services/incidentGovernanceApiService';
@@ -82,6 +85,24 @@ function formatApiError(err: unknown, fallback: string): string {
     return err.message;
   }
   return err instanceof Error ? err.message : fallback;
+}
+
+function threeStateTone(state: ThreeStatePolicyOutcome): 'success' | 'critical' | 'warning' {
+  if (state === 'MET') return 'success';
+  if (state === 'NOT_MET') return 'critical';
+  return 'warning';
+}
+
+function controlledActionStatusLabel(action: SocAssessmentDto['controlled_actions'][number]): string {
+  if (action.is_executed) return 'Executed (Live)';
+  if (action.is_simulated) return 'Dry-Run Completed (Simulated)';
+  if (action.action_tier === 5) return 'Prohibited (Blocked)';
+  if (action.action_tier === 1) return 'Recommended Only (Not Executed)';
+  if (action.status === 'pending_approval') return 'Pending Approval (Not Executed)';
+  if (action.status === 'blocked') return 'Blocked (Not Executed)';
+  if (action.status === 'rejected') return 'Rejected (Not Executed)';
+  if (action.status === 'approved') return 'Approved (Not Yet Executed)';
+  return `${action.status} (Not Executed)`;
 }
 
 function toDatetimeLocalInput(iso: string | null): string {
@@ -142,6 +163,11 @@ export const IncidentGovernancePanel: React.FC<IncidentGovernancePanelProps> = (
   const [govError, setGovError] = useState<string | null>(null);
   const [govSaving, setGovSaving] = useState(false);
   const [govMutationError, setGovMutationError] = useState<string | null>(null);
+
+  // SOC traceability & controls assessment state
+  const [socAssessment, setSocAssessment] = useState<SocAssessmentDto | null>(null);
+  const [socLoading, setSocLoading] = useState(false);
+  const [socError, setSocError] = useState<string | null>(null);
 
   // Editable governance metadata form (excludes soc_tier and closure verification)
   const [category, setCategory] = useState<IncidentCategory>('operational');
@@ -236,10 +262,35 @@ export const IncidentGovernancePanel: React.FC<IncidentGovernancePanelProps> = (
     }
   }, [clientOptions, hydrateGovernanceForm, incidentId, isLiveMode, orgSlug]);
 
+  const loadSocAssessment = useCallback(async () => {
+    if (!isLiveMode) return;
+    setSocLoading(true);
+    setSocError(null);
+    try {
+      const res = await getIncidentSocAssessment(orgSlug, incidentId, clientOptions);
+      if (
+        res &&
+        Array.isArray(res.soc_responsibility_matrix) &&
+        Array.isArray(res.policy_evaluations) &&
+        Array.isArray(res.controlled_actions)
+      ) {
+        setSocAssessment(res);
+      } else {
+        setSocAssessment(null);
+      }
+    } catch (err) {
+      setSocAssessment(null);
+      setSocError(formatApiError(err, 'Unable to load SOC assessment from backend.'));
+    } finally {
+      setSocLoading(false);
+    }
+  }, [clientOptions, incidentId, isLiveMode, orgSlug]);
+
   useEffect(() => {
     void loadLinks();
     void loadGovernance();
-  }, [loadGovernance, loadLinks]);
+    void loadSocAssessment();
+  }, [loadGovernance, loadLinks, loadSocAssessment]);
 
   const handleAttach = async () => {
     if (!selectedAssetId) return;
@@ -894,6 +945,206 @@ export const IncidentGovernancePanel: React.FC<IncidentGovernancePanelProps> = (
           </div>
         ) : null}
       </div>
+
+      {/* Stage 5C — SOC Traceability, 3-State Policy Controls & Sanitized Evidence Summary */}
+      {isLiveMode && (socLoading || socError || socAssessment) && (
+        <div
+          aria-label="SOC Traceability & Controls"
+          className="space-y-4 border-b border-[var(--border-subtle)] pb-5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-extrabold">
+              {t(
+                'ردیابی SOC، ارزیابی سیاست‌های سه‌وضعیتی و شواهد پالایش‌شده',
+                'SOC Traceability, 3-State Policy Controls & Sanitized Evidence'
+              )}
+            </h3>
+            {socAssessment && (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <StatusBadge
+                  label={`Actor SOC: ${socAssessment.actor_context.soc_tier.toUpperCase()}`}
+                  tone="info"
+                  mono
+                />
+                <StatusBadge
+                  label={`Executed: ${socAssessment.executed_action_count}`}
+                  tone={socAssessment.executed_action_count > 0 ? 'warning' : 'success'}
+                  mono
+                />
+              </div>
+            )}
+          </div>
+
+          {socLoading ? (
+            <p className="text-[11px] text-[var(--text-muted)] font-mono">
+              Loading SOC traceability assessment...
+            </p>
+          ) : socError ? (
+            <div
+              role="alert"
+              className="p-3 rounded-xl border border-rose-500/30 bg-rose-500/10 text-[11px] text-rose-800 dark:text-rose-200 flex items-center gap-2"
+            >
+              <ShieldAlert className="w-4 h-4 shrink-0" />
+              <span>{socError}</span>
+            </div>
+          ) : socAssessment ? (
+            <div className="space-y-4">
+              {/* L1/L2/L3 Responsibility Matrix */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                {socAssessment.soc_responsibility_matrix.map((row) => (
+                  <div
+                    key={row.tier}
+                    className={`p-3 rounded-xl border text-[11px] space-y-1 ${
+                      socAssessment.incident.soc_tier === row.tier
+                        ? 'border-violet-500/50 bg-violet-500/10'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]'
+                    }`}
+                  >
+                    <div className="font-bold flex items-center justify-between gap-1">
+                      <span>{row.label}</span>
+                      {socAssessment.incident.soc_tier === row.tier && (
+                        <StatusBadge label="Current" tone="purple" mono />
+                      )}
+                    </div>
+                    <p className="text-[var(--text-secondary)]">{row.operational_responsibility}</p>
+                    <p className="text-[10px] text-violet-800 dark:text-violet-200 font-medium">
+                      {row.never_grants}
+                    </p>
+                  </div>
+                ))}
+              </div>
+
+              {/* 3-State Policy Evaluations & Policy Exceptions */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <h4 className="text-xs font-bold">
+                    {t('ارزیابی سیاست‌ها (MET / NOT_MET / INSUFFICIENT_DATA)', 'Policy Evaluations (3-State)')}
+                  </h4>
+                  {socAssessment.policy_evaluations.length === 0 ? (
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      No scoped policy evaluations recorded for this incident service/environment.
+                    </p>
+                  ) : (
+                    <ul className="space-y-1.5">
+                      {socAssessment.policy_evaluations.map((ev) => (
+                        <li
+                          key={ev.id}
+                          className="p-2.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[11px] flex items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-bold">{ev.policy_name}</span>
+                            <span className="ms-2 font-mono text-[10px] text-[var(--text-muted)]">
+                              {ev.policy_domain}
+                              {ev.is_mandatory ? ' · mandatory' : ''}
+                            </span>
+                          </div>
+                          <StatusBadge label={ev.three_state} tone={threeStateTone(ev.three_state)} mono />
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
+                <div className="space-y-2">
+                  <h4 className="text-xs font-bold">
+                    {t('استثناهای سیاست', 'Policy Exceptions (Org-Scoped)')}
+                  </h4>
+                  {socAssessment.policy_exceptions.length === 0 ? (
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      No policy exceptions recorded for this organization.
+                    </p>
+                  ) : (
+                    <ul className="space-y-1.5">
+                      {socAssessment.policy_exceptions.map((exc) => (
+                        <li
+                          key={exc.id}
+                          className="p-2.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[11px] space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span className="font-bold">{exc.policy_name}</span>
+                            <div className="flex items-center gap-1">
+                              {exc.is_expired && (
+                                <StatusBadge label="Expired" tone="warning" mono />
+                              )}
+                              {exc.mandatory_override_blocked && (
+                                <StatusBadge label="Mandatory Non-Waivable" tone="critical" mono />
+                              )}
+                              <StatusBadge label={exc.status} tone="info" mono />
+                            </div>
+                          </div>
+                          <p className="text-[10px] text-[var(--text-muted)]">
+                            Controls: {exc.compensating_controls}
+                          </p>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+
+              {/* Controlled Actions (Tier 1-5 explicit non-executed status) */}
+              <div className="space-y-2">
+                <h4 className="text-xs font-bold">
+                  {t('اقدامات کنترل‌شده (تفکیک توصیه از اجرا)', 'Controlled Actions (Tier 1–5)')}
+                </h4>
+                {socAssessment.controlled_actions.length === 0 ? (
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    No controlled remediation actions recorded for this incident.
+                  </p>
+                ) : (
+                  <ul className="space-y-1.5">
+                    {socAssessment.controlled_actions.map((action) => (
+                      <li
+                        key={action.id}
+                        className="p-2.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[11px] flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-bold">{action.action_name}</span>
+                          <span className="ms-2 font-mono text-[10px] text-[var(--text-muted)]">
+                            {action.action_code} · Tier {action.action_tier} ({action.action_tier_label})
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <StatusBadge
+                            label={`Tier ${action.action_tier}`}
+                            tone={action.action_tier === 5 ? 'critical' : action.action_tier >= 3 ? 'warning' : 'info'}
+                            mono
+                          />
+                          <StatusBadge
+                            label={controlledActionStatusLabel(action)}
+                            tone={action.action_tier === 5 ? 'critical' : action.is_executed ? 'warning' : 'info'}
+                            mono
+                          />
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              {/* Sanitized Collaboration & Evidence Summary (no raw payloads) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">
+                <div className="p-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-center justify-between">
+                  <span className="font-bold">Technical Cases</span>
+                  <StatusBadge
+                    label={`${socAssessment.collaboration_evidence.technical_case_count}`}
+                    tone="info"
+                    mono
+                  />
+                </div>
+                <div className="p-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-center justify-between">
+                  <span className="font-bold">Sanitized Evidence Shares</span>
+                  <StatusBadge
+                    label={`${socAssessment.collaboration_evidence.evidence_share_count}`}
+                    tone="success"
+                    mono
+                  />
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      )}
 
       {/* Linked Assets (Live API backed) */}
       <div className="space-y-3">

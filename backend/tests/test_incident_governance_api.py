@@ -183,6 +183,57 @@ class IncidentGovernanceContractTests(unittest.TestCase):
         self.assertNotIn("timezone.timedelta", attr_pairs)
         self.assertIn("sync_permission_catalog", self_src)
 
+    def test_stage5c_soc_routes_and_security_contracts(self) -> None:
+        urls_src = URLS_PATH.read_text(encoding="utf-8")
+        gov_src = GOV_API_PATH.read_text(encoding="utf-8")
+        gov_tree = _parse(GOV_API_PATH)
+        rem_src = (APPS_DIR / "remediation" / "api.py").read_text(encoding="utf-8")
+        stage2_tree = _parse(BACKEND_DIR / "tests" / "test_stage2_api_contracts.py")
+
+        # 1. Stage 5C routes mounted in incidents/urls.py
+        for expected in (
+            "incidents/<uuid:incident_id>/soc-assessment/",
+            "incidents/<uuid:incident_id>/evaluate-action-authorization/",
+            "IncidentSocAssessmentView",
+            "IncidentEvaluateActionAuthorizationView",
+        ):
+            self.assertIn(expected, urls_src)
+
+        # 2. Zero unused AuthorizationAuditLog import in governance_api.py (Ruff F401)
+        used_names = {
+            node.id
+            for node in ast.walk(gov_tree)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+        }
+        self.assertIn("AuthorizationAuditLog", used_names)
+
+        # 3. Zero UP038 tuple isinstance calls in test_stage2_api_contracts.py
+        tuple_isinstance = [
+            node.lineno
+            for node in ast.walk(stage2_tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "isinstance"
+            and len(node.args) == 2
+            and isinstance(node.args[1], ast.Tuple)
+        ]
+        self.assertEqual(tuple_isinstance, [])
+
+        # 4. PolicyException must never be filtered by nonexistent incident FK
+        self.assertNotIn("PolicyException.objects.select_related(\"policy\").filter(organization=org, incident=", gov_src)
+        self.assertNotIn("incident=incident)\n        # PolicyException", gov_src)
+        self.assertNotIn('"shared_payload"', gov_src)
+        self.assertIn('"executed": False', gov_src)
+        self.assertIn("_FORBIDDEN_AUTHORITY_KEYS", gov_src)
+        self.assertIn("_FAIL_CLOSED_EVAL_STATUSES", gov_src)
+
+        # 5. Remediation API enforces object-level incident.view, Tier 5 approve guard, fail-closed regulatory
+        self.assertIn("def _require_incident_view_scope(", rem_src)
+        self.assertIn("action_tier_prohibited", rem_src)
+        self.assertIn("_FAIL_CLOSED_EVAL_STATUSES", rem_src)
+        self.assertGreaterEqual(rem_src.count("_require_incident_view_scope("), 3)
+
+
 
 # ---------------------------------------------------------------------------
 # Full Django / DRF / PostgreSQL 16 Integration Tests (executed in CI)
@@ -554,3 +605,225 @@ if _HAS_DJANGO_PYTEST:
                 organization=fx["org_a"],
                 action="incident.soc_escalate_denied",
             ).exists()
+
+        def test_soc_assessment_blocks_cross_tenant_and_omits_raw_payload(self):
+            fx = _seed_incident_fixture()
+            base = f"/api/v1/organizations/{fx['org_a'].slug}/incidents/{fx['incident'].id}/soc-assessment/"
+
+            outsider = APIClient()
+            outsider.force_authenticate(user=fx["outsider_b"])
+            assert outsider.get(base).status_code == 404
+
+            admin = APIClient()
+            admin.force_authenticate(user=fx["admin_a"])
+            resp = admin.get(base)
+            assert resp.status_code == 200
+            assert resp.data["invariants"]["soc_tier_grants_action_tier"] is False
+            assert resp.data["invariants"]["tier_5_always_prohibited"] is True
+            assert resp.data["invariants"]["mandatory_regulatory_bypassable"] is False
+            assert resp.data["invariants"]["simulated_is_executed"] is False
+            for share in resp.data["collaboration_evidence"]["evidence_shares"]:
+                assert "shared_payload" not in share
+
+        def test_evaluate_action_authorization_blocks_tier5_even_on_emergency_and_rejects_forged_keys(self):
+            from apps.remediation.models import RemediationActionDefinition
+
+            fx = _seed_incident_fixture()
+            tier5_action = RemediationActionDefinition.objects.create(
+                organization=fx["org_a"],
+                code="wipe_audit_logs",
+                name="Prohibited Wipe",
+                action_tier=5,
+                is_enabled=False,
+            )
+            url = (
+                f"/api/v1/organizations/{fx['org_a'].slug}"
+                f"/incidents/{fx['incident'].id}/evaluate-action-authorization/"
+            )
+            client = APIClient()
+            client.force_authenticate(user=fx["admin_a"])
+
+            forged = client.post(
+                url,
+                {
+                    "action_definition_id": str(tier5_action.id),
+                    "soc_tier": "l3",
+                    "action_tier": 2,
+                },
+                format="json",
+            )
+            assert forged.status_code == 400
+
+            resp = client.post(
+                url,
+                {
+                    "action_definition_id": str(tier5_action.id),
+                    "is_emergency": True,
+                },
+                format="json",
+            )
+            assert resp.status_code == 200
+            assert resp.data["decision_allowed"] is False
+            assert resp.data["reason_code"] == "action_tier_prohibited"
+            assert resp.data["emergency_override_blocked"] is True
+            assert resp.data["executed"] is False
+
+        def test_evaluate_action_authorization_l3_without_tier4_permission_and_mandatory_insufficient_data(self):
+            from apps.policies.models import (
+                OperationalPolicy,
+                PolicyCategory,
+                PolicyDomain,
+                PolicyEnforcementMode,
+                PolicyEvaluation,
+                PolicyRevision,
+            )
+            from apps.remediation.models import RemediationActionDefinition
+
+            fx = _seed_incident_fixture()
+            l3_user = _make_verified_user("soc-l3@alpha.example")
+            l3_mem = OrganizationMembership.objects.create(
+                organization=fx["org_a"],
+                user=l3_user,
+                status=OrganizationMembership.Status.ACTIVE,
+                is_owner=False,
+                joined_at=timezone.now(),
+            )
+            _assign_custom_role(
+                fx["org_a"],
+                l3_mem,
+                fx["admin_a"],
+                slug="soc-l3-lead",
+                name="SOC L3 Lead",
+                permission_codes=("incident.view",),
+            )
+            tier4_action = RemediationActionDefinition.objects.create(
+                organization=fx["org_a"],
+                code="isolate_prod_host",
+                name="Isolate Prod Host",
+                action_tier=4,
+                is_enabled=True,
+            )
+            reg_policy = OperationalPolicy.objects.create(
+                organization=fx["org_a"],
+                service=fx["incident"].service,
+                environment=fx["incident"].environment,
+                name="GDPR Retention Guard",
+                category=PolicyCategory.INCIDENT_RESPONSE,
+                domain=PolicyDomain.REGULATORY,
+                is_mandatory=True,
+                source_verified=True,
+                enforcement_mode=PolicyEnforcementMode.ENFORCE_BLOCK,
+                created_by=fx["admin_a"],
+            )
+            reg_rev = PolicyRevision.objects.create(
+                organization=fx["org_a"],
+                policy=reg_policy,
+                version=1,
+                name=reg_policy.name,
+                category=reg_policy.category,
+                status=reg_policy.status,
+                severity=reg_policy.severity,
+                created_by=fx["admin_a"],
+            )
+            insuff_eval = PolicyEvaluation.objects.create(
+                organization=fx["org_a"],
+                policy=reg_policy,
+                policy_revision=reg_rev,
+                service=fx["incident"].service,
+                environment=fx["incident"].environment,
+                evaluation_status=PolicyEvaluation.EvaluationStatus.INSUFFICIENT_DATA,
+                condition_result=None,
+            )
+
+            url = (
+                f"/api/v1/organizations/{fx['org_a'].slug}"
+                f"/incidents/{fx['incident'].id}/evaluate-action-authorization/"
+            )
+            client = APIClient()
+            client.force_authenticate(user=l3_user)
+
+            # L3 alone without action.tier.l3_execute MUST be blocked
+            no_perm = client.post(
+                url,
+                {"action_definition_id": str(tier4_action.id)},
+                format="json",
+            )
+            assert no_perm.status_code == 200
+            assert no_perm.data["decision_allowed"] is False
+            assert no_perm.data["actor_soc_tier"] == "l3"
+            assert no_perm.data["reason_code"] == "missing_tier4_permission"
+            assert no_perm.data["executed"] is False
+
+            # Mandatory regulatory INSUFFICIENT_DATA MUST fail closed even on emergency
+            fail_closed = client.post(
+                url,
+                {
+                    "action_definition_id": str(tier4_action.id),
+                    "policy_evaluation_id": str(insuff_eval.id),
+                    "is_emergency": True,
+                },
+                format="json",
+            )
+            assert fail_closed.status_code == 200
+            assert fail_closed.data["decision_allowed"] is False
+            assert fail_closed.data["policy_state"] == "INSUFFICIENT_DATA"
+            assert fail_closed.data["violates_mandatory_regulatory"] is True
+            assert fail_closed.data["emergency_override_blocked"] is True
+            assert fail_closed.data["executed"] is False
+
+        def test_evaluate_action_authorization_rejects_expired_exception(self):
+            from apps.policies.models import (
+                OperationalPolicy,
+                PolicyCategory,
+                PolicyDomain,
+                PolicyException,
+            )
+            from apps.remediation.models import RemediationActionDefinition
+
+            fx = _seed_incident_fixture()
+            tier3_action = RemediationActionDefinition.objects.create(
+                organization=fx["org_a"],
+                code="throttle_api_key",
+                name="Throttle API Key",
+                action_tier=3,
+                is_enabled=True,
+            )
+            sec_policy = OperationalPolicy.objects.create(
+                organization=fx["org_a"],
+                service=fx["incident"].service,
+                name="Rate Limit Policy",
+                category=PolicyCategory.INCIDENT_RESPONSE,
+                domain=PolicyDomain.SECURITY,
+                is_mandatory=False,
+                created_by=fx["admin_a"],
+            )
+            expired_exc = PolicyException.objects.create(
+                organization=fx["org_a"],
+                policy=sec_policy,
+                reason="Legacy waiver",
+                compensating_controls="Manual SOC watch",
+                status=PolicyException.Status.APPROVED,
+                requested_by=fx["responder_a"],
+                approved_by=fx["admin_a"],
+                approved_at=timezone.now() - timedelta(days=2),
+                expires_at=timezone.now() - timedelta(hours=1),
+            )
+            url = (
+                f"/api/v1/organizations/{fx['org_a'].slug}"
+                f"/incidents/{fx['incident'].id}/evaluate-action-authorization/"
+            )
+            client = APIClient()
+            client.force_authenticate(user=fx["admin_a"])
+            resp = client.post(
+                url,
+                {
+                    "action_definition_id": str(tier3_action.id),
+                    "exception_id": str(expired_exc.id),
+                },
+                format="json",
+            )
+            assert resp.status_code == 200
+            assert resp.data["exception_check"]["status"] == "rejected_expired"
+            assert resp.data["exception_check"]["valid"] is False
+            assert resp.data["executed"] is False
+

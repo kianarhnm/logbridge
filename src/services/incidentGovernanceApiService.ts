@@ -170,3 +170,170 @@ export async function verifyIncidentClosure(
     { method: 'POST', body: JSON.stringify({ rationale }) }
   );
 }
+
+export type ThreeStatePolicyOutcome = 'MET' | 'NOT_MET' | 'INSUFFICIENT_DATA';
+
+export interface SocResponsibilityEntry {
+  tier: IncidentSocTier;
+  label: string;
+  operational_responsibility: string;
+  never_grants: string;
+}
+
+export interface SocPolicyEvaluationDto {
+  id: string;
+  policy_id: string;
+  policy_name: string;
+  policy_domain: string;
+  is_mandatory: boolean;
+  source_verified: boolean;
+  enforcement_mode: string;
+  evaluation_status: string;
+  three_state: ThreeStatePolicyOutcome;
+  evaluated_at: string;
+}
+
+export interface SocPolicyExceptionDto {
+  id: string;
+  policy_id: string;
+  policy_name: string;
+  policy_domain: string;
+  policy_is_mandatory: boolean;
+  status: string;
+  expires_at: string;
+  is_expired: boolean;
+  mandatory_override_blocked: boolean;
+  compensating_controls: string;
+}
+
+export interface SocControlledActionDto {
+  id: string;
+  action_definition_id: string;
+  action_code: string;
+  action_name: string;
+  action_tier: number;
+  action_tier_label: string;
+  actor_soc_tier_snapshot: string;
+  status: string;
+  is_dry_run: boolean;
+  is_executed: boolean;
+  is_simulated: boolean;
+  authorization_reason_code: string;
+  requested_by_email: string;
+  approved_by_email: string | null;
+}
+
+export interface SocAssessmentDto {
+  incident: IncidentGovernanceDto;
+  soc_responsibility_matrix: SocResponsibilityEntry[];
+  actor_context: {
+    soc_tier: IncidentSocTier;
+    effective_action_permissions: string[];
+  };
+  linked_assets: Array<{
+    id: string;
+    asset_id: string;
+    asset_name: string;
+    asset_type: string;
+    canonical_module: string;
+    impact_role: string;
+  }>;
+  canonical_modules: string[];
+  policy_evaluations: SocPolicyEvaluationDto[];
+  policy_exceptions: SocPolicyExceptionDto[];
+  controlled_actions: SocControlledActionDto[];
+  collaboration_evidence: {
+    technical_case_count: number;
+    technical_cases: Array<{
+      id: string;
+      title: string;
+      status: string;
+      nda_required: boolean;
+      sanitization_approved_at: string | null;
+      sanitized_artifact_sha256: string;
+    }>;
+    evidence_share_count: number;
+    evidence_shares: Array<{
+      id: string;
+      version: number;
+      is_active: boolean;
+      content_digest: string;
+      approved_at: string;
+    }>;
+  };
+  escalation_count: number;
+  executed_action_count: number;
+  closure_verification: {
+    required_sod: boolean;
+    verified: boolean;
+    verified_by_email: string | null;
+    verified_at: string | null;
+    rationale: string;
+  };
+  invariants: {
+    soc_tier_grants_action_tier: boolean;
+    tier_5_always_prohibited: boolean;
+    mandatory_regulatory_bypassable: boolean;
+    simulated_is_executed: boolean;
+  };
+}
+
+export interface ActionAuthorizationEvaluationPayload {
+  action_definition_id: string;
+  target_asset_id?: string | null;
+  policy_evaluation_id?: string | null;
+  exception_id?: string | null;
+  is_emergency?: boolean;
+  dry_run?: boolean;
+}
+
+export interface ActionAuthorizationResultDto {
+  decision_allowed: boolean;
+  reason_code: string;
+  message: string;
+  action_definition_id: string;
+  action_code: string;
+  action_tier: number;
+  action_tier_label: string;
+  target_asset_id: string | null;
+  actor_soc_tier: IncidentSocTier;
+  requires_human_approval: boolean;
+  requires_l3_tier: boolean;
+  requires_sod: boolean;
+  violates_mandatory_regulatory: boolean;
+  emergency_requested: boolean;
+  emergency_override_blocked: boolean;
+  policy_state: ThreeStatePolicyOutcome | null;
+  exception_check: {
+    id?: string;
+    status: string;
+    valid: boolean;
+  } | null;
+  dry_run: boolean;
+  is_simulated: boolean;
+  executed: boolean;
+}
+
+export async function getIncidentSocAssessment(
+  orgSlug: string,
+  incidentId: string,
+  options: BackendApiClientOptions
+): Promise<SocAssessmentDto> {
+  return enterpriseRequestJson<SocAssessmentDto>(
+    `${orgApiPrefix(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/soc-assessment/`,
+    options
+  );
+}
+
+export async function evaluateIncidentActionAuthorization(
+  orgSlug: string,
+  incidentId: string,
+  payload: ActionAuthorizationEvaluationPayload,
+  options: BackendApiClientOptions
+): Promise<ActionAuthorizationResultDto> {
+  return enterpriseRequestJson<ActionAuthorizationResultDto>(
+    `${orgApiPrefix(orgSlug)}/incidents/${encodeURIComponent(incidentId)}/evaluate-action-authorization/`,
+    options,
+    { method: 'POST', body: JSON.stringify(payload) }
+  );
+}

@@ -31,7 +31,7 @@ from apps.incidents.models import Incident
 from apps.organizations.models import Organization, OrganizationMembership
 from apps.organizations.tenancy import resolve_organization_for_user
 from apps.policies.models import PolicyDomain, PolicyEnforcementMode, PolicyEvaluation
-from apps.rbac.engine import get_effective_permissions, require_permission
+from apps.rbac.engine import get_effective_permissions, has_permission, require_permission
 from apps.rbac.governance import ActionAuthorizationTier, SOCTier
 from apps.rbac.models import AuthorizationAuditLog, MembershipRole
 from apps.rbac.services import record_authorization_audit
@@ -84,6 +84,46 @@ def _resolve_actor_soc_tier(membership: OrganizationMembership) -> str:
     if any("l1" in slug for slug in role_slugs):
         return SOCTier.L1.value
     return SOCTier.UNASSIGNED.value
+
+
+_FAIL_CLOSED_EVAL_STATUSES: frozenset[str] = frozenset(
+    {
+        PolicyEvaluation.EvaluationStatus.MATCHED,
+        PolicyEvaluation.EvaluationStatus.INSUFFICIENT_DATA,
+        PolicyEvaluation.EvaluationStatus.UNSUPPORTED,
+        PolicyEvaluation.EvaluationStatus.EVALUATION_ERROR,
+    }
+)
+
+
+def _require_incident_view_scope(
+    *,
+    request: Request,
+    organization: Organization,
+    incident: Incident,
+    action_label: str,
+) -> None:
+    if not has_permission(
+        request.user,
+        "incident.view",
+        organization,
+        resource=incident.service,
+        environment=incident.environment,
+    ):
+        record_authorization_audit(
+            organization=organization,
+            actor=request.user,
+            action=action_label,
+            target_type="incident",
+            target_id=incident.id,
+            outcome=AuthorizationAuditLog.Outcome.DENIED,
+            correlation_id=_corr_id(request),
+            metadata={"reason_code": "incident_scope_denied"},
+        )
+        raise PermissionDenied(
+            "Missing scoped 'incident.view' permission for this incident's service/environment.",
+            code="permission_denied",
+        )
 
 
 # --- Serializers ---
@@ -242,9 +282,19 @@ class RemediationExecutionListCreateView(APIView):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
-        incident = Incident.objects.filter(organization=org, pk=data["incident_id"]).first()
+        incident = (
+            Incident.objects.select_related("service", "environment")
+            .filter(organization=org, pk=data["incident_id"])
+            .first()
+        )
         if incident is None:
             raise ValidationError({"incident_id": ["Incident not found in this organization."]})
+        _require_incident_view_scope(
+            request=request,
+            organization=org,
+            incident=incident,
+            action_label="remediation.request.denied",
+        )
         action_def = _get_action_def(org, data["action_definition_id"])
 
         target_asset = None
@@ -356,6 +406,30 @@ class RemediationExecutionApproveView(APIView):
         org, _ = resolve_organization_for_user(user=request.user, slug=slug)
         require_permission(request.user, "action.tier.approve", org, require_operational=True)
         execution = _get_execution(org, execution_id)
+        _require_incident_view_scope(
+            request=request,
+            organization=org,
+            incident=execution.incident,
+            action_label="remediation.approve.denied",
+        )
+        if (
+            int(execution.action_tier_snapshot) == int(ActionAuthorizationTier.PROHIBITED)
+            or int(execution.action_definition.action_tier) == int(ActionAuthorizationTier.PROHIBITED)
+        ):
+            record_authorization_audit(
+                organization=org,
+                actor=request.user,
+                action="remediation.approve.denied",
+                target_type="remediation_execution",
+                target_id=execution.id,
+                outcome=AuthorizationAuditLog.Outcome.DENIED,
+                correlation_id=_corr_id(request),
+                metadata={"reason_code": "action_tier_prohibited"},
+            )
+            raise PermissionDenied(
+                "Blocked: Tier 5 actions are unconditionally prohibited for all roles.",
+                code="action_tier_prohibited",
+            )
         if execution.status != RemediationExecution.Status.PENDING_APPROVAL:
             raise ValidationError(
                 {"status": [f"Only pending_approval executions can be approved (current: '{execution.status}')."]}
@@ -413,6 +487,12 @@ class RemediationExecutionDryRunView(APIView):
         dry_run = serializer.validated_data["dry_run"]
 
         execution = _get_execution(org, execution_id)
+        _require_incident_view_scope(
+            request=request,
+            organization=org,
+            incident=execution.incident,
+            action_label="remediation.dry_run.denied",
+        )
         if not dry_run and not execution.action_definition.live_connector_enabled:
             raise ValidationError(
                 {
@@ -435,7 +515,7 @@ class RemediationExecutionDryRunView(APIView):
                 pol.domain == PolicyDomain.REGULATORY
                 and pol.is_mandatory
                 and pol.enforcement_mode == PolicyEnforcementMode.ENFORCE_BLOCK
-                and execution.policy_evaluation.evaluation_status == PolicyEvaluation.EvaluationStatus.MATCHED
+                and execution.policy_evaluation.evaluation_status in _FAIL_CLOSED_EVAL_STATUSES
             ):
                 violates_mandatory = True
 

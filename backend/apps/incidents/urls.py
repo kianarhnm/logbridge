@@ -4,7 +4,9 @@ from django.urls import path
 
 from apps.incidents.governance_api import (
     IncidentEscalationsView,
+    IncidentEvaluateActionAuthorizationView,
     IncidentGovernanceView,
+    IncidentSocAssessmentView,
     IncidentVerifyClosureView,
 )
 from apps.incidents.views import (
@@ -271,5 +273,15 @@ urlpatterns = [
         "incidents/<uuid:incident_id>/verify-closure/",
         IncidentVerifyClosureView.as_view(),
         name="org-incident-verify-closure",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/soc-assessment/",
+        IncidentSocAssessmentView.as_view(),
+        name="org-incident-soc-assessment",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/evaluate-action-authorization/",
+        IncidentEvaluateActionAuthorizationView.as_view(),
+        name="org-incident-evaluate-action-authorization",
     ),
 ]

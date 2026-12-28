@@ -253,6 +253,215 @@ describe('Stage 4 — IncidentGovernancePanel live API integration & SoD', () =>
     });
     expect(screen.queryByLabelText('Incident Category')).toBeNull();
   });
+
+  it('renders Stage 5C SOC traceability matrix, 3-state policy badges, exception warnings, non-executed Tier labels, and evidence counts', async () => {
+    const gov = makeGovernanceDto({ soc_tier: 'l2' });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.endsWith('/governance/')) {
+          return makeJsonResponse(gov);
+        }
+        if (url.endsWith('/soc-assessment/')) {
+          return makeJsonResponse({
+            incident: gov,
+            soc_responsibility_matrix: [
+              {
+                tier: 'l1',
+                label: 'SOC L1 — Triage & First Response',
+                operational_responsibility: 'Alert triage and handoff.',
+                never_grants: 'Never grants Action Tier 3/4 execution.',
+              },
+              {
+                tier: 'l2',
+                label: 'SOC L2 — Investigation',
+                operational_responsibility: 'Correlation and coordination.',
+                never_grants: 'Never grants Action Tier 4 execution.',
+              },
+              {
+                tier: 'l3',
+                label: 'SOC L3 — Incident Commander',
+                operational_responsibility: 'Advanced containment leadership.',
+                never_grants: "Never auto-grants Tier 4 ('action.tier.l3_execute' required).",
+              },
+            ],
+            actor_context: { soc_tier: 'l2', effective_action_permissions: ['action.tier.propose'] },
+            linked_assets: [],
+            canonical_modules: ['security'],
+            policy_evaluations: [
+              {
+                id: 'pe-1',
+                policy_id: 'pol-1',
+                policy_name: 'TLS Minimum',
+                policy_domain: 'security',
+                is_mandatory: false,
+                source_verified: true,
+                enforcement_mode: 'enforce_block',
+                evaluation_status: 'matched',
+                three_state: 'MET',
+                evaluated_at: '2026-12-28T00:00:00Z',
+              },
+              {
+                id: 'pe-2',
+                policy_id: 'pol-2',
+                policy_name: 'MFA Enforcement',
+                policy_domain: 'security',
+                is_mandatory: true,
+                source_verified: true,
+                enforcement_mode: 'enforce_block',
+                evaluation_status: 'not_matched',
+                three_state: 'NOT_MET',
+                evaluated_at: '2026-12-28T00:00:00Z',
+              },
+              {
+                id: 'pe-3',
+                policy_id: 'pol-3',
+                policy_name: 'GDPR Log Integrity',
+                policy_domain: 'regulatory',
+                is_mandatory: true,
+                source_verified: true,
+                enforcement_mode: 'enforce_block',
+                evaluation_status: 'insufficient_data',
+                three_state: 'INSUFFICIENT_DATA',
+                evaluated_at: '2026-12-28T00:00:00Z',
+              },
+            ],
+            policy_exceptions: [
+              {
+                id: 'exc-1',
+                policy_id: 'pol-1',
+                policy_name: 'TLS Minimum',
+                policy_domain: 'security',
+                policy_is_mandatory: false,
+                status: 'approved',
+                expires_at: '2026-01-01T00:00:00Z',
+                is_expired: true,
+                mandatory_override_blocked: false,
+                compensating_controls: 'Manual SOC monitoring',
+              },
+              {
+                id: 'exc-2',
+                policy_id: 'pol-3',
+                policy_name: 'GDPR Log Integrity',
+                policy_domain: 'regulatory',
+                policy_is_mandatory: true,
+                status: 'rejected',
+                expires_at: '2027-01-01T00:00:00Z',
+                is_expired: false,
+                mandatory_override_blocked: true,
+                compensating_controls: 'None allowed',
+              },
+            ],
+            controlled_actions: [
+              {
+                id: 'act-1',
+                action_definition_id: 'def-1',
+                action_code: 'suggest_ip_block',
+                action_name: 'Suggest IP Block',
+                action_tier: 1,
+                action_tier_label: 'Recommended Only',
+                actor_soc_tier_snapshot: 'l2',
+                status: 'proposed',
+                is_dry_run: true,
+                is_executed: false,
+                is_simulated: false,
+                authorization_reason_code: 'action_recommended_only',
+                requested_by_email: 'l2@acme.example',
+                approved_by_email: null,
+              },
+              {
+                id: 'act-2',
+                action_definition_id: 'def-2',
+                action_code: 'disable_audit',
+                action_name: 'Disable Audit Logs',
+                action_tier: 5,
+                action_tier_label: 'Prohibited',
+                actor_soc_tier_snapshot: 'l3',
+                status: 'blocked',
+                is_dry_run: true,
+                is_executed: false,
+                is_simulated: false,
+                authorization_reason_code: 'action_tier_prohibited',
+                requested_by_email: 'l3@acme.example',
+                approved_by_email: null,
+              },
+            ],
+            collaboration_evidence: {
+              technical_case_count: 2,
+              technical_cases: [],
+              evidence_share_count: 1,
+              evidence_shares: [],
+            },
+            escalation_count: 1,
+            executed_action_count: 0,
+            closure_verification: {
+              required_sod: true,
+              verified: false,
+              verified_by_email: null,
+              verified_at: null,
+              rationale: '',
+            },
+            invariants: {
+              soc_tier_grants_action_tier: false,
+              tier_5_always_prohibited: true,
+              mandatory_regulatory_bypassable: false,
+              simulated_is_executed: false,
+            },
+          });
+        }
+        return makeJsonResponse({ count: 0, next: null, previous: null, results: [] });
+      })
+    );
+
+    renderWithProviders(
+      '/org/acme-live/incidents/inc-gov-1',
+      '/org/:orgSlug/incidents/:incidentId',
+      <IncidentGovernancePanel orgSlug="acme-live" incidentId="inc-gov-1" isLiveMode={true} />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('MET')).toBeTruthy();
+    });
+    expect(screen.getByText('NOT_MET')).toBeTruthy();
+    expect(screen.getByText('INSUFFICIENT_DATA')).toBeTruthy();
+    expect(screen.getByText('Expired')).toBeTruthy();
+    expect(screen.getByText('Mandatory Non-Waivable')).toBeTruthy();
+    expect(screen.getByText('Recommended Only (Not Executed)')).toBeTruthy();
+    expect(screen.getByText('Prohibited (Blocked)')).toBeTruthy();
+    expect(screen.getByText('Executed: 0')).toBeTruthy();
+    expect(screen.getByText('Technical Cases')).toBeTruthy();
+    expect(screen.getByText('Sanitized Evidence Shares')).toBeTruthy();
+  });
+
+  it('surfaces 403 Forbidden explicitly when SOC assessment endpoint denies access', async () => {
+    const gov = makeGovernanceDto();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.endsWith('/governance/')) {
+          return makeJsonResponse(gov);
+        }
+        if (url.endsWith('/soc-assessment/')) {
+          return makeJsonResponse({ detail: 'Missing scoped incident.view permission.' }, 403);
+        }
+        return makeJsonResponse({ count: 0, next: null, previous: null, results: [] });
+      })
+    );
+
+    renderWithProviders(
+      '/org/acme-live/incidents/inc-gov-1',
+      '/org/:orgSlug/incidents/:incidentId',
+      <IncidentGovernancePanel orgSlug="acme-live" incidentId="inc-gov-1" isLiveMode={true} />
+    );
+
+    await waitFor(() => {
+      const alertBox = screen.getByRole('alert');
+      expect(alertBox.textContent).toMatch(/403 Forbidden/i);
+      expect(alertBox.textContent).toMatch(/Missing scoped incident\.view/i);
+    });
+  });
 });
 
 describe('Stage 4 — Unresolved tenant slug never falls back silently to hypershop', () => {

@@ -46,7 +46,7 @@ def _top_level_defs(module_path: pathlib.Path) -> set[str]:
     tree = _parse(module_path)
     names: set[str] = set()
     for node in tree.body:
-        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+        if isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
             names.add(node.name)
         elif isinstance(node, ast.Assign):
             for target in node.targets:
