@@ -13,7 +13,6 @@ Safety invariants:
 from __future__ import annotations
 
 import uuid
-from typing import Any
 
 from django.db import transaction
 from django.http import Http404

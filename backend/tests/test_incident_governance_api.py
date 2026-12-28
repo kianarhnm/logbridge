@@ -159,6 +159,30 @@ class IncidentGovernanceContractTests(unittest.TestCase):
         self.assertNotIn("25-file pytest", ci_yaml)
         self.assertNotIn("continue-on-error: true", ci_yaml)
 
+    def test_no_invalid_rbac_or_incident_symbols_in_backend(self) -> None:
+        collab_src = (APPS_DIR / "collaboration" / "services.py").read_text(encoding="utf-8")
+        self.assertIn("from apps.rbac.models import AuthorizationAuditLog", collab_src)
+
+        self_src = pathlib.Path(__file__).read_text(encoding="utf-8")
+        # Guard against nonexistent symbols (check outside this assertion string via AST imports/attrs)
+        tree = _parse(pathlib.Path(__file__))
+        imported_names = {
+            a.name
+            for n in ast.walk(tree)
+            if isinstance(n, ast.ImportFrom)
+            for a in n.names
+        }
+        attr_pairs = {
+            f"{n.value.id}.{n.attr}"
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+        }
+        self.assertNotIn("ensure_rbac_catalog", imported_names)
+        self.assertNotIn("RoleAssignment", imported_names)
+        self.assertNotIn("Incident.Severity", attr_pairs)
+        self.assertNotIn("timezone.timedelta", attr_pairs)
+        self.assertIn("sync_permission_catalog", self_src)
+
 
 # ---------------------------------------------------------------------------
 # Full Django / DRF / PostgreSQL 16 Integration Tests (executed in CI)
@@ -173,6 +197,8 @@ except ImportError:
 
 
 if _HAS_DJANGO_PYTEST:
+    from datetime import timedelta
+
     from django.contrib.auth import get_user_model
     from django.core.exceptions import ValidationError as DjangoValidationError
     from django.utils import timezone
@@ -180,66 +206,140 @@ if _HAS_DJANGO_PYTEST:
 
     from apps.incidents.models import Incident, IncidentEscalationHistory
     from apps.organizations.models import Organization, OrganizationMembership
-    from apps.rbac.catalog import ensure_rbac_catalog
-    from apps.rbac.models import AuthorizationAuditLog, Role, RoleAssignment
+    from apps.rbac.catalog import ScopeType
+    from apps.rbac.models import (
+        AuthorizationAuditLog,
+        MembershipRole,
+        Permission,
+        Role,
+        RolePermission,
+    )
+    from apps.rbac.services import (
+        ensure_default_organization_roles,
+        sync_permission_catalog,
+    )
     from apps.services.models import Environment, Service
+    from apps.telemetry.models import LogEvent
 
     User = get_user_model()
 
     def _make_verified_user(email: str, password: str = "StrongPass!2026"):
-        user = User.objects.create_user(email=email, password=password)
-        user.email_verified_at = timezone.now()
-        user.save(update_fields=["email_verified_at"])
-        return user
+        return User.objects.create_user(
+            email=email,
+            password=password,
+            account_status=User.AccountStatus.ACTIVE,
+            is_email_verified=True,
+            email_verified_at=timezone.now(),
+        )
 
-    def _grant_role(org, user, role_slug: str):
-        role = Role.objects.get(slug=role_slug)
-        return RoleAssignment.objects.create(
+    def _assign_custom_role(org, membership, actor, *, slug: str, name: str, permission_codes: tuple[str, ...]):
+        role = Role.objects.create(
             organization=org,
-            user=user,
+            scope_type=ScopeType.ORGANIZATION,
+            slug=slug,
+            name=name,
+            is_system=False,
+            is_assignable=True,
+            is_active=True,
+        )
+        for code in permission_codes:
+            perm = Permission.objects.get(code=code)
+            RolePermission.objects.create(role=role, permission=perm)
+        return MembershipRole.objects.create(
+            organization_membership=membership,
             role=role,
-            scope_type=RoleAssignment.ScopeType.ORGANIZATION,
+            assigned_by=actor,
+        )
+
+    def _assign_default_role(org, membership, actor, role_slug: str):
+        role = Role.objects.get(organization=org, scope_type=ScopeType.ORGANIZATION, slug=role_slug)
+        return MembershipRole.objects.create(
+            organization_membership=membership,
+            role=role,
+            assigned_by=actor,
         )
 
     def _seed_incident_fixture():
-        ensure_rbac_catalog()
-        org_a = Organization.objects.create(name="Org Alpha", slug="org-alpha")
-        org_b = Organization.objects.create(name="Org Beta", slug="org-beta")
-
-        svc_a = Service.objects.create(
-            organization=org_a,
-            name="Payments API",
-            slug="payments-api",
-        )
-        env_prod = Environment.objects.create(
-            organization=org_a,
-            name="Production",
-            slug="production",
-        )
+        sync_permission_catalog(reactivate_catalog_entries=True)
 
         admin_a = _make_verified_user("admin-a@alpha.example")
         responder_a = _make_verified_user("responder-a@alpha.example")
         verifier_a = _make_verified_user("verifier-a@alpha.example")
         outsider_b = _make_verified_user("admin-b@beta.example")
 
-        for u in (admin_a, responder_a, verifier_a):
-            OrganizationMembership.objects.create(
-                organization=org_a,
-                user=u,
-                status=OrganizationMembership.Status.ACTIVE,
-                joined_at=timezone.now(),
-            )
+        org_a = Organization.objects.create(
+            name="Org Alpha",
+            slug="org-alpha",
+            status=Organization.Status.ACTIVE,
+            created_by=admin_a,
+        )
+        org_b = Organization.objects.create(
+            name="Org Beta",
+            slug="org-beta",
+            status=Organization.Status.ACTIVE,
+            created_by=outsider_b,
+        )
+        ensure_default_organization_roles(org_a)
+        ensure_default_organization_roles(org_b)
+
+        svc_a = Service.objects.create(
+            organization=org_a,
+            name="Payments API",
+            slug="payments-api",
+            created_by=admin_a,
+        )
+        env_prod = Environment.objects.create(
+            service=svc_a,
+            name="Production",
+            slug="production",
+            environment_type=Environment.EnvironmentType.PRODUCTION,
+        )
+
+        admin_a_mem = OrganizationMembership.objects.create(
+            organization=org_a,
+            user=admin_a,
+            status=OrganizationMembership.Status.ACTIVE,
+            is_owner=True,
+            joined_at=timezone.now(),
+        )
+        responder_a_mem = OrganizationMembership.objects.create(
+            organization=org_a,
+            user=responder_a,
+            status=OrganizationMembership.Status.ACTIVE,
+            is_owner=False,
+            joined_at=timezone.now(),
+        )
+        verifier_a_mem = OrganizationMembership.objects.create(
+            organization=org_a,
+            user=verifier_a,
+            status=OrganizationMembership.Status.ACTIVE,
+            is_owner=False,
+            joined_at=timezone.now(),
+        )
         OrganizationMembership.objects.create(
             organization=org_b,
             user=outsider_b,
             status=OrganizationMembership.Status.ACTIVE,
+            is_owner=True,
             joined_at=timezone.now(),
         )
 
-        _grant_role(org_a, admin_a, "org_owner")
-        _grant_role(org_a, responder_a, "incident_responder")
-        _grant_role(org_a, verifier_a, "org_admin")
-        _grant_role(org_b, outsider_b, "org_owner")
+        _assign_custom_role(
+            org_a,
+            responder_a_mem,
+            admin_a,
+            slug="soc-responder",
+            name="SOC Responder",
+            permission_codes=("incident.view", "incident.update", "soc.escalate"),
+        )
+        _assign_custom_role(
+            org_a,
+            verifier_a_mem,
+            admin_a,
+            slug="closure-verifier",
+            name="Closure Verifier",
+            permission_codes=("incident.view", "incident.verify_closure"),
+        )
 
         incident = Incident.objects.create(
             organization=org_a,
@@ -247,10 +347,12 @@ if _HAS_DJANGO_PYTEST:
             environment=env_prod,
             title="Unauthorized access spike",
             priority=Incident.Priority.P1,
-            severity=Incident.Severity.CRITICAL,
+            severity=LogEvent.Severity.CRITICAL,
             status=Incident.Status.OPEN,
             incident_category=Incident.Category.SECURITY,
             soc_tier=Incident.SOCTier.L1,
+            created_by=admin_a,
+            created_by_membership=admin_a_mem,
         )
         return {
             "org_a": org_a,
@@ -303,7 +405,7 @@ if _HAS_DJANGO_PYTEST:
                 url,
                 {
                     "breach_assessment_status": "not_applicable",
-                    "statutory_deadline_at": (timezone.now() + timezone.timedelta(hours=72)).isoformat(),
+                    "statutory_deadline_at": (timezone.now() + timedelta(hours=72)).isoformat(),
                 },
                 format="json",
             )
@@ -434,13 +536,14 @@ if _HAS_DJANGO_PYTEST:
         def test_missing_permission_denied_with_audit_entry(self):
             fx = _seed_incident_fixture()
             viewer = _make_verified_user("viewer-a@alpha.example")
-            OrganizationMembership.objects.create(
+            viewer_mem = OrganizationMembership.objects.create(
                 organization=fx["org_a"],
                 user=viewer,
                 status=OrganizationMembership.Status.ACTIVE,
+                is_owner=False,
                 joined_at=timezone.now(),
             )
-            _grant_role(fx["org_a"], viewer, "viewer")
+            _assign_default_role(fx["org_a"], viewer_mem, fx["admin_a"], "viewer")
 
             client = APIClient()
             client.force_authenticate(user=viewer)

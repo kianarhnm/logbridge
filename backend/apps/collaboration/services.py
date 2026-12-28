@@ -50,6 +50,7 @@ from apps.incidents.models import Incident, IncidentTimelineEvent
 from apps.incidents.services import get_incident_evidence_and_health_context
 from apps.organizations.models import Organization, OrganizationMembership
 from apps.rbac.engine import has_permission, require_permission
+from apps.rbac.models import AuthorizationAuditLog
 from apps.rbac.resource_access import ResourceAccessPolicy
 from apps.rbac.services import (
     _raise_drf_validation,

@@ -12,7 +12,7 @@ Key invariants:
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 ACTIVATABLE_SOURCE_STATUSES: frozenset[str] = frozenset({"verified"})
 NON_ACTIVATABLE_SOURCE_STATUSES: frozenset[str] = frozenset(
@@ -72,9 +72,9 @@ def compute_conditional_gdpr_art33_deadline(
             "Personal-data breach is assessable, but awareness timestamp is not yet recorded.",
         )
     utc_aware = (
-        awareness_at.replace(tzinfo=timezone.utc)
+        awareness_at.replace(tzinfo=UTC)
         if awareness_at.tzinfo is None
-        else awareness_at.astimezone(timezone.utc)
+        else awareness_at.astimezone(UTC)
     )
     return (
         utc_aware + timedelta(hours=72),

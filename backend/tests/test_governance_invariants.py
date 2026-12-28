@@ -16,7 +16,7 @@ from __future__ import annotations
 import pathlib
 import sys
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 BACKEND_DIR = pathlib.Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
@@ -206,7 +206,7 @@ class PolicyGovernanceConflictResolutionTests(unittest.TestCase):
         self.assertEqual(trace.winning_policy_id, "pol-reg-mandatory-1")
 
     def test_expired_policy_and_unverified_regulatory_source_are_skipped(self) -> None:
-        now = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
         trace = resolve_policy_conflicts(
             [
                 PolicyCandidate(
@@ -342,13 +342,13 @@ class ComplianceAndGDPRGovernanceTests(unittest.TestCase):
             is_personal_data_breach=False,
             gdpr_scope_applies=True,
             risk_to_rights_and_freedoms=True,
-            awareness_at=datetime(2026, 12, 28, 8, 0, tzinfo=timezone.utc),
+            awareness_at=datetime(2026, 12, 28, 8, 0, tzinfo=UTC),
         )
         self.assertIsNone(deadline)
         self.assertIn("does not apply", rationale)
 
     def test_qualifying_gdpr_breach_computes_exact_72h_deadline(self) -> None:
-        aware = datetime(2026, 12, 28, 8, 0, tzinfo=timezone.utc)
+        aware = datetime(2026, 12, 28, 8, 0, tzinfo=UTC)
         deadline, _ = compute_conditional_gdpr_art33_deadline(
             is_personal_data_breach=True,
             gdpr_scope_applies=True,
@@ -362,7 +362,7 @@ class ComplianceAndGDPRGovernanceTests(unittest.TestCase):
             is_personal_data_breach=True,
             gdpr_scope_applies=True,
             risk_to_rights_and_freedoms=False,
-            awareness_at=datetime(2026, 12, 28, 8, 0, tzinfo=timezone.utc),
+            awareness_at=datetime(2026, 12, 28, 8, 0, tzinfo=UTC),
         )
         self.assertIsNone(deadline)
         self.assertIn("33(5)", rationale)

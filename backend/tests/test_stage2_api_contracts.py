@@ -91,7 +91,7 @@ class Stage2ContractTests(unittest.TestCase):
                                 f"{path.relative_to(BACKEND_DIR)}:{node.lineno}: "
                                 f"'{alias.name}' not found in '{node.module}'"
                             )
-        self.assertEqual(missing, [], f"Unresolved internal imports:\n" + "\n".join(missing))
+        self.assertEqual(missing, [], "Unresolved internal imports:\n" + "\n".join(missing))
 
     def test_no_legacy_service_criticality_tier2(self) -> None:
         pattern = re.compile(r"Criticality\.TIER_2\b(?!_CORE)")

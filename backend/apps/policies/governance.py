@@ -15,7 +15,7 @@ Implements the non-negotiable invariants:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
@@ -82,7 +82,7 @@ def is_within_validity_window(
     expires_at: datetime | None,
     at_time: datetime | None = None,
 ) -> bool:
-    now = at_time or datetime.now(tz=timezone.utc)
+    now = at_time or datetime.now(tz=UTC)
     if effective_from is not None and now < effective_from:
         return False
     if expires_at is not None and now >= expires_at:
@@ -96,7 +96,7 @@ def resolve_policy_conflicts(
     at_time: datetime | None = None,
 ) -> ConflictResolutionTrace:
     """Deterministically resolve competing policy evaluations with fail-closed semantics."""
-    now = at_time or datetime.now(tz=timezone.utc)
+    now = at_time or datetime.now(tz=UTC)
     skipped_expired: list[str] = []
     skipped_unverified_reg: list[str] = []
     applied_exceptions: list[str] = []
