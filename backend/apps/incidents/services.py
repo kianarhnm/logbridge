@@ -5091,16 +5091,21 @@ def attach_incident_evidence(
                 environment=src_env,
                 resource_access_policy=resource_access_policy,
             ):
+                exc = PermissionDenied(
+                    "You do not have permission to attach evidence from this source scope.",
+                    code="source_scope_denied",
+                )
                 _record_denied_if_active_member(
                     organization=locked_org,
                     actor=actor,
                     action="incident.evidence_attach_denied",
                     target_type="incident",
                     target_id=incident.id,
+                    exc=exc,
                     correlation_id=correlation_id,
-                    metadata={"source_type": source_type, "reason": "source_scope_denied"},
+                    extra_metadata={"source_type": source_type, "reason": "source_scope_denied"},
                 )
-                raise PermissionDenied("You do not have permission to attach evidence from this source scope.")
+                raise exc
 
             existing = (
                 IncidentEvidenceItem.objects.select_related(
@@ -5604,19 +5609,25 @@ def _assert_action_item_write_permission(
                 require_operational=True,
                 resource_access_policy=resource_access_policy,
             )
+    exc = PermissionDenied(
+        "You do not have permission to manage action items for this incident scope.",
+        code="action_item_permission_denied",
+    )
     _record_denied_if_active_member(
         actor=actor,
         organization=organization,
         action=denied_action,
-        permission_code="incident.update",
-        resource=service,
-        environment=environment,
+        target_type="service",
+        target_id=service.id,
+        exc=exc,
         correlation_id=correlation_id,
+        extra_metadata={
+            "permission_code": "incident.update",
+            "service_id": str(service.id),
+            "environment_id": str(environment.id) if environment else None,
+        },
     )
-    raise PermissionDenied(
-        "You do not have permission to manage action items for this incident scope.",
-        code="action_item_permission_denied",
-    )
+    raise exc
 
 
 def _assert_action_item_verify_permission(
@@ -5647,19 +5658,25 @@ def _assert_action_item_verify_permission(
                 require_operational=True,
                 resource_access_policy=resource_access_policy,
             )
+    exc = PermissionDenied(
+        "You do not have permission to verify action items for this incident scope.",
+        code="action_item_verify_permission_denied",
+    )
     _record_denied_if_active_member(
         actor=actor,
         organization=organization,
         action="incident.action_item.verify",
-        permission_code="incident.resolve",
-        resource=service,
-        environment=environment,
+        target_type="service",
+        target_id=service.id,
+        exc=exc,
         correlation_id=correlation_id,
+        extra_metadata={
+            "permission_code": "incident.resolve",
+            "service_id": str(service.id),
+            "environment_id": str(environment.id) if environment else None,
+        },
     )
-    raise PermissionDenied(
-        "You do not have permission to verify action items for this incident scope.",
-        code="action_item_verify_permission_denied",
-    )
+    raise exc
 
 
 def _validate_and_resolve_action_item_evidence(
@@ -6338,12 +6355,17 @@ def create_action_item(
             organization=locked_org,
             actor=actor,
             action="incident.action_item.create",
-            decision=AuthorizationAuditLog.Decision.ALLOWED,
-            permission_code="incident.update",
-            resource=locked_svc,
-            environment=locked_env,
+            target_type="incident_action_item",
+            target_id=item.id,
+            outcome=AuthorizationAuditLog.Outcome.SUCCESS,
             correlation_id=correlation_id,
-            metadata={"incident_id": str(incident.id), "action_item_id": str(item.id)},
+            metadata={
+                "permission_code": "incident.update",
+                "service_id": str(locked_svc.id),
+                "environment_id": str(locked_env.id) if locked_env else None,
+                "incident_id": str(incident.id),
+                "action_item_id": str(item.id),
+            },
         )
 
         refreshed = _action_item_base_queryset(locked_org).get(pk=item.pk)
@@ -6472,12 +6494,18 @@ def update_action_item(
                 organization=locked_org,
                 actor=actor,
                 action="incident.action_item.update",
-                decision=AuthorizationAuditLog.Decision.ALLOWED,
-                permission_code="incident.update",
-                resource=locked_svc,
-                environment=locked_env,
+                target_type="incident_action_item",
+                target_id=item.id,
+                outcome=AuthorizationAuditLog.Outcome.SUCCESS,
                 correlation_id=correlation_id,
-                metadata={"incident_id": str(incident.id), "action_item_id": str(item.id), "fields": sorted(changes.keys())},
+                metadata={
+                    "permission_code": "incident.update",
+                    "service_id": str(locked_svc.id),
+                    "environment_id": str(locked_env.id) if locked_env else None,
+                    "incident_id": str(incident.id),
+                    "action_item_id": str(item.id),
+                    "fields": sorted(changes.keys()),
+                },
             )
 
         refreshed = _action_item_base_queryset(locked_org).get(pk=item.pk)
@@ -6560,12 +6588,14 @@ def assign_action_item(
                 organization=locked_org,
                 actor=actor,
                 action="incident.action_item.assign",
-                decision=AuthorizationAuditLog.Decision.ALLOWED,
-                permission_code="incident.update",
-                resource=locked_svc,
-                environment=locked_env,
+                target_type="incident_action_item",
+                target_id=item.id,
+                outcome=AuthorizationAuditLog.Outcome.SUCCESS,
                 correlation_id=correlation_id,
                 metadata={
+                    "permission_code": "incident.update",
+                    "service_id": str(locked_svc.id),
+                    "environment_id": str(locked_env.id) if locked_env else None,
                     "incident_id": str(incident.id),
                     "action_item_id": str(item.id),
                     "old_assignee_email": old_email,
@@ -6676,12 +6706,14 @@ def transition_action_item_status(
             organization=locked_org,
             actor=actor,
             action="incident.action_item.status",
-            decision=AuthorizationAuditLog.Decision.ALLOWED,
-            permission_code="incident.update",
-            resource=locked_svc,
-            environment=locked_env,
+            target_type="incident_action_item",
+            target_id=item.id,
+            outcome=AuthorizationAuditLog.Outcome.SUCCESS,
             correlation_id=correlation_id,
             metadata={
+                "permission_code": "incident.update",
+                "service_id": str(locked_svc.id),
+                "environment_id": str(locked_env.id) if locked_env else None,
                 "incident_id": str(incident.id),
                 "action_item_id": str(item.id),
                 "old_status": old_status,
@@ -6786,12 +6818,14 @@ def complete_action_item(
             organization=locked_org,
             actor=actor,
             action="incident.action_item.complete",
-            decision=AuthorizationAuditLog.Decision.ALLOWED,
-            permission_code="incident.update",
-            resource=locked_svc,
-            environment=locked_env,
+            target_type="incident_action_item",
+            target_id=item.id,
+            outcome=AuthorizationAuditLog.Outcome.SUCCESS,
             correlation_id=correlation_id,
             metadata={
+                "permission_code": "incident.update",
+                "service_id": str(locked_svc.id),
+                "environment_id": str(locked_env.id) if locked_env else None,
                 "incident_id": str(incident.id),
                 "action_item_id": str(item.id),
                 "verification_status": item.verification_status,
@@ -6832,6 +6866,7 @@ def verify_action_item(
             code="verification_failure_reason_required",
         )
 
+    denied_audit_payload: dict[str, Any] | None = None
     with transaction.atomic():
         locked_org, locked_svc, locked_env, incident, item, actor_membership = (
             _lock_action_item_for_mutation(
@@ -6850,27 +6885,88 @@ def verify_action_item(
                 code="action_item_not_completed",
             )
         if item.completed_by_id is not None and item.completed_by_id == actor.id:
-            record_authorization_audit(
-                organization=locked_org,
-                actor=actor,
-                action="incident.action_item.verify",
-                decision=AuthorizationAuditLog.Decision.DENIED,
-                permission_code="incident.resolve",
-                resource=locked_svc,
-                environment=locked_env,
-                correlation_id=correlation_id,
-                metadata={
+            denied_audit_payload = {
+                "organization": locked_org,
+                "actor": actor,
+                "action": "incident.action_item.verify",
+                "target_type": "incident_action_item",
+                "target_id": item.id,
+                "outcome": AuthorizationAuditLog.Outcome.DENIED,
+                "correlation_id": correlation_id,
+                "metadata": {
+                    "permission_code": "incident.resolve",
+                    "service_id": str(locked_svc.id),
+                    "environment_id": str(locked_env.id) if locked_env else None,
                     "incident_id": str(incident.id),
                     "action_item_id": str(item.id),
                     "reason": "self_verification_forbidden",
                 },
+            }
+        else:
+            if item.verification_status == cleaned_decision and item.verification_notes == cleaned_notes:
+                refreshed = _action_item_base_queryset(locked_org).get(pk=item.pk)
+                return _serialize_action_items(
+                    items=[refreshed],
+                    organization=locked_org,
+                    actor=actor,
+                    resource_access_policy=resource_access_policy,
+                )[0]
+
+            now = timezone.now()
+            old_verif = item.verification_status
+            item.verification_status = cleaned_decision
+            item.verified_at = now
+            item.verified_by = actor
+            item.verification_notes = cleaned_notes
+            item.save()
+
+            event_type = (
+                IncidentTimelineEvent.EventType.ACTION_ITEM_VERIFIED
+                if cleaned_decision == "verified"
+                else IncidentTimelineEvent.EventType.ACTION_ITEM_VERIFICATION_FAILED
             )
-            raise PermissionDenied(
-                "Independent verification required: the user who completed this action item cannot verify it themselves.",
-                code="self_verification_forbidden",
+            summary = (
+                f"Action item verified: {item.title}"
+                if cleaned_decision == "verified"
+                else f"Action item verification failed: {item.title}"
+            )[:500]
+            IncidentTimelineEvent.objects.create(
+                organization=locked_org,
+                incident=incident,
+                actor=actor,
+                actor_membership=actor_membership,
+                event_type=event_type,
+                summary=summary,
+                metadata=_sanitize_audit_metadata(
+                    {
+                        "action_item_id": str(item.id),
+                        "old_verification_status": old_verif,
+                        "new_verification_status": cleaned_decision,
+                        "verification_notes": cleaned_notes[:300],
+                        "completed_by_id": str(item.completed_by_id) if item.completed_by_id else None,
+                        "verified_by_id": str(actor.id),
+                    }
+                ),
+                occurred_at=now,
+            )
+            record_authorization_audit(
+                organization=locked_org,
+                actor=actor,
+                action="incident.action_item.verify",
+                target_type="incident_action_item",
+                target_id=item.id,
+                outcome=AuthorizationAuditLog.Outcome.SUCCESS,
+                correlation_id=correlation_id,
+                metadata={
+                    "permission_code": "incident.resolve",
+                    "service_id": str(locked_svc.id),
+                    "environment_id": str(locked_env.id) if locked_env else None,
+                    "incident_id": str(incident.id),
+                    "action_item_id": str(item.id),
+                    "decision": cleaned_decision,
+                },
             )
 
-        if item.verification_status == cleaned_decision and item.verification_notes == cleaned_notes:
             refreshed = _action_item_base_queryset(locked_org).get(pk=item.pk)
             return _serialize_action_items(
                 items=[refreshed],
@@ -6879,66 +6975,13 @@ def verify_action_item(
                 resource_access_policy=resource_access_policy,
             )[0]
 
-        now = timezone.now()
-        old_verif = item.verification_status
-        item.verification_status = cleaned_decision
-        item.verified_at = now
-        item.verified_by = actor
-        item.verification_notes = cleaned_notes
-        item.save()
-
-        event_type = (
-            IncidentTimelineEvent.EventType.ACTION_ITEM_VERIFIED
-            if cleaned_decision == "verified"
-            else IncidentTimelineEvent.EventType.ACTION_ITEM_VERIFICATION_FAILED
+    if denied_audit_payload is not None:
+        record_authorization_audit(**denied_audit_payload)
+        raise PermissionDenied(
+            "Independent verification required: the user who completed this action item cannot verify it themselves.",
+            code="self_verification_forbidden",
         )
-        summary = (
-            f"Action item verified: {item.title}"
-            if cleaned_decision == "verified"
-            else f"Action item verification failed: {item.title}"
-        )[:500]
-        IncidentTimelineEvent.objects.create(
-            organization=locked_org,
-            incident=incident,
-            actor=actor,
-            actor_membership=actor_membership,
-            event_type=event_type,
-            summary=summary,
-            metadata=_sanitize_audit_metadata(
-                {
-                    "action_item_id": str(item.id),
-                    "old_verification_status": old_verif,
-                    "new_verification_status": cleaned_decision,
-                    "verification_notes": cleaned_notes[:300],
-                    "completed_by_id": str(item.completed_by_id) if item.completed_by_id else None,
-                    "verified_by_id": str(actor.id),
-                }
-            ),
-            occurred_at=now,
-        )
-        record_authorization_audit(
-            organization=locked_org,
-            actor=actor,
-            action="incident.action_item.verify",
-            decision=AuthorizationAuditLog.Decision.ALLOWED,
-            permission_code="incident.resolve",
-            resource=locked_svc,
-            environment=locked_env,
-            correlation_id=correlation_id,
-            metadata={
-                "incident_id": str(incident.id),
-                "action_item_id": str(item.id),
-                "decision": cleaned_decision,
-            },
-        )
-
-        refreshed = _action_item_base_queryset(locked_org).get(pk=item.pk)
-        return _serialize_action_items(
-            items=[refreshed],
-            organization=locked_org,
-            actor=actor,
-            resource_access_policy=resource_access_policy,
-        )[0]
+    raise AssertionError("Unreachable state in verify_action_item")
 
 
 def reopen_action_item(
@@ -7012,12 +7055,14 @@ def reopen_action_item(
             organization=locked_org,
             actor=actor,
             action="incident.action_item.reopen",
-            decision=AuthorizationAuditLog.Decision.ALLOWED,
-            permission_code="incident.update",
-            resource=locked_svc,
-            environment=locked_env,
+            target_type="incident_action_item",
+            target_id=item.id,
+            outcome=AuthorizationAuditLog.Outcome.SUCCESS,
             correlation_id=correlation_id,
             metadata={
+                "permission_code": "incident.update",
+                "service_id": str(locked_svc.id),
+                "environment_id": str(locked_env.id) if locked_env else None,
                 "incident_id": str(incident.id),
                 "action_item_id": str(item.id),
                 "reason": cleaned_reason[:200],

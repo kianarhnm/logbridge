@@ -130,16 +130,25 @@ def _require_policy_access(
             )
         )
         if not allowed:
+            exc = PermissionDenied(
+                f"You do not have permission to {mode} operational policies in this organization.",
+                code=f"denied_policy_{mode}",
+            )
             _record_denied_if_active_member(
                 organization=organization,
                 actor=actor,
-                permission_code="organization.settings.manage",
-                resource_type="operational_policy",
-                reason=f"denied_policy_{mode}",
+                action=f"policy.{mode}.denied",
+                target_type="operational_policy",
+                target_id=service.id if service is not None else organization.id,
+                exc=exc,
+                extra_metadata={
+                    "permission_code": "organization.settings.manage",
+                    "reason": f"denied_policy_{mode}",
+                    "service_id": str(service.id) if service is not None else None,
+                    "environment_id": str(environment.id) if environment is not None else None,
+                },
             )
-            raise PermissionDenied(
-                f"You do not have permission to {mode} operational policies in this organization."
-            )
+            raise exc
     return _resolve_membership(organization, actor)
 
 
@@ -287,7 +296,50 @@ def list_policies(
         qs = qs.exclude(status=OperationalPolicy.Status.ARCHIVED)
     if service_id is not None:
         qs = qs.filter(service_id=service_id)
-    return list(qs.order_by("-updated_at", "-created_at")[:200])
+    candidates = list(qs.order_by("-updated_at", "-created_at")[:200])
+    return _filter_authorized_policy_objects(
+        actor=actor,
+        organization=organization,
+        items=candidates,
+        service_attr="service",
+        environment_attr="environment",
+        resource_access_policy=resource_access_policy,
+    )
+
+
+def _filter_authorized_policy_objects(
+    *,
+    actor: User,
+    organization: Organization,
+    items: list[Any],
+    service_attr: str,
+    environment_attr: str,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> list[Any]:
+    """Filter policies/evaluations/executions so callers never enumerate restricted scopes."""
+    if has_permission(
+        actor,
+        "organization.settings.manage",
+        organization,
+        require_operational=False,
+        resource_access_policy=resource_access_policy,
+    ):
+        return items
+    allowed: list[Any] = []
+    for item in items:
+        svc = getattr(item, service_attr, None)
+        env = getattr(item, environment_attr, None)
+        if has_permission(
+            actor,
+            "alert_rules.view",
+            organization,
+            resource=svc,
+            environment=env,
+            require_operational=False,
+            resource_access_policy=resource_access_policy,
+        ):
+            allowed.append(item)
+    return allowed
 
 
 def get_policy(
@@ -827,7 +879,15 @@ def list_policy_evaluations(
         if evaluation_status not in PolicyEvaluation.EvaluationStatus.values:
             raise ValidationError({"evaluation_status": [f"Invalid evaluation_status '{evaluation_status}'."]})
         qs = qs.filter(evaluation_status=evaluation_status)
-    return list(qs.order_by("-evaluated_at")[:200])
+    candidates = list(qs.order_by("-evaluated_at")[:200])
+    return _filter_authorized_policy_objects(
+        actor=actor,
+        organization=organization,
+        items=candidates,
+        service_attr="service",
+        environment_attr="environment",
+        resource_access_policy=resource_access_policy,
+    )
 
 
 def list_policy_executions(
@@ -845,7 +905,15 @@ def list_policy_executions(
         resource_access_policy=resource_access_policy,
     )
     qs = PolicyExecution.objects.select_related(
-        "policy", "policy_revision", "evaluation", "decided_by", "executed_by"
+        "policy",
+        "policy__service",
+        "policy__environment",
+        "policy_revision",
+        "evaluation",
+        "evaluation__service",
+        "evaluation__environment",
+        "decided_by",
+        "executed_by",
     ).filter(organization=organization)
     if policy_id is not None:
         qs = qs.filter(policy_id=policy_id)
@@ -853,7 +921,40 @@ def list_policy_executions(
         if status_filter not in PolicyExecution.Status.values:
             raise ValidationError({"status": [f"Invalid execution status '{status_filter}'."]})
         qs = qs.filter(status=status_filter)
-    return list(qs.order_by("-created_at")[:200])
+    candidates = list(qs.order_by("-created_at")[:200])
+    return [
+        c
+        for c in candidates
+        if _can_view_execution_scope(actor, organization, c, resource_access_policy)
+    ]
+
+
+def _can_view_execution_scope(
+    actor: User,
+    organization: Organization,
+    execution: PolicyExecution,
+    resource_access_policy: ResourceAccessPolicy | None = None,
+) -> bool:
+    if has_permission(
+        actor,
+        "organization.settings.manage",
+        organization,
+        require_operational=False,
+        resource_access_policy=resource_access_policy,
+    ):
+        return True
+    eval_obj = execution.evaluation if execution.evaluation_id else None
+    return has_permission(
+        actor,
+        "alert_rules.view",
+        organization,
+        resource=(eval_obj.service if eval_obj and eval_obj.service_id else execution.policy.service),
+        environment=(
+            eval_obj.environment if eval_obj and eval_obj.environment_id else execution.policy.environment
+        ),
+        require_operational=False,
+        resource_access_policy=resource_access_policy,
+    )
 
 
 def _execute_controlled_action(
@@ -1083,6 +1184,14 @@ def decide_policy_execution(
             raise ValidationError(
                 {"status": [f"Cannot decide execution in '{execution.status}' status."]}
             )
+        if cleaned_decision == "approve":
+            creator_id = execution.policy.created_by_id
+            trigger_id = execution.evaluation.triggered_by_id if execution.evaluation_id else None
+            if actor.id in {uid for uid in (creator_id, trigger_id) if uid is not None}:
+                raise PermissionDenied(
+                    "Separation of duties required: the policy creator or evaluation triggerer cannot approve this execution.",
+                    code="policy_execution_sod_violation",
+                )
 
         now = timezone.now()
         execution.decided_by = actor

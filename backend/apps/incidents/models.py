@@ -119,6 +119,33 @@ class Incident(UUIDTimestampedModel):
         P3 = "P3", "P3 - Medium"
         P4 = "P4", "P4 - Low"
 
+    class Category(models.TextChoices):
+        OPERATIONAL = "operational", "Operational"
+        SECURITY = "security", "Security"
+        PRIVACY = "privacy", "Privacy"
+        POLICY_VIOLATION = "policy_violation", "Policy Violation"
+        COMPLIANCE = "compliance", "Compliance"
+        HYBRID = "hybrid", "Hybrid"
+
+    class SOCTier(models.TextChoices):
+        UNASSIGNED = "unassigned", "Unassigned"
+        L1 = "l1", "SOC L1"
+        L2 = "l2", "SOC L2"
+        L3 = "l3", "SOC L3"
+
+    class ImpactLevel(models.TextChoices):
+        NONE = "none", "None"
+        LOW = "low", "Low"
+        MEDIUM = "medium", "Medium"
+        HIGH = "high", "High"
+        CRITICAL = "critical", "Critical"
+
+    class BreachAssessmentStatus(models.TextChoices):
+        NOT_APPLICABLE = "not_applicable", "Not Applicable"
+        PENDING_ASSESSMENT = "pending_assessment", "Pending Assessment"
+        NOTIFIABLE = "notifiable", "Notifiable"
+        NON_NOTIFIABLE = "non_notifiable", "Non-Notifiable"
+
     ACTIVE_STATUSES: tuple[str, ...] = (
         Status.OPEN,
         Status.ACKNOWLEDGED,
@@ -285,6 +312,56 @@ class Incident(UUIDTimestampedModel):
         blank=True,
         related_name="closed_incidents",
     )
+
+    # --- P1 SOC & Enterprise Incident Governance (all additive & backward-compatible) ---
+    incident_category = models.CharField(
+        max_length=32,
+        choices=Category.choices,
+        default=Category.OPERATIONAL,
+        db_index=True,
+    )
+    secondary_categories = models.JSONField(default=list, blank=True)
+    soc_tier = models.CharField(
+        max_length=16,
+        choices=SOCTier.choices,
+        default=SOCTier.UNASSIGNED,
+        db_index=True,
+    )
+    assigned_team_name = models.CharField(max_length=120, blank=True, default="")
+    # CIA & business impact (optional so pure operational incidents are not forced)
+    confidentiality_impact = models.CharField(max_length=16, choices=ImpactLevel.choices, blank=True, default="")
+    integrity_impact = models.CharField(max_length=16, choices=ImpactLevel.choices, blank=True, default="")
+    availability_impact = models.CharField(max_length=16, choices=ImpactLevel.choices, blank=True, default="")
+    business_impact_summary = models.TextField(blank=True, default="")
+    affected_stakeholders = models.CharField(max_length=500, blank=True, default="")
+    financial_impact_band = models.CharField(max_length=64, blank=True, default="")
+    regulatory_scope_flags = models.JSONField(default=list, blank=True)
+    # Threat & risk assessment (optional)
+    threat_category = models.CharField(max_length=120, blank=True, default="")
+    attack_vector = models.CharField(max_length=120, blank=True, default="")
+    ioc_summary = models.TextField(blank=True, default="")
+    likelihood_score = models.PositiveSmallIntegerField(null=True, blank=True)
+    risk_score = models.PositiveSmallIntegerField(null=True, blank=True)
+    # Independent closure verification for critical / security / privacy / compliance incidents
+    closure_verified_at = models.DateTimeField(null=True, blank=True)
+    closure_verified_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="closure_verified_incidents",
+    )
+    closure_verification_rationale = models.TextField(blank=True, default="")
+    # Conditional regulatory breach notification workflow (GDPR Art. 33 clock is NEVER universal)
+    breach_assessment_status = models.CharField(
+        max_length=24,
+        choices=BreachAssessmentStatus.choices,
+        default=BreachAssessmentStatus.NOT_APPLICABLE,
+        db_index=True,
+    )
+    applicable_regulatory_regime = models.CharField(max_length=64, blank=True, default="")
+    breach_awareness_at = models.DateTimeField(null=True, blank=True)
+    statutory_deadline_at = models.DateTimeField(null=True, blank=True)
 
     objects = IncidentQuerySet.as_manager()
 
@@ -2288,4 +2365,95 @@ class IncidentRecurrenceLink(UUIDTimestampedModel):
 
     def __str__(self) -> str:
         return f"recurrence({self.related_incident_id} -> {self.incident_id} [{self.classification}])"
+
+
+class IncidentEscalationHistory(UUIDTimestampedModel):
+    """Immutable append-only SOC tier escalation record for an Incident."""
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="incident_escalation_history",
+    )
+    incident = models.ForeignKey(
+        Incident,
+        on_delete=models.PROTECT,
+        related_name="escalation_history",
+    )
+    from_soc_tier = models.CharField(max_length=16, choices=Incident.SOCTier.choices)
+    to_soc_tier = models.CharField(max_length=16, choices=Incident.SOCTier.choices)
+    reason = models.TextField()
+    escalated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="incident_escalations_performed",
+    )
+    escalated_at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    class Meta:
+        db_table = "incidents_escalation_history"
+        ordering = ["-escalated_at"]
+        indexes = [
+            models.Index(fields=["organization", "incident", "-escalated_at"], name="idx_inc_esc_org_inc_ts"),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        if not self._state.adding:
+            raise ValidationError("Escalation history records are append-only.")
+        self.reason = (self.reason or "").strip()
+        if len(self.reason) < 3:
+            raise ValidationError({"reason": "Escalation reason must be at least 3 characters."})
+        if self.incident_id is not None and self.incident.organization_id != self.organization_id:
+            raise ValidationError({"incident": "Incident must belong to the same organization."})
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
+        raise ValidationError("Escalation history records cannot be hard-deleted.")
+
+
+class IncidentAssetLink(UUIDTimestampedModel):
+    """Associates an Incident with an affected org-scoped Asset."""
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="incident_asset_links",
+    )
+    incident = models.ForeignKey(
+        Incident,
+        on_delete=models.PROTECT,
+        related_name="asset_links",
+    )
+    asset = models.ForeignKey(
+        "services.Asset",
+        on_delete=models.PROTECT,
+        related_name="incident_links",
+    )
+    impact_role = models.CharField(max_length=32, default="affected")
+    notes = models.CharField(max_length=300, blank=True, default="")
+
+    class Meta:
+        db_table = "incidents_asset_link"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["organization", "incident", "asset"],
+                name="uq_inc_asset_unique",
+            ),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        if self.incident_id is not None and self.incident.organization_id != self.organization_id:
+            raise ValidationError({"incident": "Incident must belong to the same organization."})
+        if self.asset_id is not None and self.asset.organization_id != self.organization_id:
+            raise ValidationError({"asset": "Asset must belong to the same organization."})
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
 

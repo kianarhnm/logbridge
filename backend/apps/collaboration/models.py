@@ -350,6 +350,13 @@ class CollaborationRequest(UUIDTimestampedModel):
         on_delete=models.PROTECT,
         related_name="collaboration_requests",
     )
+    technical_case = models.ForeignKey(
+        "collaboration.TechnicalCase",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="collaboration_requests",
+    )
     requested_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.PROTECT,
@@ -1346,4 +1353,146 @@ class CollaborationProposal(UUIDTimestampedModel):
 
     def __str__(self) -> str:
         return f"CollabProposal({self.collaboration_request_id} <- {self.expert_id} [{self.status}])"
+
+
+class TechnicalCase(UUIDTimestampedModel):
+    """Org-owned sanitized technical framing bridging Incident and CollaborationRequest.
+
+    Workflow: Incident -> TechnicalCase -> Data Sanitization -> Expert Matching
+              -> CollaborationRequest -> Resolution (fed back to Incident timeline).
+
+    Does NOT duplicate Incident operational/security status and does NOT mutate
+    immutable EvidenceShare snapshots.
+    """
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        SANITIZING = "sanitizing", "Sanitizing"
+        SANITIZATION_APPROVED = "sanitization_approved", "Sanitization Approved"
+        READY_FOR_MATCHING = "ready_for_matching", "Ready for Matching"
+        ACTIVE_COLLABORATION = "active_collaboration", "Active Collaboration"
+        RESOLVED = "resolved", "Resolved"
+        CLOSED = "closed", "Closed"
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="technical_cases",
+    )
+    incident = models.ForeignKey(
+        "incidents.Incident",
+        on_delete=models.PROTECT,
+        related_name="technical_cases",
+    )
+    title = models.CharField(max_length=200)
+    diagnostic_summary = models.TextField(blank=True, default="")
+    technical_scope = models.TextField(blank=True, default="")
+    required_skills = models.ManyToManyField(
+        Skill,
+        related_name="technical_cases",
+        blank=True,
+    )
+    status = models.CharField(
+        max_length=32,
+        choices=Status.choices,
+        default=Status.DRAFT,
+        db_index=True,
+    )
+    # Sanitization provenance metadata (never stores raw secrets)
+    approved_evidence_share = models.ForeignKey(
+        EvidenceShare,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="technical_cases",
+    )
+    sanitization_method_version = models.CharField(max_length=64, blank=True, default="v1")
+    original_artifact_sha256 = models.CharField(max_length=64, blank=True, default="")
+    sanitized_artifact_sha256 = models.CharField(max_length=64, blank=True, default="")
+    sanitization_approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="approved_sanitized_technical_cases",
+    )
+    sanitization_approved_at = models.DateTimeField(null=True, blank=True)
+    nda_required = models.BooleanField(default=True)
+    resolution_summary = models.TextField(blank=True, default="")
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="created_technical_cases",
+    )
+
+    class Meta:
+        db_table = "collaboration_technical_case"
+        ordering = ["-created_at"]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(
+                    status__in=[
+                        "draft",
+                        "sanitizing",
+                        "sanitization_approved",
+                        "ready_for_matching",
+                        "active_collaboration",
+                        "resolved",
+                        "closed",
+                    ]
+                ),
+                name="chk_tech_case_valid_status",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["organization", "status", "-created_at"], name="idx_tech_case_org_st_ts"),
+            models.Index(fields=["organization", "incident"], name="idx_tech_case_org_inc"),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        self.title = (self.title or "").strip()
+        if not self.title:
+            raise ValidationError({"title": "Technical case title cannot be blank."})
+        if self.incident_id is not None and self.incident.organization_id != self.organization_id:
+            raise ValidationError({"incident": "Incident must belong to the same organization."})
+        if (
+            self.approved_evidence_share_id is not None
+            and self.approved_evidence_share.organization_id != self.organization_id
+        ):
+            raise ValidationError(
+                {"approved_evidence_share": "EvidenceShare must belong to the same organization."}
+            )
+        if self.sanitization_approved_by_id is not None and self.sanitization_approved_by_id == self.created_by_id:
+            raise ValidationError(
+                {
+                    "sanitization_approved_by": (
+                        "Independent sanitization review required: creator cannot approve sanitization."
+                    )
+                }
+            )
+        for text_field, val in (
+            ("title", self.title),
+            ("diagnostic_summary", self.diagnostic_summary),
+            ("technical_scope", self.technical_scope),
+            ("resolution_summary", self.resolution_summary),
+        ):
+            hits = [
+                h
+                for h in find_unsafe_patterns(val or "")
+                if h in {"private_key_block", "connection_uri", "bearer_token", "known_api_token", "secret_assignment"}
+            ]
+            if hits:
+                raise ValidationError(
+                    {text_field: f"Sensitive credential/secret pattern detected ({', '.join(hits)})."}
+                )
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return f"TechnicalCase({self.title} [{self.status}])"
+
 

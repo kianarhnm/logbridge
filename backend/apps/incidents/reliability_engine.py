@@ -876,16 +876,25 @@ def record_recurrence_decision(
             environment=related.environment,
             resource_access_policy=resource_access_policy,
         ):
+            exc = PermissionDenied(
+                "You do not have access to the related incident.",
+                code="related_incident_access_denied",
+            )
             _record_denied_if_active_member(
                 actor=actor,
                 organization=locked_org,
                 action="incident.recurrence.decide",
-                permission_code="incident.view",
-                resource=related.service,
-                environment=related.environment,
+                target_type="incident",
+                target_id=related.id,
+                exc=exc,
                 correlation_id=correlation_id,
+                extra_metadata={
+                    "permission_code": "incident.view",
+                    "service_id": str(related.service_id),
+                    "environment_id": str(related.environment_id) if related.environment_id else None,
+                },
             )
-            raise PermissionDenied("You do not have access to the related incident.")
+            raise exc
 
         signals = _load_structured_signals(
             organization=locked_org,
@@ -948,12 +957,14 @@ def record_recurrence_decision(
             organization=locked_org,
             actor=actor,
             action="incident.recurrence.decide",
-            decision=AuthorizationAuditLog.Decision.ALLOWED,
-            permission_code="incident.update",
-            resource=focal.service,
-            environment=focal.environment,
+            target_type="incident_recurrence_link",
+            target_id=link.id,
+            outcome=AuthorizationAuditLog.Outcome.SUCCESS,
             correlation_id=correlation_id,
             metadata={
+                "permission_code": "incident.update",
+                "service_id": str(focal.service_id),
+                "environment_id": str(focal.environment_id) if focal.environment_id else None,
                 "incident_id": str(focal.id),
                 "related_incident_id": str(related.id),
                 "classification": cleaned_class,

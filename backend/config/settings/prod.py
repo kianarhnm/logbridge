@@ -126,3 +126,10 @@ EMAIL_PORT = get_int_env("EMAIL_PORT", 587)
 EMAIL_HOST_USER = os.environ.get("EMAIL_HOST_USER", "")
 EMAIL_HOST_PASSWORD = os.environ.get("EMAIL_HOST_PASSWORD", "")
 EMAIL_USE_TLS = get_bool_env("EMAIL_USE_TLS", default=True)
+
+# Restrict OpenAPI schema, Swagger UI, and ReDoc in production (base.py keeps AllowAny for dev).
+SPECTACULAR_SETTINGS = {
+    **SPECTACULAR_SETTINGS,  # noqa: F405
+    "SERVE_PERMISSIONS": ["rest_framework.permissions.IsAdminUser"],
+}
+

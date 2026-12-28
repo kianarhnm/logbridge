@@ -111,6 +111,22 @@ def _validate_safe_json_obj(value: Any, *, field_name: str) -> dict[str, Any]:
     return value
 
 
+class PolicyDomain(models.TextChoices):
+    """Four governance domains for OperationalPolicy."""
+
+    OPERATIONAL = "operational", "Operational"
+    SECURITY = "security", "Security"
+    REGULATORY = "regulatory", "Regulatory"
+    EMERGENCY = "emergency", "Emergency"
+
+
+class PolicyEnforcementMode(models.TextChoices):
+    ADVISORY = "advisory", "Advisory"
+    REQUIRE_APPROVAL = "require_approval", "Require Approval"
+    ENFORCE_BLOCK = "enforce_block", "Enforce Block"
+    AUTO_REMEDIATE = "auto_remediate", "Auto Remediate"
+
+
 class OperationalPolicy(UUIDTimestampedModel):
     """Organization-scoped operational policy with versioned conditions and controlled actions."""
 
@@ -161,6 +177,28 @@ class OperationalPolicy(UUIDTimestampedModel):
     evaluation_config = models.JSONField(default=dict, blank=True)
     response_config = models.JSONField(default=dict, blank=True)
     current_version = models.PositiveIntegerField(default=1)
+
+    # --- P1 Policy Governance Extensions (additive, backward-compatible) ---
+    domain = models.CharField(
+        max_length=24,
+        choices=PolicyDomain.choices,
+        default=PolicyDomain.OPERATIONAL,
+        db_index=True,
+    )
+    is_mandatory = models.BooleanField(default=False, db_index=True)
+    enforcement_mode = models.CharField(
+        max_length=24,
+        choices=PolicyEnforcementMode.choices,
+        default=PolicyEnforcementMode.REQUIRE_APPROVAL,
+    )
+    source_reference = models.CharField(max_length=255, blank=True, default="")
+    source_verified = models.BooleanField(
+        default=False,
+        help_text="Unverified regulatory sources MUST NOT activate as mandatory legal rules.",
+    )
+    effective_from = models.DateTimeField(null=True, blank=True, db_index=True)
+    expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    default_action_tier = models.PositiveSmallIntegerField(default=1)
 
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -806,3 +844,88 @@ class PolicyExecution(UUIDTimestampedModel):
 
     def __str__(self) -> str:
         return f"policy_exec({self.action_type} [{self.status}])"
+
+
+class PolicyException(UUIDTimestampedModel):
+    """Time-bounded waiver for non-mandatory policies with compensating controls and SoD.
+
+    INVARIANT: Mandatory regulatory/legal policies (domain='regulatory' and is_mandatory=True)
+    can NEVER receive an active bypass exception.
+    """
+
+    class Status(models.TextChoices):
+        REQUESTED = "requested", "Requested"
+        APPROVED = "approved", "Approved"
+        REJECTED = "rejected", "Rejected"
+        EXPIRED = "expired", "Expired"
+        REVOKED = "revoked", "Revoked"
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="policy_exceptions",
+    )
+    policy = models.ForeignKey(
+        OperationalPolicy,
+        on_delete=models.PROTECT,
+        related_name="exceptions",
+    )
+    reason = models.TextField()
+    compensating_controls = models.TextField()
+    status = models.CharField(
+        max_length=24,
+        choices=Status.choices,
+        default=Status.REQUESTED,
+        db_index=True,
+    )
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="requested_policy_exceptions",
+    )
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="approved_policy_exceptions",
+    )
+    approved_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField(db_index=True)
+
+    class Meta:
+        db_table = "policies_exception"
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["organization", "status", "expires_at"], name="idx_pol_exc_org_st_exp"),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        if self.policy_id is not None:
+            if self.policy.organization_id != self.organization_id:
+                raise ValidationError({"policy": "Exception policy must belong to the same organization."})
+            if self.policy.domain == PolicyDomain.REGULATORY and self.policy.is_mandatory:
+                raise ValidationError(
+                    {
+                        "policy": (
+                            "Mandatory legal/regulatory policies cannot be bypassed by policy exceptions."
+                        )
+                    }
+                )
+        if not (self.reason or "").strip():
+            raise ValidationError({"reason": "Exception reason is required."})
+        if not (self.compensating_controls or "").strip():
+            raise ValidationError({"compensating_controls": "Compensating controls are required."})
+        if self.approved_by_id is not None and self.approved_by_id == self.requested_by_id:
+            raise ValidationError(
+                {"approved_by": "Separation of duties required: requester cannot approve their own exception."}
+            )
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
+        raise ValidationError("Policy exceptions cannot be hard-deleted.")
+

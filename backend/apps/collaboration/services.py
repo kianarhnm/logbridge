@@ -1539,6 +1539,7 @@ def _require_active_expert_grant(
             action="collaboration.access_denied",
             target_type="collaboration_request",
             target_id=collab.id,
+            outcome=AuthorizationAuditLog.Outcome.DENIED,
             correlation_id=correlation_id,
             metadata={"reason": "no_grant", "required_action": required_action},
         )
@@ -1555,6 +1556,7 @@ def _require_active_expert_grant(
             action="collaboration.access_denied",
             target_type="collaboration_access_grant",
             target_id=grant.id,
+            outcome=AuthorizationAuditLog.Outcome.DENIED,
             correlation_id=correlation_id,
             metadata={"reason": "revoked", "required_action": required_action},
         )
@@ -1576,6 +1578,7 @@ def _require_active_expert_grant(
             action="collaboration.access_denied",
             target_type="collaboration_access_grant",
             target_id=grant.id,
+            outcome=AuthorizationAuditLog.Outcome.DENIED,
             correlation_id=correlation_id,
             metadata={"reason": "expired", "required_action": required_action},
         )
@@ -1591,6 +1594,7 @@ def _require_active_expert_grant(
             action="collaboration.access_denied",
             target_type="collaboration_request",
             target_id=collab.id,
+            outcome=AuthorizationAuditLog.Outcome.DENIED,
             correlation_id=correlation_id,
             metadata={"reason": "incident_closed", "required_action": required_action},
         )
@@ -1910,13 +1914,13 @@ def get_expert_approved_evidence_share(
     correlation_id: str = "",
 ) -> EvidenceShare | None:
     """Return ONLY the currently active explicitly approved EvidenceShare snapshot for the expert."""
-    _, collab, _ = _require_active_expert_grant(
+    _, collab, grant = _require_active_expert_grant(
         user=user,
         collab_id=collab_id,
         required_action="view_evidence",
         correlation_id=correlation_id,
     )
-    return (
+    share = (
         EvidenceShare.objects.filter(
             collaboration_request=collab,
             is_active=True,
@@ -1924,6 +1928,25 @@ def get_expert_approved_evidence_share(
         .order_by("-version")
         .first()
     )
+    if share is not None:
+        record_authorization_audit(
+            organization=collab.organization,
+            actor=user,
+            action="collaboration.evidence_share_read",
+            target_type="evidence_share",
+            target_id=share.id,
+            outcome=AuthorizationAuditLog.Outcome.SUCCESS,
+            correlation_id=correlation_id,
+            metadata={
+                "collaboration_request_id": str(collab.id),
+                "incident_id": str(collab.incident_id),
+                "technical_case_id": str(collab.technical_case_id) if getattr(collab, "technical_case_id", None) else None,
+                "access_grant_id": str(grant.id),
+                "share_version": share.version,
+                "access_scope": "approved_sanitized_evidence",
+            },
+        )
+    return share
 
 
 # ---------------------------------------------------------------------------

@@ -670,3 +670,234 @@ class ServiceDependencyHistory(UUIDTimestampedModel):
 
     def __str__(self) -> str:
         return f"{self.source_service.slug}->{self.target_service.slug} [{self.action}]"
+
+
+class Asset(UUIDTimestampedModel):
+    """Lightweight tenant-scoped ConfigurationItem complementing Service and Environment.
+
+    Hardware assets remain mapped to CanonicalModule.INFRASTRUCTURE (never a 7th module).
+    Security appliances/sensors remain mapped to CanonicalModule.SECURITY.
+    """
+
+    class AssetType(models.TextChoices):
+        HARDWARE_SERVER = "hardware_server", "Hardware Server"
+        VIRTUAL_MACHINE = "virtual_machine", "Virtual Machine"
+        CONTAINER_HOST = "container_host", "Container Host"
+        OS_INSTANCE = "os_instance", "Operating System Instance"
+        NETWORK_DEVICE = "network_device", "Network Device"
+        SECURITY_SYSTEM = "security_system", "Security System / Sensor"
+        DATABASE_INSTANCE = "database_instance", "Database Instance"
+        APPLICATION_COMPONENT = "application_component", "Application Component"
+        STORAGE_VOLUME = "storage_volume", "Storage Volume"
+        BACKUP_TARGET = "backup_target", "Backup Target"
+        CLOUD_RESOURCE = "cloud_resource", "Cloud Resource"
+        OTHER = "other", "Other"
+
+    class DataClassification(models.TextChoices):
+        PUBLIC = "public", "Public"
+        INTERNAL = "internal", "Internal"
+        CONFIDENTIAL = "confidential", "Confidential"
+        RESTRICTED = "restricted", "Restricted"
+
+    class LifecycleStatus(models.TextChoices):
+        PLANNED = "planned", "Planned"
+        ACTIVE = "active", "Active"
+        MAINTENANCE = "maintenance", "Maintenance"
+        DEPRECATED = "deprecated", "Deprecated"
+        DECOMMISSIONED = "decommissioned", "Decommissioned"
+        DISPOSED = "disposed", "Disposed"
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="assets",
+    )
+    service = models.ForeignKey(
+        Service,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="assets",
+    )
+    environment = models.ForeignKey(
+        Environment,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="assets",
+    )
+    canonical_module = models.CharField(
+        max_length=32,
+        db_index=True,
+        help_text="One of the 6 canonical modules (hardware belongs inside 'infrastructure').",
+    )
+    name = models.CharField(max_length=160)
+    asset_type = models.CharField(
+        max_length=32,
+        choices=AssetType.choices,
+        db_index=True,
+    )
+    hostname = models.CharField(max_length=255, blank=True, default="")
+    primary_ip = models.GenericIPAddressField(null=True, blank=True)
+    mac_address = models.CharField(max_length=32, blank=True, default="")
+    asset_tag = models.CharField(max_length=64, blank=True, default="")
+    serial_number = models.CharField(max_length=128, blank=True, default="")
+    location_rack = models.CharField(max_length=128, blank=True, default="")
+    operating_system = models.CharField(max_length=128, blank=True, default="")
+    os_version = models.CharField(max_length=64, blank=True, default="")
+    db_engine = models.CharField(max_length=64, blank=True, default="")
+    db_version = models.CharField(max_length=64, blank=True, default="")
+    vendor = models.CharField(max_length=128, blank=True, default="")
+    criticality = models.CharField(
+        max_length=24,
+        choices=Service.Criticality.choices,
+        default=Service.Criticality.TIER_2,
+        db_index=True,
+    )
+    data_classification = models.CharField(
+        max_length=24,
+        choices=DataClassification.choices,
+        default=DataClassification.INTERNAL,
+        db_index=True,
+    )
+    contains_personal_data = models.BooleanField(default=False, db_index=True)
+    business_owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="business_owned_assets",
+    )
+    technical_owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="technical_owned_assets",
+    )
+    lifecycle_status = models.CharField(
+        max_length=24,
+        choices=LifecycleStatus.choices,
+        default=LifecycleStatus.ACTIVE,
+        db_index=True,
+    )
+    warranty_expires_at = models.DateField(null=True, blank=True)
+    eol_date = models.DateField(null=True, blank=True)
+    attributes = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        db_table = "services_asset"
+        ordering = ["name"]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(
+                    canonical_module__in=[
+                        "software",
+                        "infrastructure",
+                        "database",
+                        "network",
+                        "security",
+                        "storage_backup",
+                    ]
+                ),
+                name="chk_asset_canonical_module",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    data_classification__in=["public", "internal", "confidential", "restricted"]
+                ),
+                name="chk_asset_data_classification",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["organization", "asset_type", "lifecycle_status"], name="idx_asset_org_type_st"),
+            models.Index(fields=["organization", "data_classification"], name="idx_asset_org_class"),
+            models.Index(fields=["organization", "canonical_module"], name="idx_asset_org_mod"),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        self.name = (self.name or "").strip()
+        if not self.name:
+            raise ValidationError({"name": "Asset name cannot be blank."})
+        if self.canonical_module == "hardware":
+            raise ValidationError(
+                {"canonical_module": "Hardware is not a separate module; use 'infrastructure'."}
+            )
+        if self.service_id is not None and self.service.organization_id != self.organization_id:
+            raise ValidationError({"service": "Asset service must belong to the same organization."})
+        if self.environment_id is not None:
+            if self.service_id is None:
+                raise ValidationError({"environment": "Environment requires a linked service."})
+            if self.environment.service_id != self.service_id:
+                raise ValidationError({"environment": "Environment must belong to the selected service."})
+        if not isinstance(self.attributes, dict):
+            raise ValidationError({"attributes": "Asset attributes must be a JSON object."})
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
+        raise ValidationError("Assets cannot be hard-deleted; transition to 'decommissioned' or 'disposed'.")
+
+    def __str__(self) -> str:
+        return f"{self.name} ({self.asset_type})"
+
+
+class AssetRelationship(UUIDTimestampedModel):
+    """Directed org-scoped relationship between two Assets."""
+
+    class RelationType(models.TextChoices):
+        DEPENDS_ON = "depends_on", "Depends On"
+        RUNS_ON = "runs_on", "Runs On"
+        PROTECTED_BY = "protected_by", "Protected By"
+        BACKED_UP_TO = "backed_up_to", "Backed Up To"
+        CONNECTED_TO = "connected_to", "Connected To"
+        REPLICATES_TO = "replicates_to", "Replicates To"
+
+    organization = models.ForeignKey(
+        "organizations.Organization",
+        on_delete=models.PROTECT,
+        related_name="asset_relationships",
+    )
+    source_asset = models.ForeignKey(
+        Asset,
+        on_delete=models.PROTECT,
+        related_name="outgoing_relationships",
+    )
+    target_asset = models.ForeignKey(
+        Asset,
+        on_delete=models.PROTECT,
+        related_name="incoming_relationships",
+    )
+    relation_type = models.CharField(max_length=24, choices=RelationType.choices, db_index=True)
+    notes = models.CharField(max_length=300, blank=True, default="")
+
+    class Meta:
+        db_table = "services_asset_relationship"
+        constraints = [
+            models.CheckConstraint(
+                condition=~Q(source_asset=models.F("target_asset")),
+                name="chk_asset_rel_no_self_loop",
+            ),
+            models.UniqueConstraint(
+                fields=["organization", "source_asset", "target_asset", "relation_type"],
+                name="uq_asset_rel_unique_edge",
+            ),
+        ]
+
+    def clean(self) -> None:
+        super().clean()
+        if self.source_asset_id == self.target_asset_id:
+            raise ValidationError("Asset cannot relate to itself.")
+        if (
+            self.source_asset.organization_id != self.organization_id
+            or self.target_asset.organization_id != self.organization_id
+        ):
+            raise ValidationError("Both assets must belong to the same organization.")
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
