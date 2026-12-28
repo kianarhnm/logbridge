@@ -749,9 +749,9 @@ class Asset(UUIDTimestampedModel):
     db_version = models.CharField(max_length=64, blank=True, default="")
     vendor = models.CharField(max_length=128, blank=True, default="")
     criticality = models.CharField(
-        max_length=24,
+        max_length=32,
         choices=Service.Criticality.choices,
-        default=Service.Criticality.TIER_2,
+        default=Service.Criticality.TIER_2_CORE,
         db_index=True,
     )
     data_classification = models.CharField(
@@ -824,8 +824,33 @@ class Asset(UUIDTimestampedModel):
             raise ValidationError(
                 {"canonical_module": "Hardware is not a separate module; use 'infrastructure'."}
             )
-        if self.service_id is not None and self.service.organization_id != self.organization_id:
-            raise ValidationError({"service": "Asset service must belong to the same organization."})
+        valid_modules = {
+            "software",
+            "infrastructure",
+            "database",
+            "network",
+            "security",
+            "storage_backup",
+        }
+        if self.canonical_module not in valid_modules:
+            raise ValidationError(
+                {"canonical_module": f"Unsupported canonical module '{self.canonical_module}'."}
+            )
+        if self.asset_type not in self.AssetType.values:
+            raise ValidationError({"asset_type": f"Unsupported asset_type '{self.asset_type}'."})
+        if self.criticality not in Service.Criticality.values:
+            raise ValidationError({"criticality": f"Unsupported criticality '{self.criticality}'."})
+        if self.data_classification not in self.DataClassification.values:
+            raise ValidationError(
+                {"data_classification": f"Unsupported data_classification '{self.data_classification}'."}
+            )
+        if self.lifecycle_status not in self.LifecycleStatus.values:
+            raise ValidationError(
+                {"lifecycle_status": f"Unsupported lifecycle_status '{self.lifecycle_status}'."}
+            )
+        if self.service_id is not None and self.organization_id is not None:
+            if self.service.organization_id != self.organization_id:
+                raise ValidationError({"service": "Asset service must belong to the same organization."})
         if self.environment_id is not None:
             if self.service_id is None:
                 raise ValidationError({"environment": "Environment requires a linked service."})
@@ -889,13 +914,16 @@ class AssetRelationship(UUIDTimestampedModel):
 
     def clean(self) -> None:
         super().clean()
-        if self.source_asset_id == self.target_asset_id:
-            raise ValidationError("Asset cannot relate to itself.")
-        if (
-            self.source_asset.organization_id != self.organization_id
-            or self.target_asset.organization_id != self.organization_id
-        ):
-            raise ValidationError("Both assets must belong to the same organization.")
+        if self.relation_type not in self.RelationType.values:
+            raise ValidationError({"relation_type": f"Unsupported relation_type '{self.relation_type}'."})
+        if self.source_asset_id is not None and self.target_asset_id is not None:
+            if self.source_asset_id == self.target_asset_id:
+                raise ValidationError("Asset cannot relate to itself.")
+            if self.organization_id is not None and (
+                self.source_asset.organization_id != self.organization_id
+                or self.target_asset.organization_id != self.organization_id
+            ):
+                raise ValidationError("Both assets must belong to the same organization.")
 
     def save(self, *args: Any, **kwargs: Any) -> None:
         self.clean()

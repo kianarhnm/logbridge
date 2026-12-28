@@ -7,7 +7,7 @@ PostgreSQL is not running, or PostgreSQL when TEST_USE_POSTGRES=true is set.
 import os
 
 from .base import *  # noqa: F403
-from .base import STATIC_ROOT, build_postgres_database_config
+from .base import STATIC_ROOT, build_postgres_database_config, build_redis_cache_config
 
 try:
     STATIC_ROOT.mkdir(parents=True, exist_ok=True)
@@ -48,9 +48,13 @@ AUTH_REFRESH_COOKIE_SAMESITE = "Lax"
 CSRF_COOKIE_SECURE = False
 CSRF_COOKIE_SAMESITE = "Lax"
 
-CACHES = {
-    "default": {
-        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
-        "LOCATION": "logbridge-test-cache",
+_redis_url = os.environ.get("REDIS_URL", "").strip()
+if _redis_url:
+    CACHES = build_redis_cache_config(_redis_url)
+else:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "logbridge-test-cache",
+        }
     }
-}

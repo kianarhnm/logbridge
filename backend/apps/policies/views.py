@@ -66,7 +66,7 @@ class PolicyCatalogView(_BasePolicyAPIView):
     """Return bounded categories, conditions, actions, and explicit scheduler limitations."""
 
     def get(self, request: Request, slug: str) -> Response:
-        org = resolve_organization_for_user(request.user, slug)
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
         _require_policy_access(actor=request.user, organization=org, mode="view")
         return Response(get_policy_catalog_payload(), status=status.HTTP_200_OK)
 
@@ -75,7 +75,7 @@ class PolicyOverviewView(_BasePolicyAPIView):
     """Return real aggregate policy, evaluation, and execution counts."""
 
     def get(self, request: Request, slug: str) -> Response:
-        org = resolve_organization_for_user(request.user, slug)
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
         stats = get_policy_overview_stats(organization=org, actor=request.user)
         return Response(stats, status=status.HTTP_200_OK)
 
@@ -84,7 +84,7 @@ class PolicyListCreateView(_BasePolicyAPIView):
     """List or create organization-scoped operational policies."""
 
     def get(self, request: Request, slug: str) -> Response:
-        org = resolve_organization_for_user(request.user, slug)
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
         include_archived = str(request.query_params.get("include_archived", "")).lower() in {
             "1",
             "true",
@@ -109,7 +109,7 @@ class PolicyListCreateView(_BasePolicyAPIView):
         )
 
     def post(self, request: Request, slug: str) -> Response:
-        org = resolve_organization_for_user(request.user, slug)
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
         serializer = OperationalPolicyCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         policy = create_policy(
@@ -138,12 +138,12 @@ class PolicyDetailView(_BasePolicyAPIView):
     """Retrieve or update an operational policy (updates create immutable revisions)."""
 
     def get(self, request: Request, slug: str, policy_id: uuid.UUID) -> Response:
-        org = resolve_organization_for_user(request.user, slug)
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
         policy = get_policy(organization=org, actor=request.user, policy_id=policy_id)
         return Response(OperationalPolicySerializer(policy).data, status=status.HTTP_200_OK)
 
     def patch(self, request: Request, slug: str, policy_id: uuid.UUID) -> Response:
-        org = resolve_organization_for_user(request.user, slug)
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
         serializer = OperationalPolicyUpdateSerializer(data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         policy = update_policy(
@@ -160,7 +160,7 @@ class _PolicyStatusView(_BasePolicyAPIView):
     target_status: str = OperationalPolicy.Status.ENABLED
 
     def post(self, request: Request, slug: str, policy_id: uuid.UUID) -> Response:
-        org = resolve_organization_for_user(request.user, slug)
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
         serializer = PolicyStatusChangeSerializer(data=request.data or {})
         serializer.is_valid(raise_exception=True)
         policy = set_policy_status(
@@ -190,7 +190,7 @@ class PolicyRevisionListView(_BasePolicyAPIView):
     """Return immutable revision history for one operational policy."""
 
     def get(self, request: Request, slug: str, policy_id: uuid.UUID) -> Response:
-        org = resolve_organization_for_user(request.user, slug)
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
         revisions = list_policy_revisions(
             organization=org, actor=request.user, policy_id=policy_id
         )
@@ -204,7 +204,7 @@ class PolicyEvaluateSingleView(_BasePolicyAPIView):
     """Evaluate one operational policy on demand."""
 
     def post(self, request: Request, slug: str, policy_id: uuid.UUID) -> Response:
-        org = resolve_organization_for_user(request.user, slug)
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
         serializer = PolicyEvaluateRequestSerializer(data=request.data or {})
         serializer.is_valid(raise_exception=True)
         evaluation, executions, created_new = evaluate_policy(
@@ -230,7 +230,7 @@ class PolicyBatchEvaluateView(_BasePolicyAPIView):
     """Evaluate all applicable enabled policies on demand (bounded batch)."""
 
     def post(self, request: Request, slug: str) -> Response:
-        org = resolve_organization_for_user(request.user, slug)
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
         serializer = PolicyBatchEvaluateRequestSerializer(data=request.data or {})
         serializer.is_valid(raise_exception=True)
         results = evaluate_applicable_policies(
@@ -255,7 +255,7 @@ class PolicyEvaluationHistoryView(_BasePolicyAPIView):
     """List immutable policy evaluation history."""
 
     def get(self, request: Request, slug: str) -> Response:
-        org = resolve_organization_for_user(request.user, slug)
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
         policy_id = _parse_optional_uuid(request.query_params.get("policy_id"), field_name="policy_id")
         items = list_policy_evaluations(
             organization=org,
@@ -273,7 +273,7 @@ class PolicyExecutionHistoryView(_BasePolicyAPIView):
     """List controlled policy execution / recommendation / approval history."""
 
     def get(self, request: Request, slug: str) -> Response:
-        org = resolve_organization_for_user(request.user, slug)
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
         policy_id = _parse_optional_uuid(request.query_params.get("policy_id"), field_name="policy_id")
         items = list_policy_executions(
             organization=org,
@@ -291,7 +291,7 @@ class PolicyExecutionDecideView(_BasePolicyAPIView):
     """Approve or reject a pending_approval policy execution with required rationale."""
 
     def post(self, request: Request, slug: str, execution_id: uuid.UUID) -> Response:
-        org = resolve_organization_for_user(request.user, slug)
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
         serializer = PolicyExecutionDecisionSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         execution = decide_policy_execution(
@@ -309,7 +309,7 @@ class PolicyExecutionRetryView(_BasePolicyAPIView):
     """Safely retry an eligible failed policy execution."""
 
     def post(self, request: Request, slug: str, execution_id: uuid.UUID) -> Response:
-        org = resolve_organization_for_user(request.user, slug)
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
         execution = retry_policy_execution(
             organization=org,
             actor=request.user,

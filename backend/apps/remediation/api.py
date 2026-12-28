@@ -1,0 +1,469 @@
+"""Organization-scoped REST API for Tier-governed Remediation actions and safe dry-run executions.
+
+Safety invariants:
+- No arbitrary shell, SQL, SSH, or script execution.
+- Real firewall/EDR/IAM/VPN/SIEM/network connectors remain disabled by default.
+- dry_run=False is rejected unless live_connector_enabled=True AND adapter != dry_run_simulator.
+- Simulated executions are strictly recorded as 'dry_run_completed' (never 'executed_live').
+- Action Authorization Tiers (1-5) are strictly enforced server-side and decoupled from SOC tier.
+- Tier 5 actions are unconditionally blocked for ALL roles including org owners and platform admins.
+- Permissions and SOC tier are derived strictly server-side from database role assignments.
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+from django.db import transaction
+from django.http import Http404
+from django.utils import timezone
+from drf_spectacular.utils import extend_schema
+from rest_framework import serializers, status
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.request import Request
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from apps.accounts.permissions import IsEligibleAccount, IsVerifiedAccount
+from apps.core.pagination import StandardResultsSetPagination
+from apps.incidents.models import Incident
+from apps.organizations.models import Organization, OrganizationMembership
+from apps.organizations.tenancy import resolve_organization_for_user
+from apps.policies.models import PolicyDomain, PolicyEnforcementMode, PolicyEvaluation
+from apps.rbac.engine import get_effective_permissions, require_permission
+from apps.rbac.governance import ActionAuthorizationTier, SOCTier
+from apps.rbac.models import AuthorizationAuditLog, MembershipRole
+from apps.rbac.services import record_authorization_audit
+from apps.remediation.models import RemediationActionDefinition, RemediationExecution
+from apps.remediation.services import execute_remediation_request
+from apps.services.models import Asset
+
+
+def _corr_id(request: Request) -> str:
+    return (
+        request.headers.get("X-Correlation-ID")
+        or request.headers.get("X-Request-ID")
+        or ""
+    ).strip()[:128]
+
+
+def _get_action_def(org: Organization, action_id: uuid.UUID) -> RemediationActionDefinition:
+    obj = RemediationActionDefinition.objects.filter(organization=org, pk=action_id).first()
+    if obj is None:
+        raise Http404("Remediation action definition not found.")
+    return obj
+
+
+def _get_execution(org: Organization, execution_id: uuid.UUID) -> RemediationExecution:
+    obj = (
+        RemediationExecution.objects.select_related(
+            "incident", "action_definition", "target_asset", "requested_by", "approved_by"
+        )
+        .filter(organization=org, pk=execution_id)
+        .first()
+    )
+    if obj is None:
+        raise Http404("Remediation execution not found.")
+    return obj
+
+
+def _resolve_actor_soc_tier(membership: OrganizationMembership) -> str:
+    """Derive actor SOC tier conservatively from active MembershipRole slugs (never client input)."""
+    role_slugs = {
+        s.lower()
+        for s in MembershipRole.objects.filter(
+            organization_membership=membership,
+            role__is_active=True,
+        ).values_list("role__slug", flat=True)
+    }
+    if any("l3" in slug for slug in role_slugs):
+        return SOCTier.L3.value
+    if any("l2" in slug for slug in role_slugs):
+        return SOCTier.L2.value
+    if any("l1" in slug for slug in role_slugs):
+        return SOCTier.L1.value
+    return SOCTier.UNASSIGNED.value
+
+
+# --- Serializers ---
+
+
+class RemediationActionDefinitionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = RemediationActionDefinition
+        fields = [
+            "id",
+            "organization",
+            "code",
+            "name",
+            "description",
+            "action_tier",
+            "target_scope_type",
+            "rollback_procedure",
+            "preconditions",
+            "adapter_name",
+            "live_connector_enabled",
+            "is_destructive",
+            "is_enabled",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = fields
+
+
+class RemediationExecutionSerializer(serializers.ModelSerializer):
+    action_code = serializers.CharField(source="action_definition.code", read_only=True)
+    action_name = serializers.CharField(source="action_definition.name", read_only=True)
+    incident_title = serializers.CharField(source="incident.title", read_only=True)
+    requested_by_email = serializers.EmailField(source="requested_by.email", read_only=True)
+    approved_by_email = serializers.EmailField(source="approved_by.email", read_only=True, default=None)
+
+    class Meta:
+        model = RemediationExecution
+        fields = [
+            "id",
+            "organization",
+            "incident",
+            "incident_title",
+            "action_definition",
+            "action_code",
+            "action_name",
+            "target_asset",
+            "policy_evaluation",
+            "idempotency_key",
+            "action_tier_snapshot",
+            "actor_soc_tier_snapshot",
+            "is_dry_run",
+            "status",
+            "requested_by",
+            "requested_by_email",
+            "approved_by",
+            "approved_by_email",
+            "approval_rationale",
+            "approved_at",
+            "executed_at",
+            "expires_at",
+            "authorization_reason_code",
+            "outcome_summary",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = fields
+
+
+class RemediationExecutionRequestSerializer(serializers.Serializer):
+    incident_id = serializers.UUIDField()
+    action_definition_id = serializers.UUIDField()
+    target_asset_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    policy_evaluation_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    idempotency_key = serializers.CharField(min_length=4, max_length=180)
+    dry_run = serializers.BooleanField(default=True)
+    approval_rationale = serializers.CharField(required=False, allow_blank=True, default="", max_length=1000)
+
+
+class RemediationApprovalSerializer(serializers.Serializer):
+    rationale = serializers.CharField(min_length=5, max_length=1000)
+
+
+class RemediationDryRunSerializer(serializers.Serializer):
+    dry_run = serializers.BooleanField(default=True)
+
+
+# --- Views ---
+
+
+class RemediationActionListView(APIView):
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Remediation"],
+        summary="List bounded remediation action definitions",
+        responses={200: RemediationActionDefinitionSerializer(many=True)},
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        require_permission(request.user, "remediation.view", org, require_operational=False)
+        qs = RemediationActionDefinition.objects.filter(organization=org).order_by("action_tier", "code")
+        paginator = StandardResultsSetPagination()
+        page = paginator.paginate_queryset(qs, request)
+        return paginator.get_paginated_response(
+            RemediationActionDefinitionSerializer(page, many=True).data
+        )
+
+
+class RemediationActionDetailView(APIView):
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Remediation"],
+        summary="Retrieve a remediation action definition",
+        responses={200: RemediationActionDefinitionSerializer},
+    )
+    def get(self, request: Request, slug: str, action_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        require_permission(request.user, "remediation.view", org, require_operational=False)
+        return Response(RemediationActionDefinitionSerializer(_get_action_def(org, action_id)).data)
+
+
+class RemediationExecutionListCreateView(APIView):
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Remediation"],
+        summary="List remediation executions",
+        responses={200: RemediationExecutionSerializer(many=True)},
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        require_permission(request.user, "remediation.view", org, require_operational=False)
+        qs = RemediationExecution.objects.select_related(
+            "incident", "action_definition", "target_asset", "requested_by", "approved_by"
+        ).filter(organization=org)
+        st = (request.query_params.get("status") or "").strip()
+        if st:
+            if st not in RemediationExecution.Status.values:
+                raise ValidationError({"status": [f"Unsupported status '{st}'."]})
+            qs = qs.filter(status=st)
+        paginator = StandardResultsSetPagination()
+        page = paginator.paginate_queryset(qs, request)
+        return paginator.get_paginated_response(RemediationExecutionSerializer(page, many=True).data)
+
+    @extend_schema(
+        tags=["Remediation"],
+        summary="Create a remediation request (Tier 5 hard-blocked; Tier 3/4 require independent approval)",
+        request=RemediationExecutionRequestSerializer,
+        responses={201: RemediationExecutionSerializer},
+    )
+    def post(self, request: Request, slug: str) -> Response:
+        org, membership = resolve_organization_for_user(user=request.user, slug=slug)
+        require_permission(request.user, "action.tier.propose", org, require_operational=True)
+        serializer = RemediationExecutionRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        incident = Incident.objects.filter(organization=org, pk=data["incident_id"]).first()
+        if incident is None:
+            raise ValidationError({"incident_id": ["Incident not found in this organization."]})
+        action_def = _get_action_def(org, data["action_definition_id"])
+
+        target_asset = None
+        if data["target_asset_id"] is not None:
+            target_asset = Asset.objects.filter(organization=org, pk=data["target_asset_id"]).first()
+            if target_asset is None:
+                raise ValidationError({"target_asset_id": ["Asset not found in this organization."]})
+
+        policy_eval = None
+        if data["policy_evaluation_id"] is not None:
+            policy_eval = PolicyEvaluation.objects.select_related("policy").filter(
+                organization=org, pk=data["policy_evaluation_id"]
+            ).first()
+            if policy_eval is None:
+                raise ValidationError({"policy_evaluation_id": ["PolicyEvaluation not found in this organization."]})
+
+        tier = int(action_def.action_tier)
+        if tier == int(ActionAuthorizationTier.PROHIBITED):
+            record_authorization_audit(
+                organization=org,
+                actor=request.user,
+                action="remediation.request.denied",
+                target_type="remediation_action_definition",
+                target_id=action_def.id,
+                outcome=AuthorizationAuditLog.Outcome.DENIED,
+                correlation_id=_corr_id(request),
+                metadata={"reason_code": "action_tier_prohibited", "action_tier": tier},
+            )
+            raise PermissionDenied(
+                "Blocked: Tier 5 actions are unconditionally prohibited for all roles.",
+                code="action_tier_prohibited",
+            )
+
+        if not data["dry_run"] and not action_def.live_connector_enabled:
+            raise ValidationError(
+                {
+                    "dry_run": [
+                        f"Live connector for '{action_def.code}' is disabled. Use dry_run=True to simulate safely."
+                    ]
+                },
+                code="live_connector_disabled",
+            )
+
+        idempotency_key = data["idempotency_key"].strip()
+        existing = RemediationExecution.objects.filter(
+            organization=org, idempotency_key=idempotency_key
+        ).first()
+        if existing is not None:
+            return Response(RemediationExecutionSerializer(existing).data, status=status.HTTP_200_OK)
+
+        actor_soc_tier = _resolve_actor_soc_tier(membership)
+        initial_status = (
+            RemediationExecution.Status.PROPOSED
+            if tier == int(ActionAuthorizationTier.RECOMMENDED)
+            else RemediationExecution.Status.PENDING_APPROVAL
+        )
+        with transaction.atomic():
+            execution = RemediationExecution.objects.create(
+                organization=org,
+                incident=incident,
+                action_definition=action_def,
+                target_asset=target_asset,
+                policy_evaluation=policy_eval,
+                idempotency_key=idempotency_key,
+                action_tier_snapshot=tier,
+                actor_soc_tier_snapshot=actor_soc_tier,
+                is_dry_run=data["dry_run"],
+                status=initial_status,
+                requested_by=request.user,
+                approval_rationale=data["approval_rationale"].strip(),
+            )
+        record_authorization_audit(
+            organization=org,
+            actor=request.user,
+            action="remediation.requested",
+            target_type="remediation_execution",
+            target_id=execution.id,
+            outcome=AuthorizationAuditLog.Outcome.SUCCESS,
+            correlation_id=_corr_id(request),
+            metadata={"action_code": action_def.code, "action_tier": tier, "is_dry_run": execution.is_dry_run},
+        )
+        return Response(RemediationExecutionSerializer(execution).data, status=status.HTTP_201_CREATED)
+
+
+class RemediationExecutionDetailView(APIView):
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Remediation"],
+        summary="Retrieve a remediation execution record",
+        responses={200: RemediationExecutionSerializer},
+    )
+    def get(self, request: Request, slug: str, execution_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        require_permission(request.user, "remediation.view", org, require_operational=False)
+        return Response(RemediationExecutionSerializer(_get_execution(org, execution_id)).data)
+
+
+class RemediationExecutionApproveView(APIView):
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Remediation"],
+        summary="Independently approve a pending remediation execution (enforces SoD)",
+        request=RemediationApprovalSerializer,
+        responses={200: RemediationExecutionSerializer},
+    )
+    def post(self, request: Request, slug: str, execution_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        require_permission(request.user, "action.tier.approve", org, require_operational=True)
+        execution = _get_execution(org, execution_id)
+        if execution.status != RemediationExecution.Status.PENDING_APPROVAL:
+            raise ValidationError(
+                {"status": [f"Only pending_approval executions can be approved (current: '{execution.status}')."]}
+            )
+        if execution.requested_by_id == request.user.id:
+            record_authorization_audit(
+                organization=org,
+                actor=request.user,
+                action="remediation.approve.denied",
+                target_type="remediation_execution",
+                target_id=execution.id,
+                outcome=AuthorizationAuditLog.Outcome.DENIED,
+                correlation_id=_corr_id(request),
+                metadata={"reason_code": "sod_self_approval_denied"},
+            )
+            raise PermissionDenied(
+                "Separation of duties required: requester cannot approve their own remediation.",
+                code="sod_self_approval_denied",
+            )
+        serializer = RemediationApprovalSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        with transaction.atomic():
+            execution.approved_by = request.user
+            execution.approved_at = timezone.now()
+            execution.approval_rationale = serializer.validated_data["rationale"].strip()
+            execution.status = RemediationExecution.Status.APPROVED
+            execution.save()
+        record_authorization_audit(
+            organization=org,
+            actor=request.user,
+            action="remediation.approved",
+            target_type="remediation_execution",
+            target_id=execution.id,
+            outcome=AuthorizationAuditLog.Outcome.SUCCESS,
+            correlation_id=_corr_id(request),
+            metadata={"action_tier": execution.action_tier_snapshot},
+        )
+        return Response(RemediationExecutionSerializer(execution).data)
+
+
+class RemediationExecutionDryRunView(APIView):
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Remediation"],
+        summary="Execute a safe simulated dry-run through the tier authorization engine",
+        request=RemediationDryRunSerializer,
+        responses={200: RemediationExecutionSerializer},
+    )
+    def post(self, request: Request, slug: str, execution_id: uuid.UUID) -> Response:
+        org, membership = resolve_organization_for_user(user=request.user, slug=slug)
+        require_permission(request.user, "remediation.execute", org, require_operational=True)
+        serializer = RemediationDryRunSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        dry_run = serializer.validated_data["dry_run"]
+
+        execution = _get_execution(org, execution_id)
+        if not dry_run and not execution.action_definition.live_connector_enabled:
+            raise ValidationError(
+                {
+                    "dry_run": [
+                        f"Live connector for '{execution.action_definition.code}' is disabled. Use dry_run=True."
+                    ]
+                },
+                code="live_connector_disabled",
+            )
+
+        target_env = execution.target_asset.environment if execution.target_asset_id else None
+        actor_permissions = frozenset(
+            get_effective_permissions(request.user, org, environment=target_env)
+        )
+        actor_soc_tier = _resolve_actor_soc_tier(membership)
+        violates_mandatory = False
+        if execution.policy_evaluation_id is not None:
+            pol = execution.policy_evaluation.policy
+            if (
+                pol.domain == PolicyDomain.REGULATORY
+                and pol.is_mandatory
+                and pol.enforcement_mode == PolicyEnforcementMode.ENFORCE_BLOCK
+                and execution.policy_evaluation.evaluation_status == PolicyEvaluation.EvaluationStatus.MATCHED
+            ):
+                violates_mandatory = True
+
+        # Idempotent call: delegate core tier/SoD/audit enforcement to execute_remediation_request.
+        sim_key = f"{execution.idempotency_key}:run"
+        result = execute_remediation_request(
+            organization=org,
+            actor=request.user,
+            incident=execution.incident,
+            action_definition=execution.action_definition,
+            idempotency_key=sim_key,
+            actor_soc_tier=actor_soc_tier,
+            actor_permissions=actor_permissions,
+            target_asset=execution.target_asset,
+            requested_by=execution.requested_by,
+            approved_by=execution.approved_by,
+            approval_rationale=execution.approval_rationale,
+            is_within_policy_scope=execution.policy_evaluation_id is not None
+            or execution.action_definition.is_enabled,
+            policy_allows_auto_execution=False,
+            is_emergency=False,
+            violates_mandatory_regulatory=violates_mandatory,
+            is_platform_admin=bool(
+                getattr(request.user, "is_superuser", False) or getattr(request.user, "is_staff", False)
+            ),
+            is_org_owner=bool(membership.is_owner),
+            correlation_id=_corr_id(request),
+            dry_run=dry_run,
+        )
+        return Response(RemediationExecutionSerializer(result).data)

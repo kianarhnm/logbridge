@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       run_full_suite:
-        description: "Also run the full 25-file pytest regression job"
+        description: "Also run the full backend pytest regression suite"
         required: false
         type: boolean
         default: true
@@ -62,10 +62,20 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=12
+      redis:
+        image: redis:7-alpine
+        ports:
+          - "6379:6379"
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
 
     env:
       POSTGRES_DB: logbridge_ci
       DATABASE_URL: postgresql://logbridge_ci:logbridge_ci_password@127.0.0.1:5432/logbridge_ci
+      REDIS_URL: redis://127.0.0.1:6379/0
 
     defaults:
       run:
@@ -172,6 +182,9 @@ jobs:
           pytest \
             tests/test_incidents.py \
             tests/test_incident_correlation_rca.py \
+            tests/test_incident_governance_api.py \
+            tests/test_governance_invariants.py \
+            tests/test_stage2_api_contracts.py \
             tests/test_observability_phase46.py \
             tests/test_telemetry.py \
             tests/test_opentelemetry_integrations.py \
@@ -245,10 +258,20 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=12
+      redis:
+        image: redis:7-alpine
+        ports:
+          - "6379:6379"
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
 
     env:
       POSTGRES_DB: logbridge_ci_full
       DATABASE_URL: postgresql://logbridge_ci:logbridge_ci_password@127.0.0.1:5432/logbridge_ci_full
+      REDIS_URL: redis://127.0.0.1:6379/0
 
     defaults:
       run:

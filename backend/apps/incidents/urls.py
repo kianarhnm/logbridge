@@ -2,6 +2,11 @@
 
 from django.urls import path
 
+from apps.incidents.governance_api import (
+    IncidentEscalationsView,
+    IncidentGovernanceView,
+    IncidentVerifyClosureView,
+)
 from apps.incidents.views import (
     ActionItemAssignView,
     ActionItemCompleteView,
@@ -251,5 +256,20 @@ urlpatterns = [
         "incidents/<uuid:incident_id>/recurrence/decisions/",
         IncidentRecurrenceDecisionView.as_view(),
         name="org-incident-recurrence-decisions",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/governance/",
+        IncidentGovernanceView.as_view(),
+        name="org-incident-governance",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/escalations/",
+        IncidentEscalationsView.as_view(),
+        name="org-incident-escalations",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/verify-closure/",
+        IncidentVerifyClosureView.as_view(),
+        name="org-incident-verify-closure",
     ),
 ]

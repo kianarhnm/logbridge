@@ -169,6 +169,18 @@ const OrgKnowledgeBasePage = lazyWithRetry(() =>
 const OrgServicesPage = lazyWithRetry(() =>
   import('../pages/organization/OrgKnowledgeAndGovernancePages').then((m) => ({ default: m.OrgServicesPage }))
 );
+const OrgAssetsPage = lazyWithRetry(() =>
+  import('../pages/organization/OrgAssetsPage').then((m) => ({ default: m.OrgAssetsPage }))
+);
+const OrgTechnicalCasesPage = lazyWithRetry(() =>
+  import('../pages/organization/OrgTechnicalCasesPage').then((m) => ({ default: m.OrgTechnicalCasesPage }))
+);
+const OrgCompliancePage = lazyWithRetry(() =>
+  import('../pages/organization/OrgCompliancePage').then((m) => ({ default: m.OrgCompliancePage }))
+);
+const OrgRemediationPage = lazyWithRetry(() =>
+  import('../pages/organization/OrgRemediationPage').then((m) => ({ default: m.OrgRemediationPage }))
+);
 const OrgDependenciesPage = lazyWithRetry(() =>
   import('../pages/organization/OrgDependenciesPage').then((m) => ({ default: m.OrgDependenciesPage }))
 );
@@ -384,6 +396,10 @@ export const AppRoutes: React.FC = () => (
         <Route path="collaboration/:projectId" element={<OrgCollaborationPage />} />
         <Route path="knowledge-base" element={<OrgKnowledgeBasePage />} />
         <Route path="services" element={<OrgServicesPage />} />
+        <Route path="assets" element={<OrgAssetsPage />} />
+        <Route path="technical-cases" element={<OrgTechnicalCasesPage />} />
+        <Route path="compliance" element={<OrgCompliancePage />} />
+        <Route path="remediation" element={<OrgRemediationPage />} />
         <Route path="dependencies" element={<OrgDependenciesPage />} />
         <Route path="changes" element={<OrgChangesPage />} />
         <Route path="changes/:changeId" element={<OrgChangesPage />} />

@@ -48,5 +48,7 @@ urlpatterns = [
     path("<slug:slug>/", include("apps.slos.urls")),
     path("<slug:slug>/", include("apps.changes.urls")),
     path("<slug:slug>/", include("apps.policies.urls")),
+    path("<slug:slug>/", include("apps.compliance.urls")),
+    path("<slug:slug>/", include("apps.remediation.urls")),
     path("<slug:slug>/", include("apps.platform_admin.org_urls")),
 ]

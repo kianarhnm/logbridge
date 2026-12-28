@@ -2,6 +2,12 @@
 
 from django.urls import path
 
+from apps.policies.exception_api import (
+    PolicyExceptionDecideView,
+    PolicyExceptionDetailView,
+    PolicyExceptionListCreateView,
+    PolicyExceptionRevokeView,
+)
 from apps.policies.views import (
     PolicyArchiveView,
     PolicyBatchEvaluateView,
@@ -34,6 +40,27 @@ urlpatterns = [
         "policies/executions/<uuid:execution_id>/retry/",
         PolicyExecutionRetryView.as_view(),
         name="policy-execution-retry",
+    ),
+    # --- Policy Exceptions (placed before UUID detail route) ---
+    path(
+        "policies/exceptions/",
+        PolicyExceptionListCreateView.as_view(),
+        name="policy-exception-list-create",
+    ),
+    path(
+        "policies/exceptions/<uuid:exception_id>/",
+        PolicyExceptionDetailView.as_view(),
+        name="policy-exception-detail",
+    ),
+    path(
+        "policies/exceptions/<uuid:exception_id>/decide/",
+        PolicyExceptionDecideView.as_view(),
+        name="policy-exception-decide",
+    ),
+    path(
+        "policies/exceptions/<uuid:exception_id>/revoke/",
+        PolicyExceptionRevokeView.as_view(),
+        name="policy-exception-revoke",
     ),
     path("policies/", PolicyListCreateView.as_view(), name="policy-list-create"),
     path("policies/<uuid:policy_id>/", PolicyDetailView.as_view(), name="policy-detail"),

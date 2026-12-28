@@ -478,6 +478,42 @@ class Incident(UUIDTimestampedModel):
             raise ValidationError({"priority": f"Unsupported priority '{self.priority}'."})
         if self.status not in self.Status.values:
             raise ValidationError({"status": f"Unsupported incident status '{self.status}'."})
+        if self.incident_category not in self.Category.values:
+            raise ValidationError(
+                {"incident_category": f"Unsupported incident_category '{self.incident_category}'."}
+            )
+        if self.soc_tier not in self.SOCTier.values:
+            raise ValidationError({"soc_tier": f"Unsupported soc_tier '{self.soc_tier}'."})
+        if self.breach_assessment_status not in self.BreachAssessmentStatus.values:
+            raise ValidationError(
+                {"breach_assessment_status": f"Unsupported breach_assessment_status '{self.breach_assessment_status}'."}
+            )
+        if self.likelihood_score is not None and not (1 <= int(self.likelihood_score) <= 5):
+            raise ValidationError({"likelihood_score": "likelihood_score must be between 1 and 5."})
+        if self.risk_score is not None and not (1 <= int(self.risk_score) <= 25):
+            raise ValidationError({"risk_score": "risk_score must be between 1 and 25."})
+        if (
+            self.closure_verified_by_id is not None
+            and self.resolved_by_id is not None
+            and self.closure_verified_by_id == self.resolved_by_id
+            and (
+                self.priority == self.Priority.P1
+                or self.incident_category
+                in {
+                    self.Category.SECURITY,
+                    self.Category.PRIVACY,
+                    self.Category.COMPLIANCE,
+                    self.Category.HYBRID,
+                }
+            )
+        ):
+            raise ValidationError(
+                {
+                    "closure_verified_by": (
+                        "Independent closure verification required: resolver cannot verify their own closure."
+                    )
+                }
+            )
         if self.occurrence_count < 1:
             raise ValidationError(
                 {"occurrence_count": "Incident occurrence_count must be >= 1."}
@@ -2367,6 +2403,20 @@ class IncidentRecurrenceLink(UUIDTimestampedModel):
         return f"recurrence({self.related_incident_id} -> {self.incident_id} [{self.classification}])"
 
 
+class IncidentEscalationHistoryQuerySet(models.QuerySet["IncidentEscalationHistory"]):
+    """Enforce append-only immutability on bulk queryset mutations."""
+
+    def update(self, **kwargs: Any) -> int:
+        raise ValidationError(
+            "Escalation history records are append-only and cannot be modified."
+        )
+
+    def delete(self) -> tuple[int, dict[str, int]]:
+        raise ValidationError(
+            "Escalation history records are append-only and cannot be deleted."
+        )
+
+
 class IncidentEscalationHistory(UUIDTimestampedModel):
     """Immutable append-only SOC tier escalation record for an Incident."""
 
@@ -2389,6 +2439,8 @@ class IncidentEscalationHistory(UUIDTimestampedModel):
         related_name="incident_escalations_performed",
     )
     escalated_at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    objects = IncidentEscalationHistoryQuerySet.as_manager()
 
     class Meta:
         db_table = "incidents_escalation_history"

@@ -4,6 +4,14 @@ from __future__ import annotations
 
 from django.urls import path
 
+from apps.collaboration.technical_case_api import (
+    TechnicalCaseApproveSanitizationView,
+    TechnicalCaseAttachShareView,
+    TechnicalCaseCreateCollaborationView,
+    TechnicalCaseDetailView,
+    TechnicalCaseListCreateView,
+    TechnicalCaseResolveView,
+)
 from apps.collaboration.views import (
     OrganizationCollaborationCancelView,
     OrganizationCollaborationCompleteView,
@@ -129,5 +137,36 @@ urlpatterns = [
         "knowledge-articles/<uuid:article_id>/publish/",
         OrganizationKnowledgeArticlePublishView.as_view(),
         name="org-kb-publish",
+    ),
+    # --- TechnicalCase Workflow ---
+    path(
+        "technical-cases/",
+        TechnicalCaseListCreateView.as_view(),
+        name="org-technical-case-list-create",
+    ),
+    path(
+        "technical-cases/<uuid:case_id>/",
+        TechnicalCaseDetailView.as_view(),
+        name="org-technical-case-detail",
+    ),
+    path(
+        "technical-cases/<uuid:case_id>/approve-sanitization/",
+        TechnicalCaseApproveSanitizationView.as_view(),
+        name="org-technical-case-approve-sanitization",
+    ),
+    path(
+        "technical-cases/<uuid:case_id>/attach-evidence-share/",
+        TechnicalCaseAttachShareView.as_view(),
+        name="org-technical-case-attach-share",
+    ),
+    path(
+        "technical-cases/<uuid:case_id>/create-collaboration/",
+        TechnicalCaseCreateCollaborationView.as_view(),
+        name="org-technical-case-create-collab",
+    ),
+    path(
+        "technical-cases/<uuid:case_id>/resolve/",
+        TechnicalCaseResolveView.as_view(),
+        name="org-technical-case-resolve",
     ),
 ]

@@ -30,9 +30,11 @@ import { DemoNotice } from '../../components/ui/DemoNotice';
 import { TimelineView } from '../../components/ui/TimelineView';
 import { LiveIncidentsConsole } from '../../components/incidents/LiveIncidentsConsole';
 import { LiveIncidentDetailView } from '../../components/incidents/LiveIncidentDetailView';
+import { IncidentGovernancePanel } from '../../components/incidents/IncidentGovernancePanel';
 import { DataModeToggle } from '../../components/common/LiveBackendControls';
 import { LiveOrgPoliciesPanel } from '../../components/operations/LiveOrgPoliciesPanel';
 import { PolicyEngineConsole } from '../../components/policies/PolicyEngineConsole';
+import { PolicyExceptionsPanel } from '../../components/policies/PolicyExceptionsPanel';
 import { isUuid } from '../../services/incidentApiService';
 import {
   BookOpen,
@@ -438,11 +440,12 @@ export const OrgIncidentsPage: React.FC = () => {
 export const OrgIncidentDetailPage: React.FC = () => {
   const { orgSlug, incidentId } = useParams<{ orgSlug: string; incidentId: string }>();
   if (isUuid(incidentId)) {
+    const resolvedSlug = orgSlug || 'hypershop';
     return (
-      <LiveIncidentDetailView
-        orgSlug={orgSlug || 'hypershop'}
-        incidentId={incidentId!}
-      />
+      <div className="space-y-6">
+        <LiveIncidentDetailView orgSlug={resolvedSlug} incidentId={incidentId!} />
+        <IncidentGovernancePanel orgSlug={resolvedSlug} incidentId={incidentId!} isLiveMode />
+      </div>
     );
   }
   return <DemoIncidentDetailView orgSlug={orgSlug} incidentId={incidentId} />;
@@ -1259,6 +1262,7 @@ const DemoIncidentDetailView: React.FC<{
         confirmLabel={t('تایید و ثبت در پایگاه دانش', 'Approve & Publish Runbook')}
         cancelLabel={t('انصراف', 'Cancel')}
       />
+      <IncidentGovernancePanel orgSlug={org.slug} incidentId={incident.id} isLiveMode={false} />
     </div>
   );
 };
@@ -1275,11 +1279,13 @@ export const OrgPoliciesPage: React.FC = () => {
   const [dataSourceMode, setDataSourceMode] = useState<'demo' | 'api'>(() =>
     !matchesKnownDemoOrg || !isDemoOrg || apiBearerToken.trim() ? 'api' : 'demo'
   );
-  const activeApiTab = searchParams.get('tab') === 'engine' ? 'engine' : 'alert_rules';
-  const setActiveApiTab = (tab: 'alert_rules' | 'engine') => {
+  const rawTab = searchParams.get('tab');
+  const activeApiTab: 'alert_rules' | 'engine' | 'exceptions' =
+    rawTab === 'engine' ? 'engine' : rawTab === 'exceptions' ? 'exceptions' : 'alert_rules';
+  const setActiveApiTab = (tab: 'alert_rules' | 'engine' | 'exceptions') => {
     const next = new URLSearchParams(searchParams);
-    if (tab === 'engine') {
-      next.set('tab', 'engine');
+    if (tab === 'engine' || tab === 'exceptions') {
+      next.set('tab', tab);
     } else {
       next.delete('tab');
     }
@@ -1382,9 +1388,27 @@ export const OrgPoliciesPage: React.FC = () => {
             >
               {t('موتور سیاست عملیاتی (L8)', 'Operational Policy Engine (L8)')}
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeApiTab === 'exceptions'}
+              onClick={() => setActiveApiTab('exceptions')}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold border cursor-pointer ${
+                activeApiTab === 'exceptions'
+                  ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-secondary)]'
+              }`}
+            >
+              {t('استثنائات سیاست', 'Policy Exceptions')}
+            </button>
           </div>
           {activeApiTab === 'engine' ? (
             <PolicyEngineConsole
+              orgSlug={orgSlug || org.slug}
+              onSwitchToDemo={() => setDataSourceMode('demo')}
+            />
+          ) : activeApiTab === 'exceptions' ? (
+            <PolicyExceptionsPanel
               orgSlug={orgSlug || org.slug}
               onSwitchToDemo={() => setDataSourceMode('demo')}
             />

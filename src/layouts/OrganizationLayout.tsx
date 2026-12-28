@@ -36,7 +36,9 @@ import {
   Plug,
   Radar,
   RotateCcw,
+  Scale,
   ScrollText,
+  Server,
   Settings,
   Shield,
   ShieldCheck,
@@ -81,8 +83,8 @@ export const OrganizationLayout: React.FC = () => {
   const [helpOpen, setHelpOpen] = useState(false);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 
-  const { org: currentOrg, isDemoOrg, backendEntry } = useResolvedOrg(orgSlug);
-  const base = `/org/${currentOrg.slug}`;
+  const { org: currentOrg, isDemoOrg, backendEntry, isUnresolved, requestedSlug } = useResolvedOrg(orgSlug);
+  const base = `/org/${isUnresolved ? requestedSlug : currentOrg.slug}`;
 
   const unreadOrgNotifs = isDemoOrg
     ? notifications.filter(
@@ -152,6 +154,8 @@ export const OrganizationLayout: React.FC = () => {
         { to: `${base}/action-items`, icon: CheckCircle2, label: t('اقدامات اصلاحی', 'Action Items') },
         { to: `${base}/reliability`, icon: BarChart3, label: t('هوش قابلیت اطمینان', 'Reliability Intelligence') },
         { to: `${base}/services`, icon: Building2, label: t('سرویس‌ها و محیط‌ها', 'Services & Environments'), secondaryTag: demoOnlyTag },
+        { to: `${base}/assets`, icon: Server, label: t('دارایی‌ها و CMDB', 'Assets & CMDB') },
+        { to: `${base}/technical-cases`, icon: ShieldCheck, label: t('پرونده‌های فنی', 'Technical Cases') },
         { to: `${base}/dependencies`, icon: GitBranch, label: t('وابستگی سرویس‌ها و اثرگذاری', 'Service Dependencies') },
         { to: `${base}/changes`, icon: GitCommitHorizontal, label: t('تحلیل اثر تغییرات', 'Change Impact Analysis') },
         { to: `${base}/teams`, icon: Users, label: t('دپارتمان‌ها و تیم‌ها', 'Teams & Departments'), secondaryTag: demoOnlyTag },
@@ -167,6 +171,8 @@ export const OrganizationLayout: React.FC = () => {
         { to: `${base}/observability`, icon: Radar, label: t('مشاهده‌پذیری پیشرفته', 'Observability & Traces') },
         { to: `${base}/slos`, icon: Target, label: t('اهداف SLO و بودجه خطا', 'SLOs & Error Budgets') },
         { to: `${base}/policies`, icon: Sliders, label: t('قوانین هشدار', 'Alert Policies'), secondaryTag: demoOnlyTag },
+        { to: `${base}/compliance`, icon: Scale, label: t('انطباق و ریسک', 'Compliance & Risk') },
+        { to: `${base}/remediation`, icon: Shield, label: t('اصلاح کنترل‌شده', 'Controlled Remediation') },
         { to: `${base}/logs`, icon: ScrollText, label: t('لاگ‌های زنده', 'Live Logs'), secondaryTag: demoOnlyTag },
         { to: `${base}/alerts`, icon: Bell, label: t('مرکز هشدارها', 'Alerts Center'), secondaryTag: demoOnlyTag },
         {

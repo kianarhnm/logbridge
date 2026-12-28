@@ -181,6 +181,10 @@ class Control(UUIDTimestampedModel):
                 }
             )
 
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
 
 class OrganizationControlApplicability(UUIDTimestampedModel):
     """Statement of Applicability (SoA) entry per organization and control."""
@@ -297,7 +301,18 @@ class RiskAssessment(UUIDTimestampedModel):
             ),
         ]
 
+    def clean(self) -> None:
+        super().clean()
+        if not (1 <= int(self.likelihood) <= 5):
+            raise ValidationError({"likelihood": "Likelihood must be between 1 and 5."})
+        if not (1 <= int(self.impact) <= 5):
+            raise ValidationError({"impact": "Impact must be between 1 and 5."})
+        if self.asset_id is not None and self.organization_id is not None:
+            if self.asset.organization_id != self.organization_id:
+                raise ValidationError({"asset": "Asset must belong to the same organization."})
+
     def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
         self.inherent_risk_score = int(self.likelihood) * int(self.impact)
         super().save(*args, **kwargs)
 
@@ -349,6 +364,16 @@ class RiskTreatmentPlan(UUIDTimestampedModel):
     class Meta:
         db_table = "compliance_risk_treatment_plan"
 
+    def clean(self) -> None:
+        super().clean()
+        if self.risk_id is not None and self.organization_id is not None:
+            if self.risk.organization_id != self.organization_id:
+                raise ValidationError({"risk": "Risk assessment must belong to the same organization."})
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
 
 class ControlEvidenceLink(UUIDTimestampedModel):
     """Links concrete evidence artifacts (with expiry) to SoA controls."""
@@ -372,6 +397,16 @@ class ControlEvidenceLink(UUIDTimestampedModel):
 
     class Meta:
         db_table = "compliance_control_evidence_link"
+
+    def clean(self) -> None:
+        super().clean()
+        if self.soa_entry_id is not None and self.organization_id is not None:
+            if self.soa_entry.organization_id != self.organization_id:
+                raise ValidationError({"soa_entry": "SoA entry must belong to the same organization."})
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
 
     @property
     def is_expired(self) -> bool:
@@ -411,6 +446,16 @@ class ControlReviewRecord(UUIDTimestampedModel):
     class Meta:
         db_table = "compliance_control_review"
         ordering = ["-reviewed_at"]
+
+    def clean(self) -> None:
+        super().clean()
+        if self.soa_entry_id is not None and self.organization_id is not None:
+            if self.soa_entry.organization_id != self.organization_id:
+                raise ValidationError({"soa_entry": "SoA entry must belong to the same organization."})
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
 
 
 class PersonalDataBreachRecord(UUIDTimestampedModel):
@@ -469,7 +514,14 @@ class PersonalDataBreachRecord(UUIDTimestampedModel):
         db_table = "compliance_personal_data_breach"
         ordering = ["-created_at"]
 
+    def clean(self) -> None:
+        super().clean()
+        if self.incident_id is not None and self.organization_id is not None:
+            if self.incident.organization_id != self.organization_id:
+                raise ValidationError({"incident": "Incident must belong to the same organization."})
+
     def save(self, *args: Any, **kwargs: Any) -> None:
+        self.clean()
         deadline, _ = compute_conditional_gdpr_art33_deadline(
             is_personal_data_breach=self.is_personal_data_breach,
             gdpr_scope_applies=self.gdpr_scope_applies,

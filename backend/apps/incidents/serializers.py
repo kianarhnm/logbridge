@@ -64,6 +64,11 @@ class IncidentSerializer(serializers.ModelSerializer):
         read_only=True,
         allow_null=True,
     )
+    closure_verified_by_email = serializers.EmailField(
+        source="closure_verified_by.email",
+        read_only=True,
+        allow_null=True,
+    )
     linked_alert_count = serializers.SerializerMethodField()
     affected_services = serializers.SerializerMethodField()
     post_incident_review = serializers.SerializerMethodField()
@@ -113,6 +118,30 @@ class IncidentSerializer(serializers.ModelSerializer):
             "closed_at",
             "closed_by",
             "closed_by_membership",
+            "incident_category",
+            "secondary_categories",
+            "soc_tier",
+            "assigned_team_name",
+            "confidentiality_impact",
+            "integrity_impact",
+            "availability_impact",
+            "business_impact_summary",
+            "affected_stakeholders",
+            "financial_impact_band",
+            "regulatory_scope_flags",
+            "threat_category",
+            "attack_vector",
+            "ioc_summary",
+            "likelihood_score",
+            "risk_score",
+            "closure_verified_at",
+            "closure_verified_by",
+            "closure_verified_by_email",
+            "closure_verification_rationale",
+            "breach_assessment_status",
+            "applicable_regulatory_regime",
+            "breach_awareness_at",
+            "statutory_deadline_at",
             "created_at",
             "updated_at",
         ]

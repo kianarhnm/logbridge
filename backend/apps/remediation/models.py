@@ -54,6 +54,21 @@ class RemediationActionDefinition(UUIDTimestampedModel):
             ),
         ]
 
+    def clean(self) -> None:
+        super().clean()
+        if not (1 <= int(self.action_tier) <= 5):
+            raise ValidationError({"action_tier": "action_tier must be between 1 and 5."})
+        if int(self.action_tier) == 5 and self.is_enabled:
+            raise ValidationError({"is_enabled": "Tier 5 (Prohibited) actions cannot be enabled."})
+        if self.live_connector_enabled and self.adapter_name == "dry_run_simulator":
+            raise ValidationError(
+                {"live_connector_enabled": "dry_run_simulator cannot run as a live connector."}
+            )
+
+    def save(self, *args: object, **kwargs: object) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
+
 
 class RemediationExecution(UUIDTimestampedModel):
     """Immutable, idempotent remediation execution attempt with SoD and audit linkage."""
@@ -139,6 +154,25 @@ class RemediationExecution(UUIDTimestampedModel):
 
     def clean(self) -> None:
         super().clean()
+        if self.organization_id is not None:
+            if self.incident_id is not None and self.incident.organization_id != self.organization_id:
+                raise ValidationError({"incident": "Incident must belong to the same organization."})
+            if (
+                self.action_definition_id is not None
+                and self.action_definition.organization_id != self.organization_id
+            ):
+                raise ValidationError(
+                    {"action_definition": "Action definition must belong to the same organization."}
+                )
+            if self.target_asset_id is not None and self.target_asset.organization_id != self.organization_id:
+                raise ValidationError({"target_asset": "Target asset must belong to the same organization."})
+            if (
+                self.policy_evaluation_id is not None
+                and self.policy_evaluation.organization_id != self.organization_id
+            ):
+                raise ValidationError(
+                    {"policy_evaluation": "Policy evaluation must belong to the same organization."}
+                )
         if self.approved_by_id is not None and self.approved_by_id == self.requested_by_id:
             raise ValidationError(
                 {"approved_by": "Separation of duties required: requester cannot approve their own remediation."}
@@ -147,6 +181,10 @@ class RemediationExecution(UUIDTimestampedModel):
             raise ValidationError(
                 {"status": "Simulated dry-run executions MUST NOT be recorded as 'executed_live'."}
             )
+
+    def save(self, *args: object, **kwargs: object) -> None:
+        self.clean()
+        super().save(*args, **kwargs)
 
     def delete(self, *args: object, **kwargs: object) -> tuple[int, dict[str, int]]:
         raise ValidationError("Remediation execution audit records cannot be hard-deleted.")

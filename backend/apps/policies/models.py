@@ -272,6 +272,18 @@ class OperationalPolicy(UUIDTimestampedModel):
                 condition=Q(current_version__gte=1),
                 name="chk_op_policy_version_pos",
             ),
+            models.CheckConstraint(
+                condition=Q(domain__in=PolicyDomain.values),
+                name="chk_op_policy_valid_domain",
+            ),
+            models.CheckConstraint(
+                condition=Q(enforcement_mode__in=PolicyEnforcementMode.values),
+                name="chk_op_policy_valid_enf",
+            ),
+            models.CheckConstraint(
+                condition=Q(default_action_tier__gte=1, default_action_tier__lte=5),
+                name="chk_op_policy_tier_1_5",
+            ),
         ]
         indexes = [
             models.Index(
@@ -281,6 +293,10 @@ class OperationalPolicy(UUIDTimestampedModel):
             models.Index(
                 fields=["organization", "service", "status"],
                 name="idx_op_pol_org_svc_st",
+            ),
+            models.Index(
+                fields=["organization", "domain", "status"],
+                name="idx_op_pol_org_dom_st",
             ),
         ]
 
@@ -303,6 +319,33 @@ class OperationalPolicy(UUIDTimestampedModel):
             raise ValidationError({"status": f"Unsupported policy status '{self.status}'."})
         if self.severity not in LogEvent.Severity.values:
             raise ValidationError({"severity": f"Unsupported policy severity '{self.severity}'."})
+        if self.domain not in PolicyDomain.values:
+            raise ValidationError({"domain": f"Unsupported policy domain '{self.domain}'."})
+        if self.enforcement_mode not in PolicyEnforcementMode.values:
+            raise ValidationError(
+                {"enforcement_mode": f"Unsupported enforcement_mode '{self.enforcement_mode}'."}
+            )
+        if self.default_action_tier is None or not (1 <= int(self.default_action_tier) <= 5):
+            raise ValidationError({"default_action_tier": "default_action_tier must be between 1 and 5."})
+        if (
+            self.domain == PolicyDomain.REGULATORY
+            and self.is_mandatory
+            and self.status == self.Status.ENABLED
+            and not self.source_verified
+        ):
+            raise ValidationError(
+                {
+                    "source_verified": (
+                        "Unverified mandatory regulatory policies cannot be activated; verify the official source first."
+                    )
+                }
+            )
+        if (
+            self.effective_from is not None
+            and self.expires_at is not None
+            and self.expires_at <= self.effective_from
+        ):
+            raise ValidationError({"expires_at": "expires_at must be later than effective_from."})
         if self.current_version is None or self.current_version < 1:
             raise ValidationError({"current_version": "current_version must be >= 1."})
 
@@ -902,8 +945,10 @@ class PolicyException(UUIDTimestampedModel):
 
     def clean(self) -> None:
         super().clean()
+        if self.status not in self.Status.values:
+            raise ValidationError({"status": f"Unsupported exception status '{self.status}'."})
         if self.policy_id is not None:
-            if self.policy.organization_id != self.organization_id:
+            if self.organization_id is not None and self.policy.organization_id != self.organization_id:
                 raise ValidationError({"policy": "Exception policy must belong to the same organization."})
             if self.policy.domain == PolicyDomain.REGULATORY and self.policy.is_mandatory:
                 raise ValidationError(
@@ -917,6 +962,10 @@ class PolicyException(UUIDTimestampedModel):
             raise ValidationError({"reason": "Exception reason is required."})
         if not (self.compensating_controls or "").strip():
             raise ValidationError({"compensating_controls": "Compensating controls are required."})
+        if self.expires_at is None:
+            raise ValidationError({"expires_at": "Policy exceptions must specify an expiration timestamp."})
+        if self._state.adding and self.expires_at <= timezone.now():
+            raise ValidationError({"expires_at": "Policy exception expiration must be in the future."})
         if self.approved_by_id is not None and self.approved_by_id == self.requested_by_id:
             raise ValidationError(
                 {"approved_by": "Separation of duties required: requester cannot approve their own exception."}

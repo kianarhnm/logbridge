@@ -7,17 +7,33 @@ import { useAuthSession, type ResolvedOrgContext } from '../context/AuthSessionC
 import { usePlatformStore } from '../context/PlatformStoreContext';
 import type { Expert } from '../types';
 
-export function useResolvedOrg(orgSlug?: string): ResolvedOrgContext {
+export interface ExtendedResolvedOrgContext extends ResolvedOrgContext {
+  isUnresolved: boolean;
+  requestedSlug: string;
+}
+
+export function useResolvedOrg(orgSlug?: string): ExtendedResolvedOrgContext {
   const { resolveOrganizationBySlug } = useAuthSession();
   const { organizations } = usePlatformStore();
 
   const resolved = resolveOrganizationBySlug(orgSlug);
-  if (resolved) return resolved;
+  if (resolved) {
+    return {
+      ...resolved,
+      isUnresolved: false,
+      requestedSlug: orgSlug || resolved.org.slug,
+    };
+  }
+
+  const trimmedSlug = (orgSlug || '').trim();
+  const isUnresolved = Boolean(trimmedSlug);
 
   return {
     org: organizations[0],
-    isDemoOrg: true,
+    isDemoOrg: !isUnresolved,
     isBackendOrg: false,
+    isUnresolved,
+    requestedSlug: trimmedSlug || organizations[0].slug,
   };
 }
 

@@ -2,6 +2,14 @@
 
 from django.urls import path
 
+from apps.services.asset_api import (
+    AssetDetailView,
+    AssetLifecycleView,
+    AssetListCreateView,
+    AssetRelationshipListCreateView,
+    IncidentAssetLinkDeleteView,
+    IncidentAssetLinkListCreateView,
+)
 from apps.services.views import (
     DependencyImpactAnalysisView,
     DependencyTopologyView,
@@ -84,5 +92,25 @@ urlpatterns = [
         OrgDependencyHistoryView.as_view(),
         name="org-dependency-history",
     ),
+    # --- Assets / Configuration Items ---
+    path("assets/", AssetListCreateView.as_view(), name="asset-list-create"),
+    path("assets/<uuid:asset_id>/", AssetDetailView.as_view(), name="asset-detail"),
+    path("assets/<uuid:asset_id>/lifecycle/", AssetLifecycleView.as_view(), name="asset-lifecycle"),
+    path(
+        "assets/<uuid:asset_id>/relationships/",
+        AssetRelationshipListCreateView.as_view(),
+        name="asset-relationship-list-create",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/assets/",
+        IncidentAssetLinkListCreateView.as_view(),
+        name="incident-asset-list-create",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/assets/<uuid:asset_id>/",
+        IncidentAssetLinkDeleteView.as_view(),
+        name="incident-asset-delete",
+    ),
 ]
+
 
