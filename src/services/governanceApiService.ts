@@ -186,6 +186,7 @@ export interface OrganizationUsageSummaryDto {
     active_integrations: number;
     failing_integrations: number;
     active_ingestion_credentials: number;
+    active_otlp_credentials?: number;
   };
   telemetry_volume: {
     raw_records_24h: number;

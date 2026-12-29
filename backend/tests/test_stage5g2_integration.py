@@ -153,7 +153,7 @@ class Stage5G2IntegrationTests(unittest.TestCase):
         for node in tree.body:
             if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
                 continue  # module docstring
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if isinstance(node, ast.Import | ast.ImportFrom):
                 self.assertFalse(seen_non_import, f"Import after executable statement at line {node.lineno}")
             else:
                 seen_non_import = True

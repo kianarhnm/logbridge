@@ -230,6 +230,7 @@ class OrganizationUsageInfrastructureSerializer(serializers.Serializer):
     active_integrations = serializers.IntegerField()
     failing_integrations = serializers.IntegerField()
     active_ingestion_credentials = serializers.IntegerField()
+    active_otlp_credentials = serializers.IntegerField()
 
 
 class OrganizationUsageTelemetryVolumeSerializer(serializers.Serializer):

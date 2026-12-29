@@ -358,6 +358,7 @@ def get_organization_usage_summary(
             "active_integrations": int(integration_stats["active_integrations"] or 0),
             "failing_integrations": int(integration_stats["failing_integrations"] or 0),
             "active_ingestion_credentials": active_webhook_creds + active_otlp_creds,
+            "active_otlp_credentials": active_otlp_creds,
         },
         "telemetry_volume": {
             "raw_records_24h": int(raw_stats["raw_records_24h"] or 0),

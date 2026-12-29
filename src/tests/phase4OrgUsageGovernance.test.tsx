@@ -70,6 +70,7 @@ const SAMPLE_USAGE_30D = {
     active_integrations: 5,
     failing_integrations: 0,
     active_ingestion_credentials: 7,
+    active_otlp_credentials: 3,
   },
   telemetry_volume: {
     raw_records_24h: 120,
@@ -178,7 +179,21 @@ describe('Phase 4 Organization Usage Visibility & Governance Integration', () =>
 
     await waitFor(() => {
       expect(screen.getByText('3450')).toBeTruthy();
-      expect(screen.getByText('5.00 MB (120 in 24h)')).toBeTruthy();
+      expect(screen.getByText(/5\.00 MB \(120 in 24h · 200\.0 KB\)/)).toBeTruthy();
+      expect(screen.getByText(/1 suspended/i)).toBeTruthy();
+      expect(screen.getByText(/1 archived/i)).toBeTruthy();
+      expect(screen.getByText(/11 deps/i)).toBeTruthy();
+      expect(screen.getByText(/3 OTLP/i)).toBeTruthy();
+      expect(screen.getByText(/3400 processed/i)).toBeTruthy();
+      expect(screen.getByText(/42 duplicates/i)).toBeTruthy();
+      expect(screen.getByText(/48 metric series/i)).toBeTruthy();
+      expect(screen.getByText(/19 resolved\/closed/i)).toBeTruthy();
+      expect(screen.getByText(/16 rules/i)).toBeTruthy();
+      expect(screen.getByText(/2 active collabs/i)).toBeTruthy();
+      expect(screen.getByText(/7 completed/i)).toBeTruthy();
+      expect(screen.getByText('15 / 4')).toBeTruthy();
+      expect(screen.getByText(/5 denied \(30d\)/i)).toBeTruthy();
+      expect(screen.getByRole('link', { name: /Full Audit Trail/i })).toBeTruthy();
       expect(screen.getByText(/incident\.view_denied/i)).toBeTruthy();
     });
 
@@ -200,7 +215,7 @@ describe('Phase 4 Organization Usage Visibility & Governance Integration', () =>
     });
   });
 
-  it('shows restricted audit notice when audit_access_granted=false and handles 403/503 errors without silent demo fallback', async () => {
+  it('shows restricted audit notice when audit_access_granted=false and handles 403/404/500/503 errors without silent demo fallback', async () => {
     let attempt = 0;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
       attempt += 1;
@@ -208,6 +223,12 @@ describe('Phase 4 Organization Usage Visibility & Governance Integration', () =>
         return makeJsonResponse({ detail: 'Permission organization.view is required.' }, 403);
       }
       if (attempt === 2) {
+        return makeJsonResponse({ detail: 'Organization not found.' }, 404);
+      }
+      if (attempt === 3) {
+        return makeJsonResponse({ detail: 'Internal server error' }, 500);
+      }
+      if (attempt === 4) {
         return makeJsonResponse({ detail: 'Backend temporarily unavailable' }, 503);
       }
       return makeJsonResponse({
@@ -233,15 +254,24 @@ describe('Phase 4 Organization Usage Visibility & Governance Integration', () =>
     });
 
     fireEvent.click(screen.getByRole('button', { name: /Retry/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Organization not found/i)).toBeTruthy();
+    });
 
+    fireEvent.click(screen.getByRole('button', { name: /Retry/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Internal server error/i)).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Retry/i }));
     await waitFor(() => {
       expect(screen.getByText(/Backend temporarily unavailable/i)).toBeTruthy();
     });
 
     fireEvent.click(screen.getByRole('button', { name: /Retry/i }));
-
     await waitFor(() => {
       expect(screen.getByText(/Audit Visibility Restricted/i)).toBeTruthy();
+      expect(screen.queryByRole('link', { name: /Full Audit Trail/i })).toBeNull();
       expect(screen.queryByText(/Simulated subscription controls/i)).toBeNull();
     });
   });

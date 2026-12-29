@@ -29,7 +29,6 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
-
 INTERNAL_OUTBOX_EVENT_KINDS: tuple[str, ...] = (
     "outbox_enqueued",
     "outbox_delivered",

@@ -1053,19 +1053,20 @@ export const LiveOrgUsageGovernancePanel: React.FC<LivePanelProps> = ({
             {workspace.active_members}
           </p>
           <p className="text-[11px] text-[var(--text-secondary)] tabular-nums">
-            {t('عضو فعال', 'active members')} · {workspace.teams} {t('تیم', 'teams')} ·{' '}
-            {workspace.departments} {t('دپارتمان', 'departments')}
+            {t('عضو فعال', 'active members')} · {workspace.suspended_members}{' '}
+            {t('تعلیق‌شده', 'suspended')} · {workspace.pending_invitations}{' '}
+            {t('دعوت باز', 'pending invites')}
           </p>
           <p className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">
-            {workspace.pending_invitations} {t('دعوت باز', 'pending invites')} ·{' '}
-            {workspace.custom_roles} {t('نقش سفارشی', 'custom roles')}
+            {workspace.departments} {t('دپارتمان', 'depts')} · {workspace.teams}{' '}
+            {t('تیم', 'teams')} · {workspace.custom_roles} {t('نقش سفارشی', 'custom roles')}
           </p>
         </div>
 
         <div className="p-4 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-2">
           <div className="flex items-center justify-between text-[var(--text-muted)]">
             <span className="font-bold uppercase tracking-wider text-[11px]">
-              {t('سرویس‌ها و اتصال‌ها', 'Services & Integrations')}
+              {t('سرویس‌ها و اتصال‌ها', 'Infrastructure & Integrations')}
             </span>
             <Shield className="w-4 h-4 text-sky-500" />
           </div>
@@ -1073,13 +1074,23 @@ export const LiveOrgUsageGovernancePanel: React.FC<LivePanelProps> = ({
             {infrastructure.active_services}
           </p>
           <p className="text-[11px] text-[var(--text-secondary)] tabular-nums">
-            {infrastructure.total_environments} {t('محیط', 'environments')} (
+            {infrastructure.archived_services} {t('بایگانی‌شده', 'archived')} ·{' '}
+            {infrastructure.total_environments} {t('محیط', 'envs')} (
             {infrastructure.restricted_environments} {t('محدودشده', 'restricted')})
           </p>
           <p className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">
             {infrastructure.active_monitoring_modules} {t('ماژول', 'modules')} ·{' '}
-            {infrastructure.active_integrations} {t('اتصال فعال', 'active OTLP')} ·{' '}
-            {infrastructure.active_ingestion_credentials} {t('کلید', 'keys')}
+            {infrastructure.active_service_dependencies} {t('وابستگی', 'deps')} ·{' '}
+            {infrastructure.active_integrations} {t('اتصال فعال', 'active integrations')}
+            {infrastructure.failing_integrations > 0
+              ? ` · ${infrastructure.failing_integrations} ${t('خطادار', 'failing')}`
+              : ''}
+          </p>
+          <p className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">
+            {infrastructure.active_ingestion_credentials} {t('کلید دریافت', 'ingestion keys')}
+            {typeof infrastructure.active_otlp_credentials === 'number'
+              ? ` (${infrastructure.active_otlp_credentials} OTLP)`
+              : ''}
           </p>
         </div>
 
@@ -1094,12 +1105,17 @@ export const LiveOrgUsageGovernancePanel: React.FC<LivePanelProps> = ({
           </p>
           <p className="text-[11px] text-[var(--text-secondary)] tabular-nums">
             {formatPayloadBytes(telemetry.payload_bytes_window)} ({telemetry.raw_records_24h}{' '}
-            {t('در ۲۴ ساعت', 'in 24h')})
+            {t('در ۲۴ ساعت', 'in 24h')} · {formatPayloadBytes(telemetry.payload_bytes_24h)})
           </p>
           <p className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">
-            {telemetry.log_events_window} {t('لاگ', 'logs')} · {telemetry.metric_points_window}{' '}
-            {t('نقطه متریک', 'metric pts')} · {telemetry.failed_records_window}{' '}
-            {t('خطای پردازش', 'failed')}
+            {telemetry.processed_records_window} {t('پردازش‌شده', 'processed')} ·{' '}
+            {telemetry.duplicate_records_window} {t('تکراری', 'duplicates')} ·{' '}
+            {telemetry.failed_records_window} {t('خطای پردازش', 'failed')}
+          </p>
+          <p className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">
+            {telemetry.log_events_window} {t('لاگ', 'logs')} · {telemetry.metric_series_total}{' '}
+            {t('سری متریک', 'metric series')} · {telemetry.metric_points_window}{' '}
+            {t('نقطه متریک', 'metric pts')}
           </p>
         </div>
 
@@ -1113,12 +1129,18 @@ export const LiveOrgUsageGovernancePanel: React.FC<LivePanelProps> = ({
             {operations.open_incidents}
           </p>
           <p className="text-[11px] text-[var(--text-secondary)] tabular-nums">
-            {t('رخداد باز', 'open incidents')} · {operations.open_alerts}{' '}
-            {t('هشدار فعال', 'open alerts')} · {operations.active_slos} SLO
+            {t('رخداد باز', 'open incidents')} · {operations.resolved_or_closed_incidents_window}{' '}
+            {t('بسته‌شده', 'resolved/closed')} · {operations.active_slos} SLO
           </p>
           <p className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">
-            {collab.active_expert_grants} {t('مجوز متخصص فعال', 'expert grants')} ·{' '}
-            {collab.published_knowledge_articles} {t('مقاله دانش', 'KB articles')}
+            {operations.open_alerts} {t('هشدار باز', 'open alerts')} · {operations.alerts_window}{' '}
+            {t(`در ${usage.window_days} روز`, `alerts (${usage.window_days}d)`)} ·{' '}
+            {operations.active_alert_rules} {t('قاعده فعال', 'rules')}
+          </p>
+          <p className="text-[11px] font-mono text-[var(--text-muted)] tabular-nums">
+            {collab.active_collaborations} {t('همکاری فعال', 'active collabs')} ·{' '}
+            {collab.completed_collaborations_window} {t('تکمیل‌شده', 'completed')} ·{' '}
+            {collab.active_expert_grants} {t('مجوز متخصص فعال', 'expert grants')}
           </p>
         </div>
       </div>
@@ -1127,9 +1149,9 @@ export const LiveOrgUsageGovernancePanel: React.FC<LivePanelProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
           <h3 className="text-sm font-extrabold">
-            {t('حاکمیت دسترسی و سلامت خط لوله', 'Pipeline & Access Governance Posture')}
+            {t('حاکمیت دسترسی، دانش و اشتراک شواهد', 'Access Governance, Knowledge & Evidence Posture')}
           </h3>
-          <dl className="grid grid-cols-2 gap-3 text-[11px]">
+          <dl className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-[11px]">
             <div className="p-3 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
               <dt className="text-[var(--text-muted)]">
                 {t('اعطای دسترسی سرویس / محیط', 'Service / Env Access Grants')}
@@ -1166,18 +1188,39 @@ export const LiveOrgUsageGovernancePanel: React.FC<LivePanelProps> = ({
                 {collab.overdue_expert_grants}
               </dd>
             </div>
+            <div className="p-3 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+              <dt className="text-[var(--text-muted)]">
+                {t('مقالات دانش منتشرشده / عمومی', 'Published / Public KB')}
+              </dt>
+              <dd className="font-mono font-bold text-sm mt-1 tabular-nums">
+                {collab.published_knowledge_articles} / {collab.public_knowledge_articles}
+              </dd>
+            </div>
+            <div className="p-3 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+              <dt className="text-[var(--text-muted)]">
+                {t('اتصال‌های دارای خطا', 'Failing Integrations')}
+              </dt>
+              <dd
+                className={`font-mono font-bold text-sm mt-1 tabular-nums ${
+                  infrastructure.failing_integrations > 0 ? 'text-rose-600 dark:text-rose-400' : ''
+                }`}
+              >
+                {infrastructure.failing_integrations}
+              </dd>
+            </div>
           </dl>
         </div>
 
         <div className="p-5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-extrabold">
               {t('ممیزی دسترسی و رویدادهای ردشده', 'Authorization Audit & Denied Events')}
             </h3>
             {gov.audit_access_granted && (
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-3">
                 <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
                   {gov.denied_events_24h ?? 0} {t('رد در ۲۴ساعت', 'denied (24h)')} ·{' '}
+                  {gov.denied_events_window ?? 0} {t(`رد در ${usage.window_days}روز`, `denied (${usage.window_days}d)`)} ·{' '}
                   {gov.audit_events_24h ?? 0} {t('کل رویدادها', 'events (24h)')}
                 </span>
                 <Link
