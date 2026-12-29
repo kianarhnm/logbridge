@@ -1,0 +1,206 @@
+name: Generate Django Migrations (Manual Review Artifact)
+
+# Safe, manually triggered workflow to generate the missing Django 5.1 migrations
+# in the real Python/Django/PostgreSQL 16 environment, validate BOTH fresh install
+# and baseline upgrade paths, and export the generated migration files as a
+# downloadable artifact for human review on a feature branch.
+#
+# Safety guarantees:
+# - Never triggers on push or pull_request.
+# - permissions: contents: read (never commits or pushes to main).
+# - Uses only disposable runner-local PostgreSQL 16 databases.
+# - Never uses --fake migrations.
+
+on:
+  workflow_dispatch:
+    inputs:
+      apps:
+        description: "Space-separated apps to run makemigrations on (blank = all)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: generate-django-migrations
+  cancel-in-progress: false
+
+env:
+  PYTHONUNBUFFERED: "1"
+  PIP_NO_INPUT: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PIP_PROGRESS_BAR: "off"
+  DJANGO_SETTINGS_MODULE: config.settings.test
+  TEST_USE_POSTGRES: "true"
+  # Disposable runner-local CI values only (never used outside GitHub Actions).
+  POSTGRES_USER: logbridge_ci
+  POSTGRES_PASSWORD: logbridge_ci_password
+  POSTGRES_HOST: 127.0.0.1
+  POSTGRES_PORT: "5432"
+  DJANGO_SECRET_KEY: ci-ephemeral-only-migration-generation-key
+
+jobs:
+  generate-and-verify-migrations:
+    name: Generate & Verify Django 5.1 Migrations (Fresh + Upgrade PG16)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: logbridge_mig_fresh
+          POSTGRES_USER: logbridge_ci
+          POSTGRES_PASSWORD: logbridge_ci_password
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd="pg_isready -U logbridge_ci -d logbridge_mig_fresh"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+      redis:
+        image: redis:7-alpine
+        ports:
+          - "6379:6379"
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+
+    env:
+      REDIS_URL: redis://127.0.0.1:6379/0
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: backend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python from backend/.python-version
+        uses: actions/setup-python@v5
+        with:
+          python-version-file: backend/.python-version
+          cache: pip
+          cache-dependency-path: backend/requirements/*.txt
+
+      - name: Install backend dev & test dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install -r requirements/dev.txt
+          python -m pip check
+
+      - name: Snapshot pre-generation backend baseline for upgrade verification
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/logbridge_baseline_backend migration-artifacts
+          cp -a . /tmp/logbridge_baseline_backend/
+          rm -rf /tmp/logbridge_baseline_backend/migration-artifacts
+
+      - name: Create disposable upgrade PostgreSQL 16 database
+        env:
+          POSTGRES_DB: logbridge_mig_fresh
+          DATABASE_URL: postgresql://logbridge_ci:logbridge_ci_password@127.0.0.1:5432/logbridge_mig_fresh
+        run: |
+          set -euo pipefail
+          python scripts/check_ci_database_target.py --expected-db logbridge_mig_fresh
+          python - << 'EOF'
+          import os, psycopg
+
+          dsn = os.environ["DATABASE_URL"]
+          with psycopg.connect(dsn, autocommit=True) as conn:
+              with conn.cursor() as cur:
+                  cur.execute("SELECT current_setting('server_version_num')::int")
+                  ver = cur.fetchone()[0]
+                  if not (160000 <= ver < 170000):
+                      raise SystemExit(f"Expected PostgreSQL 16, got version_num={ver}")
+                  cur.execute("CREATE DATABASE logbridge_mig_upgrade")
+          print("Created disposable logbridge_mig_upgrade database on PostgreSQL 16.")
+          EOF
+
+      - name: Record makemigrations dry-run plan
+        env:
+          POSTGRES_DB: logbridge_mig_fresh
+          DATABASE_URL: postgresql://logbridge_ci:logbridge_ci_password@127.0.0.1:5432/logbridge_mig_fresh
+          TARGET_APPS: ${{ inputs.apps }}
+        run: |
+          set -euo pipefail
+          python manage.py check
+          if [[ -n "${TARGET_APPS// }" ]]; then
+            python manage.py makemigrations --dry-run --verbosity 2 ${TARGET_APPS} | tee migration-artifacts/dry-run-plan.txt
+          else
+            python manage.py makemigrations --dry-run --verbosity 2 | tee migration-artifacts/dry-run-plan.txt
+          fi
+
+      - name: Generate real Django migrations and verify zero remaining drift
+        env:
+          POSTGRES_DB: logbridge_mig_fresh
+          DATABASE_URL: postgresql://logbridge_ci:logbridge_ci_password@127.0.0.1:5432/logbridge_mig_fresh
+          TARGET_APPS: ${{ inputs.apps }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${TARGET_APPS// }" ]]; then
+            python manage.py makemigrations --noinput ${TARGET_APPS} | tee migration-artifacts/makemigrations.log
+          else
+            python manage.py makemigrations --noinput | tee migration-artifacts/makemigrations.log
+          fi
+          python manage.py makemigrations --check --dry-run
+          python manage.py showmigrations --plan | tee migration-artifacts/showmigrations-plan.txt
+
+      - name: Validate fresh PostgreSQL 16 install migration
+        env:
+          POSTGRES_DB: logbridge_mig_fresh
+          DATABASE_URL: postgresql://logbridge_ci:logbridge_ci_password@127.0.0.1:5432/logbridge_mig_fresh
+        run: |
+          set -euo pipefail
+          python scripts/check_ci_database_target.py --expected-db logbridge_mig_fresh
+          python manage.py migrate --noinput
+          python manage.py migrate --check
+          python scripts/verify_postgres_schema.py
+
+      - name: Validate existing database upgrade migration path
+        env:
+          POSTGRES_DB: logbridge_mig_upgrade
+          DATABASE_URL: postgresql://logbridge_ci:logbridge_ci_password@127.0.0.1:5432/logbridge_mig_upgrade
+        run: |
+          set -euo pipefail
+          python scripts/check_ci_database_target.py --expected-db logbridge_mig_upgrade
+          # Step 1: Initialize database strictly from prior committed migration history.
+          (cd /tmp/logbridge_baseline_backend && python manage.py migrate --noinput)
+          # Step 2: Upgrade forward using the newly generated migrations (never --fake).
+          python manage.py migrate --noinput
+          python manage.py migrate --check
+          python scripts/verify_postgres_schema.py
+
+      - name: Run Ruff on generated migrations
+        run: |
+          set -euo pipefail
+          ruff check apps/*/migrations/ 2>&1 | tee migration-artifacts/ruff-migrations.log || true
+
+      - name: Package generated migrations and git patch for review
+        run: |
+          set -euo pipefail
+          mkdir -p migration-artifacts/files
+          git status --short -- apps/*/migrations/ > migration-artifacts/git-status.txt
+          git diff -- apps/*/migrations/ > migration-artifacts/generated-migrations.patch
+          while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            if [[ -f "$file" ]]; then
+              install -D "$file" "migration-artifacts/files/$file"
+            fi
+          done < <(git ls-files --others --modified --exclude-standard -- 'apps/*/migrations/*.py')
+
+      - name: Upload generated Django migration artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-django-migrations
+          path: backend/migration-artifacts/
+          if-no-files-found: warn
+          retention-days: 14

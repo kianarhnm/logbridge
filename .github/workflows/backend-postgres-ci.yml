@@ -188,6 +188,7 @@ jobs:
             tests/test_stage5d_soc_and_intelligence.py \
             tests/test_stage5e_validation.py \
             tests/test_stage5f_unified_validation.py \
+            tests/test_stage5g1_policy_and_outbox.py \
             tests/test_observability_phase46.py \
             tests/test_telemetry.py \
             tests/test_opentelemetry_integrations.py \
