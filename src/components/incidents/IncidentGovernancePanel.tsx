@@ -46,6 +46,7 @@ import {
   verifyIncidentClosure,
 } from '../../services/incidentGovernanceApiService';
 import { StatusBadge } from '../ui/StatusBadge';
+import { IncidentOperationalIntelligencePanel } from './IncidentOperationalIntelligencePanel';
 
 interface IncidentGovernancePanelProps {
   orgSlug: string;
@@ -1249,6 +1250,13 @@ export const IncidentGovernancePanel: React.FC<IncidentGovernancePanelProps> = (
           </>
         )}
       </div>
+
+      {/* Stage 5D — SOC Operational Workflow, 7-Gate Closure Readiness & Operational Intelligence */}
+      <IncidentOperationalIntelligencePanel
+        orgSlug={orgSlug}
+        incidentId={incidentId}
+        isLiveMode={isLiveMode}
+      />
 
       {/* Connected Stage 3 Workflows */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1">

@@ -1767,6 +1767,113 @@ def update_incident_metadata(
         raise
 
 
+_SENSITIVE_CLOSURE_CATEGORIES: frozenset[str] = frozenset(
+    {"security", "privacy", "compliance", "hybrid"}
+)
+
+_UNIVERSAL_CLOSURE_GATES: frozenset[str] = frozenset(
+    {
+        "resolution_recorded",
+        "required_approvals_complete",
+        "no_unresolved_mandatory_control",
+        "no_pending_rollback_requirement",
+    }
+)
+
+
+def _enforce_incident_closure_gates(
+    *,
+    organization: Organization,
+    incident: Incident,
+) -> None:
+    """Enforce closure readiness gates inside the close_incident transaction.
+
+    Reuses apps.incidents.soc_operations.evaluate_closure_readiness so gate
+    semantics stay consistent between display and enforcement.
+
+    - Universal blockers (all incidents): resolution_recorded,
+      required_approvals_complete, no_unresolved_mandatory_control,
+      no_pending_rollback_requirement.
+    - Full 7-gate enforcement (P1 or security/privacy/compliance/hybrid):
+      also enforces required_evidence_available, policy_obligations_evaluated,
+      and required_verification_complete.
+    """
+    from apps.collaboration.models import EvidenceShare
+    from apps.incidents.soc_operations import evaluate_closure_readiness
+    from apps.policies.governance import ThreeStateResult, normalize_condition_state
+    from apps.policies.models import PolicyEvaluation
+    from apps.remediation.models import RemediationExecution
+
+    evidence_count = (
+        IncidentEvidenceItem.objects.filter(organization=organization, incident=incident).count()
+        + EvidenceShare.objects.filter(organization=organization, incident=incident).count()
+    )
+
+    eval_qs = PolicyEvaluation.objects.select_related("policy").filter(organization=organization)
+    if incident.service_id is not None:
+        eval_qs = eval_qs.filter(service_id=incident.service_id)
+    if incident.environment_id is not None:
+        eval_qs = eval_qs.filter(environment_id=incident.environment_id)
+    evaluations = list(eval_qs[:100])
+    unresolved_mandatory = 0
+    for ev in evaluations:
+        three_state = (
+            ThreeStateResult.INSUFFICIENT_DATA.value
+            if ev.evaluation_status == PolicyEvaluation.EvaluationStatus.EVALUATION_ERROR
+            else normalize_condition_state(ev.evaluation_status, ev.condition_result).value
+        )
+        if ev.policy.is_mandatory and three_state in {
+            ThreeStateResult.NOT_MET.value,
+            ThreeStateResult.INSUFFICIENT_DATA.value,
+        }:
+            unresolved_mandatory += 1
+
+    executions = list(
+        RemediationExecution.objects.select_related("action_definition")
+        .filter(organization=organization, incident=incident)[:100]
+    )
+    pending_approvals = sum(
+        1 for ex in executions if ex.status == RemediationExecution.Status.PENDING_APPROVAL
+    )
+    pending_rollbacks = sum(
+        1
+        for ex in executions
+        if ex.status == RemediationExecution.Status.FAILED and ex.action_definition.is_destructive
+    )
+
+    readiness = evaluate_closure_readiness(
+        incident_status=incident.status,
+        resolution_recorded=bool((incident.resolution_summary or "").strip()),
+        evidence_count=evidence_count,
+        pending_approval_count=pending_approvals,
+        policy_evaluation_count=len(evaluations),
+        unresolved_mandatory_control_count=unresolved_mandatory,
+        closure_verified=incident.closure_verified_at is not None,
+        pending_rollback_count=pending_rollbacks,
+    )
+
+    is_governed = (
+        incident.priority == Incident.Priority.P1
+        or getattr(incident, "incident_category", "operational") in _SENSITIVE_CLOSURE_CATEGORIES
+    )
+    enforced_blockers = (
+        list(readiness["blockers"])
+        if is_governed
+        else [b for b in readiness["blockers"] if b in _UNIVERSAL_CLOSURE_GATES]
+    )
+    if enforced_blockers:
+        check_details = {
+            c["key"]: c["detail"] for c in readiness["checks"] if c["key"] in enforced_blockers
+        }
+        raise ValidationError(
+            {
+                "closure_gates": [check_details[k] for k in enforced_blockers],
+                "blockers": enforced_blockers,
+            },
+            code="closure_gates_not_met",
+        )
+
+
 def _transition_incident_status(
     *,
     organization: Organization,
@@ -1861,6 +1968,7 @@ def _transition_incident_status(
                 timeline_type = IncidentTimelineEvent.EventType.RESOLUTION_RECORDED
                 timeline_summary = f"Incident resolved by {actor.email}."
             elif target_status == Incident.Status.CLOSED:
+                _enforce_incident_closure_gates(organization=locked_org, incident=incident)
                 incident.closed_at = now
                 incident.closed_by = actor
                 incident.closed_by_membership = actor_membership

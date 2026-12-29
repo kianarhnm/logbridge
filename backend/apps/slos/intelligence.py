@@ -639,7 +639,7 @@ def compute_slo_intelligence(
             score += 42
             sli_display = f"{snap.sli_value:.3f}%" if snap.sli_value is not None else "n/a"
             drivers.append(
-                f"SLO actively breaching objective or burn-rate threshold "
+                "SLO actively breaching objective or burn-rate threshold "
                 f"(SLI {sli_display} vs target {slo.target_pct}%)."
             )
             score_breakdown.append(
@@ -742,7 +742,7 @@ def compute_slo_intelligence(
                 rule_code="SLO_ACT_DUAL_BURN_P1",
                 title="Mitigate sustained dual-window burn",
                 detail=(
-                    f"Mitigate active failure source driving dual-window burn "
+                    "Mitigate active failure source driving dual-window burn "
                     f"(short {short_b:.2f}x, window {long_b:.2f}x)."
                 ),
                 evidence=f"burn_velocity=critical_dual_window, short={short_b:.2f}x, long={long_b:.2f}x",

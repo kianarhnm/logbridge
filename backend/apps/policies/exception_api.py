@@ -186,16 +186,16 @@ class PolicyExceptionListCreateView(APIView):
                 requested_by=request.user,
                 expires_at=data["expires_at"],
             )
-        record_authorization_audit(
-            organization=org,
-            actor=request.user,
-            action="policy_exception.requested",
-            target_type="policy_exception",
-            target_id=exc_obj.id,
-            outcome=AuthorizationAuditLog.Outcome.SUCCESS,
-            correlation_id=_corr_id(request),
-            metadata={"policy_id": str(policy.id), "expires_at": exc_obj.expires_at.isoformat()},
-        )
+            record_authorization_audit(
+                organization=org,
+                actor=request.user,
+                action="policy_exception.requested",
+                target_type="policy_exception",
+                target_id=exc_obj.id,
+                outcome=AuthorizationAuditLog.Outcome.SUCCESS,
+                correlation_id=_corr_id(request),
+                metadata={"policy_id": str(policy.id), "expires_at": exc_obj.expires_at.isoformat()},
+            )
         return Response(PolicyExceptionSerializer(exc_obj).data, status=status.HTTP_201_CREATED)
 
 
@@ -230,69 +230,70 @@ class PolicyExceptionDecideView(APIView):
         decision = serializer.validated_data["decision"]
         notes = serializer.validated_data["notes"].strip()
 
-        exc_obj = _get_exception(org, exception_id)
-        if exc_obj.status != PolicyException.Status.REQUESTED:
-            raise ValidationError(
-                {"status": [f"Only requested exceptions can be decided (current status: '{exc_obj.status}')."]}
-            )
-
-        if exc_obj.policy.domain == PolicyDomain.REGULATORY and exc_obj.policy.is_mandatory:
-            record_authorization_audit(
-                organization=org,
-                actor=request.user,
-                action="policy_exception.decision.denied",
-                target_type="policy_exception",
-                target_id=exc_obj.id,
-                outcome=AuthorizationAuditLog.Outcome.DENIED,
-                correlation_id=_corr_id(request),
-                metadata={"reason_code": "mandatory_regulatory_block"},
-            )
-            raise PermissionDenied(
-                "Mandatory legal or regulatory policies cannot be bypassed by policy exceptions.",
-                code="mandatory_regulatory_block",
-            )
-
-        if exc_obj.requested_by_id == request.user.id:
-            record_authorization_audit(
-                organization=org,
-                actor=request.user,
-                action="policy_exception.decision.denied",
-                target_type="policy_exception",
-                target_id=exc_obj.id,
-                outcome=AuthorizationAuditLog.Outcome.DENIED,
-                correlation_id=_corr_id(request),
-                metadata={"reason_code": "sod_self_approval_denied"},
-            )
-            raise PermissionDenied(
-                "Separation of duties required: requester cannot approve or reject their own exception.",
-                code="sod_self_approval_denied",
-            )
-
-        if decision == "approve" and exc_obj.expires_at <= timezone.now():
-            raise ValidationError(
-                {"expires_at": ["Cannot approve a policy exception whose expiration timestamp has already passed."]}
-            )
-
+        denied_payload: tuple[uuid.UUID, str, str] | None = None
         with transaction.atomic():
-            exc_obj.approved_by = request.user
-            exc_obj.approved_at = timezone.now()
-            exc_obj.status = (
-                PolicyException.Status.APPROVED
-                if decision == "approve"
-                else PolicyException.Status.REJECTED
+            exc_obj = (
+                PolicyException.objects.select_for_update()
+                .select_related("policy", "requested_by", "approved_by")
+                .filter(organization=org, pk=exception_id)
+                .first()
             )
-            exc_obj.save()
+            if exc_obj is None:
+                raise Http404("Policy exception not found.")
+            if exc_obj.status != PolicyException.Status.REQUESTED:
+                raise ValidationError(
+                    {"status": [f"Only requested exceptions can be decided (current status: '{exc_obj.status}')."]}
+                )
 
-        record_authorization_audit(
-            organization=org,
-            actor=request.user,
-            action=f"policy_exception.{decision}d" if decision == "approve" else "policy_exception.rejected",
-            target_type="policy_exception",
-            target_id=exc_obj.id,
-            outcome=AuthorizationAuditLog.Outcome.SUCCESS,
-            correlation_id=_corr_id(request),
-            metadata={"policy_id": str(exc_obj.policy_id), "notes": notes[:250]},
-        )
+            if exc_obj.policy.domain == PolicyDomain.REGULATORY and exc_obj.policy.is_mandatory:
+                denied_payload = (
+                    exc_obj.id,
+                    "mandatory_regulatory_block",
+                    "Mandatory legal or regulatory policies cannot be bypassed by policy exceptions.",
+                )
+            elif exc_obj.requested_by_id == request.user.id:
+                denied_payload = (
+                    exc_obj.id,
+                    "sod_self_approval_denied",
+                    "Separation of duties required: requester cannot approve or reject their own exception.",
+                )
+            else:
+                if decision == "approve" and exc_obj.expires_at <= timezone.now():
+                    raise ValidationError(
+                        {"expires_at": ["Cannot approve a policy exception whose expiration timestamp has already passed."]}
+                    )
+
+                exc_obj.approved_by = request.user
+                exc_obj.approved_at = timezone.now()
+                exc_obj.status = (
+                    PolicyException.Status.APPROVED
+                    if decision == "approve"
+                    else PolicyException.Status.REJECTED
+                )
+                exc_obj.save()
+                record_authorization_audit(
+                    organization=org,
+                    actor=request.user,
+                    action=f"policy_exception.{decision}d" if decision == "approve" else "policy_exception.rejected",
+                    target_type="policy_exception",
+                    target_id=exc_obj.id,
+                    outcome=AuthorizationAuditLog.Outcome.SUCCESS,
+                    correlation_id=_corr_id(request),
+                    metadata={"policy_id": str(exc_obj.policy_id), "notes": notes[:250]},
+                )
+        if denied_payload is not None:
+            target_id, reason_code, message = denied_payload
+            record_authorization_audit(
+                organization=org,
+                actor=request.user,
+                action="policy_exception.decision.denied",
+                target_type="policy_exception",
+                target_id=target_id,
+                outcome=AuthorizationAuditLog.Outcome.DENIED,
+                correlation_id=_corr_id(request),
+                metadata={"reason_code": reason_code},
+            )
+            raise PermissionDenied(message, code=reason_code)
         return Response(PolicyExceptionSerializer(exc_obj).data)
 
 
@@ -312,24 +313,29 @@ class PolicyExceptionRevokeView(APIView):
         serializer.is_valid(raise_exception=True)
         reason = serializer.validated_data["reason"].strip()
 
-        exc_obj = _get_exception(org, exception_id)
-        if exc_obj.status not in {PolicyException.Status.REQUESTED, PolicyException.Status.APPROVED}:
-            raise ValidationError(
-                {"status": [f"Cannot revoke exception in status '{exc_obj.status}'."]}
-            )
-
         with transaction.atomic():
+            exc_obj = (
+                PolicyException.objects.select_for_update()
+                .select_related("policy", "requested_by", "approved_by")
+                .filter(organization=org, pk=exception_id)
+                .first()
+            )
+            if exc_obj is None:
+                raise Http404("Policy exception not found.")
+            if exc_obj.status not in {PolicyException.Status.REQUESTED, PolicyException.Status.APPROVED}:
+                raise ValidationError(
+                    {"status": [f"Cannot revoke exception in status '{exc_obj.status}'."]}
+                )
             exc_obj.status = PolicyException.Status.REVOKED
             exc_obj.save()
-
-        record_authorization_audit(
-            organization=org,
-            actor=request.user,
-            action="policy_exception.revoked",
-            target_type="policy_exception",
-            target_id=exc_obj.id,
-            outcome=AuthorizationAuditLog.Outcome.SUCCESS,
-            correlation_id=_corr_id(request),
-            metadata={"policy_id": str(exc_obj.policy_id), "reason": reason[:250]},
-        )
+            record_authorization_audit(
+                organization=org,
+                actor=request.user,
+                action="policy_exception.revoked",
+                target_type="policy_exception",
+                target_id=exc_obj.id,
+                outcome=AuthorizationAuditLog.Outcome.SUCCESS,
+                correlation_id=_corr_id(request),
+                metadata={"policy_id": str(exc_obj.policy_id), "reason": reason[:250]},
+            )
         return Response(PolicyExceptionSerializer(exc_obj).data)

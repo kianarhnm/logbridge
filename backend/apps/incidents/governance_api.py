@@ -26,6 +26,10 @@ Endpoints mounted under /api/v1/organizations/<slug>/:
 - POST       incidents/<uuid:incident_id>/verify-closure/
 - GET        incidents/<uuid:incident_id>/soc-assessment/
 - POST       incidents/<uuid:incident_id>/evaluate-action-authorization/
+- GET        incidents/<uuid:incident_id>/soc-workflow/
+- POST       incidents/<uuid:incident_id>/escalations/acknowledge/
+- POST       incidents/<uuid:incident_id>/actions/<uuid:execution_id>/assess/
+- POST       incidents/<uuid:incident_id>/actions/<uuid:execution_id>/verify/
 """
 
 from __future__ import annotations
@@ -47,12 +51,22 @@ from rest_framework.views import APIView
 
 from apps.accounts.permissions import IsEligibleAccount, IsVerifiedAccount
 from apps.collaboration.models import EvidenceShare, TechnicalCase
+from apps.compliance.models import PersonalDataBreachRecord
 from apps.core.pagination import StandardResultsSetPagination
 from apps.incidents.models import (
     Incident,
     IncidentAssetLink,
     IncidentEscalationHistory,
+    IncidentEvidenceItem,
     IncidentTimelineEvent,
+)
+from apps.incidents.soc_operations import (
+    assess_action_risk,
+    assess_incident_risk,
+    build_gdpr_assessment_breakdown,
+    evaluate_closure_readiness,
+    evaluate_soc_workflow,
+    map_execution_to_lifecycle_state,
 )
 from apps.organizations.models import Organization, OrganizationMembership
 from apps.organizations.tenancy import resolve_organization_for_user
@@ -75,7 +89,7 @@ from apps.rbac.services import (
     record_authorization_audit,
 )
 from apps.remediation.models import RemediationActionDefinition, RemediationExecution
-from apps.services.models import Asset
+from apps.services.models import Asset, ServiceDependency
 
 # Fields that MUST NEVER be directly mutated through PATCH /governance/
 _PROTECTED_GOVERNANCE_FIELDS: frozenset[str] = frozenset(
@@ -525,7 +539,7 @@ class IncidentGovernanceView(APIView):
                     raise ValidationError(
                         {
                             "breach_assessment_status": [
-                                f"Invalid breach_assessment_status transition from "
+                                "Invalid breach_assessment_status transition from "
                                 f"'{incident.breach_assessment_status}' to '{new_breach_status}'."
                             ]
                         },
@@ -958,6 +972,81 @@ def _eval_to_three_state(evaluation: PolicyEvaluation) -> str:
     return normalize_condition_state(evaluation.evaluation_status, evaluation.condition_result).value
 
 
+def _validate_policy_eval_scope(policy_eval: PolicyEvaluation, incident: Incident) -> None:
+    """Reject cross-service or cross-environment PolicyEvaluation mismatches."""
+    if policy_eval.service_id is not None and policy_eval.service_id != incident.service_id:
+        raise ValidationError(
+            {
+                "policy_evaluation_id": [
+                    "PolicyEvaluation service scope does not match this incident's service."
+                ]
+            },
+            code="policy_evaluation_scope_mismatch",
+        )
+    if (
+        policy_eval.environment_id is not None
+        and incident.environment_id is not None
+        and policy_eval.environment_id != incident.environment_id
+    ):
+        raise ValidationError(
+            {
+                "policy_evaluation_id": [
+                    "PolicyEvaluation environment scope does not match this incident's environment."
+                ]
+            },
+            code="policy_evaluation_scope_mismatch",
+        )
+
+
+def _evaluate_policy_block(policy_eval: PolicyEvaluation | None) -> tuple[str | None, bool, bool]:
+    """Return (three_state, violates_mandatory_regulatory, unverified_mandatory_regulatory).
+
+    Unverified mandatory regulatory policies always fail closed.
+    """
+    if policy_eval is None:
+        return None, False, False
+    policy_state = _eval_to_three_state(policy_eval)
+    pol = policy_eval.policy
+    if pol.domain == PolicyDomain.REGULATORY and pol.is_mandatory:
+        if not pol.source_verified:
+            return policy_state, True, True
+        if (
+            pol.enforcement_mode == PolicyEnforcementMode.ENFORCE_BLOCK
+            and policy_eval.evaluation_status in _FAIL_CLOSED_EVAL_STATUSES
+        ):
+            return policy_state, True, False
+    return policy_state, False, False
+
+
+def _load_verified_execution_map(org: Organization, incident: Incident) -> dict[str, dict[str, Any]]:
+    """Read authoritative append-only action verification events for an incident."""
+    events = (
+        IncidentTimelineEvent.objects.select_related("actor")
+        .filter(
+            organization=org,
+            incident=incident,
+            event_type=IncidentTimelineEvent.EventType.NOTE_ADDED,
+            metadata__event_kind="remediation_action_verified",
+        )
+        .order_by("occurred_at", "created_at")
+    )
+    verified_map: dict[str, dict[str, Any]] = {}
+    for ev in events:
+        meta = ev.metadata if isinstance(ev.metadata, dict) else {}
+        exec_id = meta.get("execution_id")
+        if exec_id:
+            verified_map[str(exec_id)] = {
+                "verified": True,
+                "timeline_event_id": str(ev.id),
+                "verified_by_id": meta.get("verifier_id") or (str(ev.actor_id) if ev.actor_id else None),
+                "verified_by_email": meta.get("verifier_email") or (ev.actor.email if ev.actor_id else None),
+                "verified_at": meta.get("verified_at") or ev.occurred_at.isoformat(),
+                "evidence_reference": meta.get("evidence_reference", ""),
+                "rationale": meta.get("rationale", ""),
+            }
+    return verified_map
+
+
 class IncidentEvaluateActionAuthorizationSerializer(serializers.Serializer):
     """Validated non-privileged input for server-side action authorization evaluation."""
 
@@ -1005,7 +1094,7 @@ class IncidentSocAssessmentView(APIView):
 
         asset_links = list(
             IncidentAssetLink.objects.select_related("asset")
-            .filter(organization=org, incident=incident)
+            .filter(organization=org, incident=incident, asset__organization=org)
             .order_by("created_at")[:50]
         )
         canonical_modules = sorted(
@@ -1249,8 +1338,6 @@ class IncidentEvaluateActionAuthorizationView(APIView):
                 raise ValidationError({"target_asset_id": ["Asset not found in this organization."]})
 
         policy_eval = None
-        policy_state: str | None = None
-        violates_mandatory_regulatory = False
         if data["policy_evaluation_id"] is not None:
             policy_eval = (
                 PolicyEvaluation.objects.select_related("policy")
@@ -1261,15 +1348,28 @@ class IncidentEvaluateActionAuthorizationView(APIView):
                 raise ValidationError(
                     {"policy_evaluation_id": ["PolicyEvaluation not found in this organization."]}
                 )
-            policy_state = _eval_to_three_state(policy_eval)
-            pol = policy_eval.policy
-            if (
-                pol.domain == PolicyDomain.REGULATORY
-                and pol.is_mandatory
-                and pol.enforcement_mode == PolicyEnforcementMode.ENFORCE_BLOCK
-                and policy_eval.evaluation_status in _FAIL_CLOSED_EVAL_STATUSES
-            ):
-                violates_mandatory_regulatory = True
+            _validate_policy_eval_scope(policy_eval, incident)
+
+        policy_state, violates_mandatory_regulatory, unverified_mandatory_regulatory = (
+            _evaluate_policy_block(policy_eval)
+        )
+        has_required_target = (
+            action_def.target_scope_type != "asset" or target_asset is not None
+        )
+        is_within_policy_scope = bool(
+            has_required_target
+            and policy_eval is not None
+            and policy_state == ThreeStateResult.MET.value
+        )
+        if target_asset is not None and (
+            (target_asset.service_id is not None and target_asset.service_id != incident.service_id)
+            or (
+                target_asset.environment_id is not None
+                and incident.environment_id is not None
+                and target_asset.environment_id != incident.environment_id
+            )
+        ):
+            is_within_policy_scope = False
 
         now = timezone.now()
         exception_check: dict[str, Any] | None = None
@@ -1332,7 +1432,7 @@ class IncidentEvaluateActionAuthorizationView(APIView):
             requester_id=request.user.id,
             has_explicit_approval=False,
             approver_id=None,
-            is_within_policy_scope=bool(policy_eval is not None or action_def.is_enabled),
+            is_within_policy_scope=is_within_policy_scope,
             policy_allows_auto_execution=False,
             is_emergency=is_emergency,
             violates_mandatory_regulatory=violates_mandatory_regulatory,
@@ -1382,6 +1482,11 @@ class IncidentEvaluateActionAuthorizationView(APIView):
                 "requires_l3_tier": decision.requires_l3_tier,
                 "requires_sod": decision.requires_sod,
                 "violates_mandatory_regulatory": violates_mandatory_regulatory,
+                "unverified_mandatory_regulatory": unverified_mandatory_regulatory,
+                "is_within_policy_scope": is_within_policy_scope,
+                "target_scope_type": action_def.target_scope_type,
+                "has_rollback_procedure": bool((action_def.rollback_procedure or "").strip()),
+                "live_connector_enabled": bool(action_def.live_connector_enabled),
                 "emergency_requested": is_emergency,
                 "emergency_override_blocked": bool(
                     is_emergency
@@ -1399,3 +1504,658 @@ class IncidentEvaluateActionAuthorizationView(APIView):
             status=status.HTTP_200_OK,
         )
 
+
+class IncidentEscalationAcknowledgeSerializer(serializers.Serializer):
+    """Validated input for acknowledging a SOC escalation handoff."""
+
+    escalation_id = serializers.UUIDField()
+    notes = serializers.CharField(required=False, allow_blank=True, default="", max_length=1000)
+
+
+class IncidentSocWorkflowView(APIView):
+    """Return full 14-stage SOC operational workflow, risk separation, GDPR breakdown, and 7-gate closure readiness."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["IncidentGovernance"],
+        summary="Get 14-stage SOC workflow, action lifecycle states, GDPR breakdown, and 7-gate closure readiness",
+        responses={200: OpenApiResponse(description="Complete SOC operational workflow state")},
+    )
+    def get(self, request: Request, slug: str, incident_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        incident = _get_incident_for_org(org, incident_id)
+        _require_scoped_incident_perm(
+            actor=request.user,
+            organization=org,
+            incident=incident,
+            permission_code="incident.view",
+            action_label="incident.soc_workflow.view_denied",
+            correlation_id=_corr_id(request),
+        )
+
+        asset_count = IncidentAssetLink.objects.filter(organization=org, incident=incident).count()
+        technical_case_count = TechnicalCase.objects.filter(organization=org, incident=incident).count()
+        evidence_count = (
+            IncidentEvidenceItem.objects.filter(organization=org, incident=incident).count()
+            + EvidenceShare.objects.filter(organization=org, incident=incident).count()
+        )
+        escalation_count = incident.escalation_history.count()
+        acknowledged_ids = set(
+            IncidentTimelineEvent.objects.filter(
+                organization=org,
+                incident=incident,
+                event_type=IncidentTimelineEvent.EventType.NOTE_ADDED,
+                metadata__event_kind="soc_escalation_acknowledged",
+            ).values_list("metadata__escalation_id", flat=True)
+        )
+        acknowledged_ids.discard(None)
+
+        eval_qs = PolicyEvaluation.objects.select_related("policy").filter(organization=org)
+        if incident.service_id is not None:
+            eval_qs = eval_qs.filter(service_id=incident.service_id)
+        if incident.environment_id is not None:
+            eval_qs = eval_qs.filter(environment_id=incident.environment_id)
+        evaluations = list(eval_qs.order_by("-evaluated_at")[:50])
+        unresolved_mandatory = 0
+        for ev in evaluations:
+            if ev.policy.is_mandatory and _eval_to_three_state(ev) in {
+                ThreeStateResult.NOT_MET.value,
+                ThreeStateResult.INSUFFICIENT_DATA.value,
+            }:
+                unresolved_mandatory += 1
+
+        executions = list(
+            RemediationExecution.objects.select_related("action_definition", "requested_by", "approved_by")
+            .filter(organization=org, incident=incident)
+            .order_by("-created_at")[:50]
+        )
+        verified_map = _load_verified_execution_map(org, incident)
+        action_lifecycles: list[dict[str, Any]] = []
+        pending_approvals = 0
+        pending_rollbacks = 0
+        has_approved_action = False
+        has_live_execution = False
+        for ex in executions:
+            has_indep_approval = bool(
+                ex.approved_by_id is not None and ex.approved_by_id != ex.requested_by_id
+            )
+            verification_info = verified_map.get(str(ex.id))
+            is_action_verified = bool(verification_info and verification_info.get("verified"))
+            rollback_req = ex.status == RemediationExecution.Status.FAILED and ex.action_definition.is_destructive
+            mapped = map_execution_to_lifecycle_state(
+                status=ex.status,
+                action_tier=int(ex.action_tier_snapshot),
+                is_dry_run=ex.is_dry_run,
+                has_independent_approval=has_indep_approval,
+                rollback_required=rollback_req,
+                verified=is_action_verified,
+                closed=incident.status == Incident.Status.CLOSED,
+            )
+            if mapped["lifecycle_state"] == "AWAITING_APPROVAL":
+                pending_approvals += 1
+            if mapped["lifecycle_state"] in {"ROLLBACK_REQUIRED", "FAILED"}:
+                pending_rollbacks += 1
+            if has_indep_approval:
+                has_approved_action = True
+            if mapped["is_executed"]:
+                has_live_execution = True
+            action_lifecycles.append(
+                {
+                    "id": str(ex.id),
+                    "action_code": ex.action_definition.code,
+                    "action_name": ex.action_definition.name,
+                    "action_tier": int(ex.action_tier_snapshot),
+                    "action_tier_label": _ACTION_TIER_LABELS.get(int(ex.action_tier_snapshot), "Unknown"),
+                    "raw_status": ex.status,
+                    "verification": verification_info,
+                    **mapped,
+                }
+            )
+
+        breach_record = (
+            PersonalDataBreachRecord.objects.filter(organization=org, incident=incident)
+            .order_by("-created_at")
+            .first()
+        )
+        gdpr_breakdown = build_gdpr_assessment_breakdown(
+            incident_category=incident.incident_category,
+            breach_assessment_status=incident.breach_assessment_status,
+            applicable_regulatory_regime=incident.applicable_regulatory_regime,
+            breach_awareness_at=(
+                incident.breach_awareness_at.isoformat() if incident.breach_awareness_at else None
+            ),
+            statutory_deadline_at=(
+                incident.statutory_deadline_at.isoformat() if incident.statutory_deadline_at else None
+            ),
+            breach_record_present=breach_record is not None,
+            supervisory_notice_status=breach_record.supervisory_notice_status if breach_record else None,
+            art34_data_subject_notice_status=(
+                breach_record.art34_data_subject_notice_status if breach_record else None
+            ),
+        )
+
+        has_dependency_data = False
+        downstream_impacted_count = 0
+        if incident.service_id is not None:
+            dep_base = ServiceDependency.objects.filter(
+                organization=org,
+                status=ServiceDependency.Status.ACTIVE,
+                source_service__organization=org,
+                target_service__organization=org,
+            )
+            downstream_impacted_count = dep_base.filter(target_service_id=incident.service_id).count()
+            has_dependency_data = (
+                downstream_impacted_count > 0
+                or dep_base.filter(source_service_id=incident.service_id).exists()
+            )
+
+        incident_risk = assess_incident_risk(
+            severity=incident.severity,
+            incident_category=incident.incident_category,
+            confidentiality_impact=incident.confidentiality_impact,
+            integrity_impact=incident.integrity_impact,
+            availability_impact=incident.availability_impact,
+            likelihood_score=incident.likelihood_score,
+            linked_asset_count=asset_count,
+            has_dependency_data=has_dependency_data,
+            downstream_impacted_count=downstream_impacted_count,
+            mandatory_policy_issues=unresolved_mandatory,
+            evidence_count=evidence_count,
+            breach_assessment_status=incident.breach_assessment_status,
+        )
+
+        closure_readiness = evaluate_closure_readiness(
+            incident_status=incident.status,
+            resolution_recorded=bool((incident.resolution_summary or "").strip()),
+            evidence_count=evidence_count,
+            pending_approval_count=pending_approvals,
+            policy_evaluation_count=len(evaluations),
+            unresolved_mandatory_control_count=unresolved_mandatory,
+            closure_verified=incident.closure_verified_at is not None,
+            pending_rollback_count=pending_rollbacks,
+        )
+
+        workflow = evaluate_soc_workflow(
+            incident_status=incident.status,
+            incident_category=incident.incident_category,
+            soc_tier=incident.soc_tier,
+            has_assignee=incident.assigned_to_id is not None,
+            assigned_team_name=incident.assigned_team_name,
+            has_risk_inputs=incident_risk["risk_level"] != "INSUFFICIENT_DATA",
+            linked_asset_count=asset_count,
+            technical_case_count=technical_case_count,
+            policy_evaluation_count=len(evaluations),
+            action_states=[a["lifecycle_state"] for a in action_lifecycles],
+            has_approved_action=has_approved_action,
+            has_live_execution=has_live_execution,
+            evidence_count=evidence_count,
+            escalation_count=escalation_count,
+            acknowledged_escalation_count=len(acknowledged_ids),
+            closure_readiness=closure_readiness,
+        )
+
+        policy_traceability = [
+            {
+                "framework": "Organization Policy",
+                "requirement": ev.policy.source_reference or "Unmapped / internal control",
+                "control": ev.policy.name,
+                "policy_id": str(ev.policy_id),
+                "policy_domain": ev.policy.domain,
+                "is_mandatory": ev.policy.is_mandatory,
+                "incident_id": str(incident.id),
+                "three_state": _eval_to_three_state(ev),
+                "evaluated_at": ev.evaluated_at.isoformat(),
+            }
+            for ev in evaluations[:20]
+        ]
+
+        return Response(
+            {
+                "incident_id": str(incident.id),
+                "workflow": workflow,
+                "incident_risk": incident_risk,
+                "action_lifecycle": action_lifecycles,
+                "policy_traceability": policy_traceability,
+                "gdpr_assessment": gdpr_breakdown,
+                "closure_readiness": closure_readiness,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class IncidentEscalationAcknowledgeView(APIView):
+    """Record explicit SOC escalation acknowledgement without altering Action Authorization Tiers."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["IncidentGovernance"],
+        summary="Acknowledge a SOC escalation record (immutable timeline + audit log)",
+        request=IncidentEscalationAcknowledgeSerializer,
+        responses={200: OpenApiResponse(description="Escalation acknowledgement recorded")},
+    )
+    def post(self, request: Request, slug: str, incident_id: uuid.UUID) -> Response:
+        org, _ = resolve_organization_for_user(
+            user=request.user,
+            slug=slug,
+            require_operational=True,
+        )
+        serializer = IncidentEscalationAcknowledgeSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        escalation_id = serializer.validated_data["escalation_id"]
+        notes = serializer.validated_data["notes"].strip()
+
+        with transaction.atomic():
+            incident = _get_incident_for_org(org, incident_id, for_update=True)
+            _require_scoped_incident_perm(
+                actor=request.user,
+                organization=org,
+                incident=incident,
+                permission_code="soc.escalate",
+                action_label="incident.soc_escalation_ack_denied",
+                correlation_id=_corr_id(request),
+            )
+            if incident.status == Incident.Status.CLOSED:
+                raise ValidationError(
+                    {"status": ["Closed incidents are terminal and escalations cannot be acknowledged."]},
+                    code="incident_closed_immutable",
+                )
+            esc = IncidentEscalationHistory.objects.filter(
+                organization=org,
+                incident=incident,
+                pk=escalation_id,
+            ).first()
+            if esc is None:
+                raise Http404("Escalation record not found for this incident.")
+
+            already_ack = IncidentTimelineEvent.objects.filter(
+                organization=org,
+                incident=incident,
+                event_type=IncidentTimelineEvent.EventType.NOTE_ADDED,
+                metadata__event_kind="soc_escalation_acknowledged",
+                metadata__escalation_id=str(esc.id),
+            ).exists()
+            if already_ack:
+                raise ValidationError(
+                    {"escalation_id": ["This escalation has already been acknowledged."]},
+                    code="already_acknowledged",
+                )
+
+            now = timezone.now()
+            actor_membership = OrganizationMembership.objects.filter(
+                organization=org,
+                user=request.user,
+                status=OrganizationMembership.Status.ACTIVE,
+            ).first()
+            event = IncidentTimelineEvent.objects.create(
+                organization=org,
+                incident=incident,
+                actor=request.user,
+                actor_membership=actor_membership,
+                event_type=IncidentTimelineEvent.EventType.NOTE_ADDED,
+                summary=f"SOC escalation to {esc.to_soc_tier.upper()} acknowledged."[:500],
+                metadata={
+                    "event_kind": "soc_escalation_acknowledged",
+                    "escalation_id": str(esc.id),
+                    "to_soc_tier": esc.to_soc_tier,
+                    "notes": notes[:500],
+                    "action_tier_granted": False,
+                },
+                occurred_at=now,
+            )
+            record_authorization_audit(
+                organization=org,
+                actor=request.user,
+                action="incident.soc_escalation_acknowledged",
+                target_type="incident",
+                target_id=incident.id,
+                outcome=AuthorizationAuditLog.Outcome.SUCCESS,
+                correlation_id=_corr_id(request),
+                metadata={
+                    "escalation_id": str(esc.id),
+                    "to_soc_tier": esc.to_soc_tier,
+                    "action_tier_granted": False,
+                },
+            )
+
+        return Response(
+            {
+                "escalation_id": str(esc.id),
+                "timeline_event_id": str(event.id),
+                "acknowledged_by": str(request.user.id),
+                "acknowledged_at": now.isoformat(),
+                "action_tier_granted": False,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class IncidentActionAssessmentView(APIView):
+    """Evaluate separate action risk, 13-state lifecycle, and authorization decision (never executes)."""
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["IncidentGovernance"],
+        summary="Assess action risk, lifecycle state, and authorization eligibility (read-only; executed=False)",
+        responses={200: OpenApiResponse(description="Action assessment trace")},
+    )
+    def post(
+        self,
+        request: Request,
+        slug: str,
+        incident_id: uuid.UUID,
+        execution_id: uuid.UUID,
+    ) -> Response:
+        org, membership = resolve_organization_for_user(user=request.user, slug=slug)
+        incident = _get_incident_for_org(org, incident_id)
+        _require_scoped_incident_perm(
+            actor=request.user,
+            organization=org,
+            incident=incident,
+            permission_code="incident.view",
+            action_label="incident.action_assessment.denied",
+            correlation_id=_corr_id(request),
+        )
+        execution = (
+            RemediationExecution.objects.select_related(
+                "action_definition",
+                "target_asset",
+                "policy_evaluation",
+                "policy_evaluation__policy",
+                "requested_by",
+                "approved_by",
+            )
+            .filter(organization=org, incident=incident, pk=execution_id)
+            .first()
+        )
+        if execution is None:
+            raise Http404("Remediation execution record not found for this incident.")
+
+        policy_state, violates_mandatory, unverified_mandatory = _evaluate_policy_block(
+            execution.policy_evaluation
+        )
+        if execution.policy_evaluation_id is not None:
+            _validate_policy_eval_scope(execution.policy_evaluation, incident)
+
+        has_required_target = (
+            execution.action_definition.target_scope_type != "asset"
+            or execution.target_asset_id is not None
+        )
+        is_within_policy_scope = bool(
+            has_required_target
+            and execution.policy_evaluation_id is not None
+            and policy_state == ThreeStateResult.MET.value
+        )
+        if execution.target_asset_id is not None and (
+            (
+                execution.target_asset.service_id is not None
+                and execution.target_asset.service_id != incident.service_id
+            )
+            or (
+                execution.target_asset.environment_id is not None
+                and incident.environment_id is not None
+                and execution.target_asset.environment_id != incident.environment_id
+            )
+        ):
+            is_within_policy_scope = False
+
+        action_risk = assess_action_risk(
+            action_tier=int(execution.action_tier_snapshot),
+            is_destructive=execution.action_definition.is_destructive,
+            has_rollback_procedure=bool((execution.action_definition.rollback_procedure or "").strip()),
+            has_target_asset=execution.target_asset_id is not None,
+            target_scope_type=execution.action_definition.target_scope_type,
+            violates_mandatory_regulatory=violates_mandatory,
+            policy_state=policy_state,
+        )
+        has_indep_approval = bool(
+            execution.approved_by_id is not None and execution.approved_by_id != execution.requested_by_id
+        )
+        verification_info = _load_verified_execution_map(org, incident).get(str(execution.id))
+        is_action_verified = bool(verification_info and verification_info.get("verified"))
+        lifecycle = map_execution_to_lifecycle_state(
+            status=execution.status,
+            action_tier=int(execution.action_tier_snapshot),
+            is_dry_run=execution.is_dry_run,
+            has_independent_approval=has_indep_approval,
+            rollback_required=execution.status == RemediationExecution.Status.FAILED and execution.action_definition.is_destructive,
+            verified=is_action_verified,
+            closed=incident.status == Incident.Status.CLOSED,
+        )
+        actor_soc_tier = _resolve_actor_soc_tier(membership)
+        actor_permissions = frozenset(
+            get_effective_permissions(
+                request.user,
+                org,
+                resource=incident.service,
+                environment=incident.environment,
+            )
+        )
+        decision = evaluate_action_authorization(
+            action_tier=int(execution.action_tier_snapshot),
+            actor_soc_tier=actor_soc_tier,
+            actor_permissions=actor_permissions,
+            actor_id=request.user.id,
+            requester_id=execution.requested_by_id,
+            has_explicit_approval=has_indep_approval,
+            approver_id=execution.approved_by_id,
+            is_within_policy_scope=is_within_policy_scope,
+            policy_allows_auto_execution=False,
+            is_emergency=False,
+            violates_mandatory_regulatory=violates_mandatory,
+            is_platform_admin=bool(getattr(request.user, "is_superuser", False) or getattr(request.user, "is_staff", False)),
+            is_org_owner=bool(membership.is_owner),
+        )
+        return Response(
+            {
+                "execution_id": str(execution.id),
+                "action_code": execution.action_definition.code,
+                "action_tier": int(execution.action_tier_snapshot),
+                "action_risk": action_risk,
+                "lifecycle": lifecycle,
+                "verification": verification_info,
+                "authorization_decision": {
+                    "allowed": decision.allowed,
+                    "reason_code": decision.reason_code,
+                    "message": decision.message,
+                    "requires_human_approval": decision.requires_human_approval,
+                    "requires_l3_tier": decision.requires_l3_tier,
+                    "requires_sod": decision.requires_sod,
+                },
+                "policy_state": policy_state,
+                "is_within_policy_scope": is_within_policy_scope,
+                "violates_mandatory_regulatory": violates_mandatory,
+                "unverified_mandatory_regulatory": unverified_mandatory,
+                "executed": False,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class IncidentActionVerifySerializer(serializers.Serializer):
+    """Validated input for independent post-execution verification of a live remediation action."""
+
+    rationale = serializers.CharField(min_length=5, max_length=2000)
+    evidence_reference = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        default="",
+        max_length=500,
+    )
+
+
+class IncidentActionVerifyView(APIView):
+    """Independently verify a live RemediationExecution using append-only timeline + audit records.
+
+    Avoids requiring unapplied schema migrations on RemediationExecution while ensuring
+    authoritative server-side persistence, strict SoD, and rejection of dry-run or Tier 5 actions.
+    """
+
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["IncidentGovernance"],
+        summary="Independently verify a live executed remediation action (SoD enforced; rejects dry-run)",
+        request=IncidentActionVerifySerializer,
+        responses={200: OpenApiResponse(description="Persisted verification record")},
+    )
+    def post(
+        self,
+        request: Request,
+        slug: str,
+        incident_id: uuid.UUID,
+        execution_id: uuid.UUID,
+    ) -> Response:
+        org, _ = resolve_organization_for_user(
+            user=request.user,
+            slug=slug,
+            require_operational=True,
+        )
+        serializer = IncidentActionVerifySerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        rationale = serializer.validated_data["rationale"].strip()
+        evidence_reference = serializer.validated_data["evidence_reference"].strip()
+
+        denied_payload: tuple[str, str, uuid.UUID, str, str] | None = None
+        verification_record: dict[str, Any] | None = None
+
+        with transaction.atomic():
+            incident = _get_incident_for_org(org, incident_id, for_update=True)
+            if not has_permission(
+                request.user,
+                "incident.verify_closure",
+                org,
+                resource=incident.service,
+                environment=incident.environment,
+            ):
+                denied_payload = (
+                    "incident",
+                    "incident.action_verify_denied",
+                    incident.id,
+                    "permission_denied",
+                    "Missing required permission 'incident.verify_closure'.",
+                )
+            elif incident.status == Incident.Status.CLOSED:
+                raise ValidationError(
+                    {"status": ["Closed incidents are terminal and actions cannot be verified."]},
+                    code="incident_closed_immutable",
+                )
+            else:
+                execution = (
+                    RemediationExecution.objects.select_for_update()
+                    .select_related("action_definition", "requested_by", "approved_by")
+                    .filter(organization=org, incident=incident, pk=execution_id)
+                    .first()
+                )
+                if execution is None:
+                    raise Http404("Remediation execution record not found for this incident.")
+                if (
+                    int(execution.action_tier_snapshot) == int(ActionAuthorizationTier.PROHIBITED)
+                    or int(execution.action_definition.action_tier) == int(ActionAuthorizationTier.PROHIBITED)
+                ):
+                    denied_payload = (
+                        "remediation_execution",
+                        "incident.action_verify_denied",
+                        execution.id,
+                        "action_tier_prohibited",
+                        "Blocked: Tier 5 actions are unconditionally prohibited and cannot be verified.",
+                    )
+                elif execution.is_dry_run or execution.status != RemediationExecution.Status.EXECUTED_LIVE:
+                    raise ValidationError(
+                        {
+                            "status": [
+                                "Only live executed actions (status='executed_live', is_dry_run=False) "
+                                "can be verified; simulated dry-runs cannot be marked verified."
+                            ]
+                        },
+                        code="cannot_verify_non_live_action",
+                    )
+                elif request.user.id in {execution.requested_by_id, execution.approved_by_id}:
+                    denied_payload = (
+                        "remediation_execution",
+                        "incident.action_verify_sod_denied",
+                        execution.id,
+                        "sod_violation",
+                        "Separation of duties violation: the action requester or approver cannot independently verify execution.",
+                    )
+                else:
+                    existing_verified = _load_verified_execution_map(org, incident).get(str(execution.id))
+                    if existing_verified is not None:
+                        raise ValidationError(
+                            {"execution_id": ["This remediation execution has already been verified."]},
+                            code="already_verified",
+                        )
+                    now = timezone.now()
+                    actor_membership = OrganizationMembership.objects.filter(
+                        organization=org,
+                        user=request.user,
+                        status=OrganizationMembership.Status.ACTIVE,
+                    ).first()
+                    event = IncidentTimelineEvent.objects.create(
+                        organization=org,
+                        incident=incident,
+                        actor=request.user,
+                        actor_membership=actor_membership,
+                        event_type=IncidentTimelineEvent.EventType.NOTE_ADDED,
+                        summary=f"Live remediation action '{execution.action_definition.code}' independently verified."[:500],
+                        metadata={
+                            "event_kind": "remediation_action_verified",
+                            "execution_id": str(execution.id),
+                            "action_code": execution.action_definition.code,
+                            "action_tier": int(execution.action_tier_snapshot),
+                            "verifier_id": str(request.user.id),
+                            "verifier_email": request.user.email,
+                            "verified_at": now.isoformat(),
+                            "evidence_reference": evidence_reference[:500],
+                            "rationale": rationale[:500],
+                            "action_tier_granted": False,
+                        },
+                        occurred_at=now,
+                    )
+                    record_authorization_audit(
+                        organization=org,
+                        actor=request.user,
+                        action="incident.action_verified",
+                        target_type="remediation_execution",
+                        target_id=execution.id,
+                        outcome=AuthorizationAuditLog.Outcome.SUCCESS,
+                        correlation_id=_corr_id(request),
+                        metadata={
+                            "incident_id": str(incident.id),
+                            "execution_id": str(execution.id),
+                            "action_code": execution.action_definition.code,
+                            "timeline_event_id": str(event.id),
+                            "action_tier_granted": False,
+                        },
+                    )
+                    verification_record = {
+                        "execution_id": str(execution.id),
+                        "incident_id": str(incident.id),
+                        "verified": True,
+                        "timeline_event_id": str(event.id),
+                        "verified_by_id": str(request.user.id),
+                        "verified_by_email": request.user.email,
+                        "verified_at": now.isoformat(),
+                        "evidence_reference": evidence_reference,
+                        "rationale": rationale,
+                        "lifecycle_state": "VERIFIED",
+                        "action_tier_granted": False,
+                    }
+
+        if denied_payload is not None:
+            target_type, action_label, target_id, reason_code, message = denied_payload
+            record_authorization_audit(
+                organization=org,
+                actor=request.user,
+                action=action_label,
+                target_type=target_type,
+                target_id=target_id,
+                outcome=AuthorizationAuditLog.Outcome.DENIED,
+                correlation_id=_corr_id(request),
+                metadata={"reason_code": reason_code},
+            )
+            raise PermissionDenied(message, code=reason_code)
+
+        return Response(verification_record, status=status.HTTP_200_OK)

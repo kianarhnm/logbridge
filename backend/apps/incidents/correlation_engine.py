@@ -925,7 +925,7 @@ def evaluate_incident_correlation_and_rca(
                 score = 0.62 + (0.20 if same_rule else 0.0) + min(0.14, jaccard * 0.35)
                 is_duplicate_warning = True
                 supporting.append(
-                    f"Active incident on identical service/environment with overlapping signature "
+                    "Active incident on identical service/environment with overlapping signature "
                     f"(token overlap={round(jaccard * 100)}%{', same alert rule' if same_rule else ''})."
                 )
             elif other_inc.status not in Incident.ACTIVE_STATUSES and (same_rule or jaccard >= 0.40):

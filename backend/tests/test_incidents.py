@@ -2164,7 +2164,7 @@ def test_l3_investigation_context_validation() -> None:
 
     bad_ctx = owner_client.get(
         f"/api/v1/organizations/{org.slug}/incidents/{inc_id}/investigation-context/"
-        f"?traceId=eeee5555ffff6666aaaa7777bbbb0002&serviceId=bad-uuid&range=99y&evidenceId=00000000-0000-0000-0000-000000000001"
+        "?traceId=eeee5555ffff6666aaaa7777bbbb0002&serviceId=bad-uuid&range=99y&evidenceId=00000000-0000-0000-0000-000000000001"
     )
     assert bad_ctx.status_code == 200
     body = bad_ctx.json()

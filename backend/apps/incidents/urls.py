@@ -3,12 +3,17 @@
 from django.urls import path
 
 from apps.incidents.governance_api import (
+    IncidentActionAssessmentView,
+    IncidentActionVerifyView,
+    IncidentEscalationAcknowledgeView,
     IncidentEscalationsView,
     IncidentEvaluateActionAuthorizationView,
     IncidentGovernanceView,
     IncidentSocAssessmentView,
+    IncidentSocWorkflowView,
     IncidentVerifyClosureView,
 )
+from apps.incidents.intelligence_api import IncidentOperationalIntelligenceView
 from apps.incidents.views import (
     ActionItemAssignView,
     ActionItemCompleteView,
@@ -283,5 +288,30 @@ urlpatterns = [
         "incidents/<uuid:incident_id>/evaluate-action-authorization/",
         IncidentEvaluateActionAuthorizationView.as_view(),
         name="org-incident-evaluate-action-authorization",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/soc-workflow/",
+        IncidentSocWorkflowView.as_view(),
+        name="org-incident-soc-workflow",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/escalations/acknowledge/",
+        IncidentEscalationAcknowledgeView.as_view(),
+        name="org-incident-escalation-acknowledge",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/actions/<uuid:execution_id>/assess/",
+        IncidentActionAssessmentView.as_view(),
+        name="org-incident-action-assess",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/actions/<uuid:execution_id>/verify/",
+        IncidentActionVerifyView.as_view(),
+        name="org-incident-action-verify",
+    ),
+    path(
+        "incidents/<uuid:incident_id>/operational-intelligence/",
+        IncidentOperationalIntelligenceView.as_view(),
+        name="org-incident-operational-intelligence",
     ),
 ]

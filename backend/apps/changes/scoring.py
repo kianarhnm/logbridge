@@ -248,7 +248,7 @@ def classify_change_impact(
                 _make_evidence(
                     code="availability_derived_observed",
                     message=(
-                        f"Availability (derived as 100% minus observed error rate) shifted from "
+                        "Availability (derived as 100% minus observed error rate) shifted from "
                         f"{avail_cmp['baseline']}% to {avail_cmp['post']}% ({avail_delta:+.2f} pp)."
                     ),
                     source="telemetry",

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import uuid
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.http import Http404
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema
@@ -30,6 +30,7 @@ from apps.core.pagination import StandardResultsSetPagination
 from apps.incidents.models import Incident
 from apps.organizations.models import Organization, OrganizationMembership
 from apps.organizations.tenancy import resolve_organization_for_user
+from apps.policies.governance import ThreeStateResult, normalize_condition_state
 from apps.policies.models import PolicyDomain, PolicyEnforcementMode, PolicyEvaluation
 from apps.rbac.engine import get_effective_permissions, has_permission, require_permission
 from apps.rbac.governance import ActionAuthorizationTier, SOCTier
@@ -58,7 +59,13 @@ def _get_action_def(org: Organization, action_id: uuid.UUID) -> RemediationActio
 def _get_execution(org: Organization, execution_id: uuid.UUID) -> RemediationExecution:
     obj = (
         RemediationExecution.objects.select_related(
-            "incident", "action_definition", "target_asset", "requested_by", "approved_by"
+            "incident",
+            "action_definition",
+            "target_asset",
+            "policy_evaluation",
+            "policy_evaluation__policy",
+            "requested_by",
+            "approved_by",
         )
         .filter(organization=org, pk=execution_id)
         .first()
@@ -302,6 +309,25 @@ class RemediationExecutionListCreateView(APIView):
             target_asset = Asset.objects.filter(organization=org, pk=data["target_asset_id"]).first()
             if target_asset is None:
                 raise ValidationError({"target_asset_id": ["Asset not found in this organization."]})
+            if target_asset.service_id is not None and target_asset.service_id != incident.service_id:
+                raise ValidationError(
+                    {"target_asset_id": ["Target asset does not belong to this incident's service."]},
+                    code="target_asset_scope_mismatch",
+                )
+            if (
+                target_asset.environment_id is not None
+                and incident.environment_id is not None
+                and target_asset.environment_id != incident.environment_id
+            ):
+                raise ValidationError(
+                    {"target_asset_id": ["Target asset environment does not match this incident's environment."]},
+                    code="target_asset_scope_mismatch",
+                )
+        elif action_def.target_scope_type == "asset":
+            raise ValidationError(
+                {"target_asset_id": ["Asset-scoped remediation actions require an explicit target_asset_id."]},
+                code="target_asset_required",
+            )
 
         policy_eval = None
         if data["policy_evaluation_id"] is not None:
@@ -310,6 +336,39 @@ class RemediationExecutionListCreateView(APIView):
             ).first()
             if policy_eval is None:
                 raise ValidationError({"policy_evaluation_id": ["PolicyEvaluation not found in this organization."]})
+            if policy_eval.service_id is not None and policy_eval.service_id != incident.service_id:
+                raise ValidationError(
+                    {"policy_evaluation_id": ["PolicyEvaluation service scope does not match this incident's service."]},
+                    code="policy_evaluation_scope_mismatch",
+                )
+            if (
+                policy_eval.environment_id is not None
+                and incident.environment_id is not None
+                and policy_eval.environment_id != incident.environment_id
+            ):
+                raise ValidationError(
+                    {"policy_evaluation_id": ["PolicyEvaluation environment scope does not match this incident's environment."]},
+                    code="policy_evaluation_scope_mismatch",
+                )
+            if (
+                policy_eval.policy.domain == PolicyDomain.REGULATORY
+                and policy_eval.policy.is_mandatory
+                and not policy_eval.policy.source_verified
+            ):
+                record_authorization_audit(
+                    organization=org,
+                    actor=request.user,
+                    action="remediation.request.denied",
+                    target_type="policy_evaluation",
+                    target_id=policy_eval.id,
+                    outcome=AuthorizationAuditLog.Outcome.DENIED,
+                    correlation_id=_corr_id(request),
+                    metadata={"reason_code": "mandatory_regulatory_unverified"},
+                )
+                raise PermissionDenied(
+                    "Blocked: mandatory regulatory policy source is unverified; cannot proceed.",
+                    code="mandatory_regulatory_unverified",
+                )
 
         tier = int(action_def.action_tier)
         if tier == int(ActionAuthorizationTier.PROHIBITED):
@@ -339,43 +398,70 @@ class RemediationExecutionListCreateView(APIView):
             )
 
         idempotency_key = data["idempotency_key"].strip()
-        existing = RemediationExecution.objects.filter(
-            organization=org, idempotency_key=idempotency_key
-        ).first()
-        if existing is not None:
-            return Response(RemediationExecutionSerializer(existing).data, status=status.HTTP_200_OK)
-
         actor_soc_tier = _resolve_actor_soc_tier(membership)
         initial_status = (
             RemediationExecution.Status.PROPOSED
             if tier == int(ActionAuthorizationTier.RECOMMENDED)
             else RemediationExecution.Status.PENDING_APPROVAL
         )
-        with transaction.atomic():
-            execution = RemediationExecution.objects.create(
-                organization=org,
-                incident=incident,
-                action_definition=action_def,
-                target_asset=target_asset,
-                policy_evaluation=policy_eval,
-                idempotency_key=idempotency_key,
-                action_tier_snapshot=tier,
-                actor_soc_tier_snapshot=actor_soc_tier,
-                is_dry_run=data["dry_run"],
-                status=initial_status,
-                requested_by=request.user,
-                approval_rationale=data["approval_rationale"].strip(),
+        try:
+            with transaction.atomic():
+                existing = (
+                    RemediationExecution.objects.select_related("incident", "action_definition")
+                    .filter(organization=org, idempotency_key=idempotency_key)
+                    .first()
+                )
+                if existing is not None:
+                    if (
+                        existing.incident_id != incident.id
+                        or existing.action_definition_id != action_def.id
+                    ):
+                        raise ValidationError(
+                            {"idempotency_key": ["Idempotency key already belongs to a different incident or action."]},
+                            code="idempotency_key_conflict",
+                        )
+                    return Response(RemediationExecutionSerializer(existing).data, status=status.HTTP_200_OK)
+
+                execution = RemediationExecution.objects.create(
+                    organization=org,
+                    incident=incident,
+                    action_definition=action_def,
+                    target_asset=target_asset,
+                    policy_evaluation=policy_eval,
+                    idempotency_key=idempotency_key,
+                    action_tier_snapshot=tier,
+                    actor_soc_tier_snapshot=actor_soc_tier,
+                    is_dry_run=data["dry_run"],
+                    status=initial_status,
+                    requested_by=request.user,
+                    approval_rationale=data["approval_rationale"].strip(),
+                )
+                record_authorization_audit(
+                    organization=org,
+                    actor=request.user,
+                    action="remediation.requested",
+                    target_type="remediation_execution",
+                    target_id=execution.id,
+                    outcome=AuthorizationAuditLog.Outcome.SUCCESS,
+                    correlation_id=_corr_id(request),
+                    metadata={"action_code": action_def.code, "action_tier": tier, "is_dry_run": execution.is_dry_run},
+                )
+        except IntegrityError as exc:
+            existing = (
+                RemediationExecution.objects.select_related("incident", "action_definition")
+                .filter(organization=org, idempotency_key=idempotency_key)
+                .first()
             )
-        record_authorization_audit(
-            organization=org,
-            actor=request.user,
-            action="remediation.requested",
-            target_type="remediation_execution",
-            target_id=execution.id,
-            outcome=AuthorizationAuditLog.Outcome.SUCCESS,
-            correlation_id=_corr_id(request),
-            metadata={"action_code": action_def.code, "action_tier": tier, "is_dry_run": execution.is_dry_run},
-        )
+            if (
+                existing is not None
+                and existing.incident_id == incident.id
+                and existing.action_definition_id == action_def.id
+            ):
+                return Response(RemediationExecutionSerializer(existing).data, status=status.HTTP_200_OK)
+            raise ValidationError(
+                {"idempotency_key": ["Concurrent idempotency key conflict."]},
+                code="idempotency_key_conflict",
+            ) from exc
         return Response(RemediationExecutionSerializer(execution).data, status=status.HTTP_201_CREATED)
 
 
@@ -405,68 +491,92 @@ class RemediationExecutionApproveView(APIView):
     def post(self, request: Request, slug: str, execution_id: uuid.UUID) -> Response:
         org, _ = resolve_organization_for_user(user=request.user, slug=slug)
         require_permission(request.user, "action.tier.approve", org, require_operational=True)
-        execution = _get_execution(org, execution_id)
-        _require_incident_view_scope(
-            request=request,
-            organization=org,
-            incident=execution.incident,
-            action_label="remediation.approve.denied",
-        )
-        if (
-            int(execution.action_tier_snapshot) == int(ActionAuthorizationTier.PROHIBITED)
-            or int(execution.action_definition.action_tier) == int(ActionAuthorizationTier.PROHIBITED)
-        ):
-            record_authorization_audit(
-                organization=org,
-                actor=request.user,
-                action="remediation.approve.denied",
-                target_type="remediation_execution",
-                target_id=execution.id,
-                outcome=AuthorizationAuditLog.Outcome.DENIED,
-                correlation_id=_corr_id(request),
-                metadata={"reason_code": "action_tier_prohibited"},
-            )
-            raise PermissionDenied(
-                "Blocked: Tier 5 actions are unconditionally prohibited for all roles.",
-                code="action_tier_prohibited",
-            )
-        if execution.status != RemediationExecution.Status.PENDING_APPROVAL:
-            raise ValidationError(
-                {"status": [f"Only pending_approval executions can be approved (current: '{execution.status}')."]}
-            )
-        if execution.requested_by_id == request.user.id:
-            record_authorization_audit(
-                organization=org,
-                actor=request.user,
-                action="remediation.approve.denied",
-                target_type="remediation_execution",
-                target_id=execution.id,
-                outcome=AuthorizationAuditLog.Outcome.DENIED,
-                correlation_id=_corr_id(request),
-                metadata={"reason_code": "sod_self_approval_denied"},
-            )
-            raise PermissionDenied(
-                "Separation of duties required: requester cannot approve their own remediation.",
-                code="sod_self_approval_denied",
-            )
         serializer = RemediationApprovalSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        denied_payload: tuple[str, str, uuid.UUID, str, str] | None = None
         with transaction.atomic():
-            execution.approved_by = request.user
-            execution.approved_at = timezone.now()
-            execution.approval_rationale = serializer.validated_data["rationale"].strip()
-            execution.status = RemediationExecution.Status.APPROVED
-            execution.save()
-        record_authorization_audit(
-            organization=org,
-            actor=request.user,
-            action="remediation.approved",
-            target_type="remediation_execution",
-            target_id=execution.id,
-            outcome=AuthorizationAuditLog.Outcome.SUCCESS,
-            correlation_id=_corr_id(request),
-            metadata={"action_tier": execution.action_tier_snapshot},
-        )
+            execution = (
+                RemediationExecution.objects.select_for_update()
+                .select_related(
+                    "incident",
+                    "incident__service",
+                    "incident__environment",
+                    "action_definition",
+                    "target_asset",
+                    "requested_by",
+                    "approved_by",
+                )
+                .filter(organization=org, pk=execution_id)
+                .first()
+            )
+            if execution is None:
+                raise Http404("Remediation execution not found.")
+            if not has_permission(
+                request.user,
+                "incident.view",
+                org,
+                resource=execution.incident.service,
+                environment=execution.incident.environment,
+            ):
+                denied_payload = (
+                    "incident",
+                    "remediation.approve.denied",
+                    execution.incident.id,
+                    "incident_scope_denied",
+                    "Missing scoped 'incident.view' permission for this incident's service/environment.",
+                )
+            elif (
+                int(execution.action_tier_snapshot) == int(ActionAuthorizationTier.PROHIBITED)
+                or int(execution.action_definition.action_tier) == int(ActionAuthorizationTier.PROHIBITED)
+            ):
+                denied_payload = (
+                    "remediation_execution",
+                    "remediation.approve.denied",
+                    execution.id,
+                    "action_tier_prohibited",
+                    "Blocked: Tier 5 actions are unconditionally prohibited for all roles.",
+                )
+            elif execution.status != RemediationExecution.Status.PENDING_APPROVAL:
+                raise ValidationError(
+                    {"status": [f"Only pending_approval executions can be approved (current: '{execution.status}')."]}
+                )
+            elif execution.requested_by_id == request.user.id:
+                denied_payload = (
+                    "remediation_execution",
+                    "remediation.approve.denied",
+                    execution.id,
+                    "sod_self_approval_denied",
+                    "Separation of duties required: requester cannot approve their own remediation.",
+                )
+            else:
+                execution.approved_by = request.user
+                execution.approved_at = timezone.now()
+                execution.approval_rationale = serializer.validated_data["rationale"].strip()
+                execution.status = RemediationExecution.Status.APPROVED
+                execution.save()
+                record_authorization_audit(
+                    organization=org,
+                    actor=request.user,
+                    action="remediation.approved",
+                    target_type="remediation_execution",
+                    target_id=execution.id,
+                    outcome=AuthorizationAuditLog.Outcome.SUCCESS,
+                    correlation_id=_corr_id(request),
+                    metadata={"action_tier": execution.action_tier_snapshot},
+                )
+        if denied_payload is not None:
+            target_type, action_label, target_id, reason_code, message = denied_payload
+            record_authorization_audit(
+                organization=org,
+                actor=request.user,
+                action=action_label,
+                target_type=target_type,
+                target_id=target_id,
+                outcome=AuthorizationAuditLog.Outcome.DENIED,
+                correlation_id=_corr_id(request),
+                metadata={"reason_code": reason_code},
+            )
+            raise PermissionDenied(message, code=reason_code)
         return Response(RemediationExecutionSerializer(execution).data)
 
 
@@ -509,15 +619,57 @@ class RemediationExecutionDryRunView(APIView):
         )
         actor_soc_tier = _resolve_actor_soc_tier(membership)
         violates_mandatory = False
+        policy_state_value: str | None = None
+        policy_scope_matches = False
         if execution.policy_evaluation_id is not None:
-            pol = execution.policy_evaluation.policy
+            ev = execution.policy_evaluation
+            if ev.service_id is not None and ev.service_id != execution.incident.service_id:
+                raise ValidationError(
+                    {"policy_evaluation": ["PolicyEvaluation service scope does not match this incident's service."]},
+                    code="policy_evaluation_scope_mismatch",
+                )
             if (
-                pol.domain == PolicyDomain.REGULATORY
-                and pol.is_mandatory
-                and pol.enforcement_mode == PolicyEnforcementMode.ENFORCE_BLOCK
-                and execution.policy_evaluation.evaluation_status in _FAIL_CLOSED_EVAL_STATUSES
+                ev.environment_id is not None
+                and execution.incident.environment_id is not None
+                and ev.environment_id != execution.incident.environment_id
             ):
-                violates_mandatory = True
+                raise ValidationError(
+                    {"policy_evaluation": ["PolicyEvaluation environment scope does not match this incident's environment."]},
+                    code="policy_evaluation_scope_mismatch",
+                )
+            policy_state_value = (
+                ThreeStateResult.INSUFFICIENT_DATA.value
+                if ev.evaluation_status == PolicyEvaluation.EvaluationStatus.EVALUATION_ERROR
+                else normalize_condition_state(ev.evaluation_status, ev.condition_result).value
+            )
+            policy_scope_matches = policy_state_value == ThreeStateResult.MET.value
+            pol = ev.policy
+            if pol.domain == PolicyDomain.REGULATORY and pol.is_mandatory:
+                if not pol.source_verified:
+                    violates_mandatory = True
+                elif (
+                    pol.enforcement_mode == PolicyEnforcementMode.ENFORCE_BLOCK
+                    and ev.evaluation_status in _FAIL_CLOSED_EVAL_STATUSES
+                ):
+                    violates_mandatory = True
+
+        has_required_target = (
+            execution.action_definition.target_scope_type != "asset"
+            or execution.target_asset_id is not None
+        )
+        is_within_policy_scope = bool(has_required_target and policy_scope_matches)
+        if execution.target_asset_id is not None and (
+            (
+                execution.target_asset.service_id is not None
+                and execution.target_asset.service_id != execution.incident.service_id
+            )
+            or (
+                execution.target_asset.environment_id is not None
+                and execution.incident.environment_id is not None
+                and execution.target_asset.environment_id != execution.incident.environment_id
+            )
+        ):
+            is_within_policy_scope = False
 
         # Idempotent call: delegate core tier/SoD/audit enforcement to execute_remediation_request.
         sim_key = f"{execution.idempotency_key}:run"
@@ -533,8 +685,7 @@ class RemediationExecutionDryRunView(APIView):
             requested_by=execution.requested_by,
             approved_by=execution.approved_by,
             approval_rationale=execution.approval_rationale,
-            is_within_policy_scope=execution.policy_evaluation_id is not None
-            or execution.action_definition.is_enabled,
+            is_within_policy_scope=is_within_policy_scope,
             policy_allows_auto_execution=False,
             is_emergency=False,
             violates_mandatory_regulatory=violates_mandatory,
