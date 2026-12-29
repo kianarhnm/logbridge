@@ -28,7 +28,11 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.accounts.permissions import IsEligibleAccount, IsVerifiedAccount
-from apps.compliance.governance import can_activate_regulatory_control
+from apps.compliance.governance import (
+    can_activate_regulatory_control,
+    evaluate_gdpr_breach_obligations,
+    serialize_framework_catalog,
+)
 from apps.compliance.models import (
     ComplianceFramework,
     Control,
@@ -405,6 +409,7 @@ class ControlReviewCreateSerializer(serializers.Serializer):
 class PersonalDataBreachSerializer(serializers.ModelSerializer):
     incident_title = serializers.CharField(source="incident.title", read_only=True)
     assessed_by_email = serializers.EmailField(source="assessed_by.email", read_only=True)
+    obligation_assessment = serializers.SerializerMethodField()
 
     class Meta:
         model = PersonalDataBreachRecord
@@ -424,12 +429,31 @@ class PersonalDataBreachSerializer(serializers.ModelSerializer):
             "art34_data_subject_notice_status",
             "affected_data_summary",
             "containment_and_remediation",
+            "obligation_assessment",
             "assessed_by",
             "assessed_by_email",
             "created_at",
             "updated_at",
         ]
         read_only_fields = fields
+
+    def get_obligation_assessment(self, obj: PersonalDataBreachRecord) -> dict[str, Any]:
+        assessment = evaluate_gdpr_breach_obligations(
+            is_personal_data_breach=obj.is_personal_data_breach,
+            gdpr_scope_applies=obj.gdpr_scope_applies,
+            risk_to_rights_and_freedoms=obj.risk_to_rights_and_freedoms,
+            high_risk_to_individuals=obj.high_risk_to_individuals,
+            awareness_at=obj.awareness_at,
+            affected_data_summary=obj.affected_data_summary,
+            art33_decision_rationale=obj.art33_decision_rationale,
+        )
+        return {
+            "art33_5_internal_register_required": assessment.art33_5_internal_register_required,
+            "art33_supervisory_notification_state": assessment.art33_supervisory_notification_state,
+            "art34_data_subject_communication_state": assessment.art34_data_subject_communication_state,
+            "missing_fields": list(assessment.missing_fields),
+            "rationale": assessment.rationale,
+        }
 
 
 class PersonalDataBreachWriteSerializer(serializers.Serializer):
@@ -480,6 +504,28 @@ class ComplianceFrameworkListView(APIView):
         paginator = StandardResultsSetPagination()
         page = paginator.paginate_queryset(qs, request)
         return paginator.get_paginated_response(ComplianceFrameworkSerializer(page, many=True).data)
+
+
+class ComplianceRegistryCatalogView(APIView):
+    permission_classes = [IsAuthenticated, IsEligibleAccount, IsVerifiedAccount]
+
+    @extend_schema(
+        tags=["Compliance"],
+        summary="Read-only canonical regulatory source registry metadata (no certification claims)",
+    )
+    def get(self, request: Request, slug: str) -> Response:
+        org, _ = resolve_organization_for_user(user=request.user, slug=slug)
+        require_permission(request.user, "compliance.view", org, require_operational=False)
+        return Response(
+            {
+                "organization": org.slug,
+                "certification_disclaimer": (
+                    "LogBridge supports organizational governance workflows and evidence traceability. "
+                    "It does NOT claim ISO/IEC 27001 certification, NIST certification, or AFTA compliance."
+                ),
+                "frameworks": serialize_framework_catalog(),
+            }
+        )
 
 
 class ComplianceControlListView(APIView):

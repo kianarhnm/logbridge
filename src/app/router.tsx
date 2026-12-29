@@ -178,6 +178,16 @@ const OrgTechnicalCasesPage = lazyWithRetry(() =>
 const OrgCompliancePage = lazyWithRetry(() =>
   import('../pages/organization/OrgCompliancePage').then((m) => ({ default: m.OrgCompliancePage }))
 );
+const OrgSecurityOperationsPage = lazyWithRetry(() =>
+  import('../pages/organization/OrgSecurityOperationsPage').then((m) => ({
+    default: m.OrgSecurityOperationsPage,
+  }))
+);
+const PublicSecurityDemoPage = lazyWithRetry(() =>
+  import('../pages/organization/OrgSecurityOperationsPage').then((m) => ({
+    default: m.PublicSecurityDemoPage,
+  }))
+);
 const OrgRemediationPage = lazyWithRetry(() =>
   import('../pages/organization/OrgRemediationPage').then((m) => ({ default: m.OrgRemediationPage }))
 );
@@ -356,6 +366,7 @@ export const AppRoutes: React.FC = () => (
         <Route path="/experts" element={<ExpertNetworkPage />} />
         <Route path="/docs" element={<PublicDocsPage />} />
         <Route path="/docs/:docId" element={<PublicDocsPage />} />
+        <Route path="/security-demo" element={<PublicSecurityDemoPage />} />
         <Route path="/dossier" element={<BusinessDossierPage />} />
         <Route path="/dossier/:phaseSlug" element={<BusinessDossierPage />} />
         <Route path="/pricing" element={<PricingPage />} />
@@ -399,6 +410,7 @@ export const AppRoutes: React.FC = () => (
         <Route path="assets" element={<OrgAssetsPage />} />
         <Route path="technical-cases" element={<OrgTechnicalCasesPage />} />
         <Route path="compliance" element={<OrgCompliancePage />} />
+        <Route path="security-ops" element={<OrgSecurityOperationsPage />} />
         <Route path="remediation" element={<OrgRemediationPage />} />
         <Route path="dependencies" element={<OrgDependenciesPage />} />
         <Route path="changes" element={<OrgChangesPage />} />

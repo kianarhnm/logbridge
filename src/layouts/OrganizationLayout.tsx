@@ -132,6 +132,13 @@ export const OrganizationLayout: React.FC = () => {
       badge: openIncidentsCount > 0 ? String(openIncidentsCount) : undefined,
     },
     {
+      to: `${base}/security-ops`,
+      icon: Shield,
+      label: t('عملیات امنیت', 'Security Operations'),
+      matchPrefixes: [`${base}/security-ops`],
+      secondaryTag: t('شبیه‌ساز', 'Sim'),
+    },
+    {
       to: `${base}/expert-requests`,
       icon: ShieldCheck,
       label: t('همکاری با متخصصان', 'Expert Collaboration'),

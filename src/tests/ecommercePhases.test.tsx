@@ -97,7 +97,8 @@ describe('University of Yazd 4-Phase E-Commerce Project (71 Assessment Component
   it('exposes dual navigation paths (Business Dossier & MVP) from Landing Page and Public Header', () => {
     renderAt('/');
     expect(screen.getAllByRole('link', { name: /Business Dossier/i }).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByRole('link', { name: /Explore Interactive Demo/i })).toBeTruthy();
+    expect(screen.getByRole('link', { name: /Explore Security Operations Demo/i })).toBeTruthy();
+    expect(screen.getByRole('link', { name: /Open Interactive Demo/i })).toBeTruthy();
     expect(screen.getByRole('link', { name: /4-Phase Dossier & Rubric/i })).toBeTruthy();
   });
 

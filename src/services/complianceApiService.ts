@@ -173,10 +173,41 @@ export interface PersonalDataBreachRecordDto {
   art34_data_subject_notice_status: 'not_required' | 'pending' | 'planned' | 'sent';
   affected_data_summary: string;
   containment_and_remediation: string;
+  obligation_assessment?: {
+    art33_5_internal_register_required: boolean;
+    art33_supervisory_notification_state: 'not_applicable' | 'not_required' | 'required' | 'insufficient_data';
+    art34_data_subject_communication_state: 'not_applicable' | 'not_required' | 'required' | 'insufficient_data';
+    missing_fields: string[];
+    rationale: string;
+  };
   assessed_by: string;
   assessed_by_email: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface ComplianceRegistryCatalogEntryDto {
+  framework_code: string;
+  framework_name: string;
+  official_document_title: string;
+  issuing_authority: string;
+  version: string;
+  publication_date: string;
+  official_source_url: string;
+  category: 'isms' | 'guidance' | 'regulation' | 'national_directive';
+  mandate_type: string;
+  verification_status: 'verified' | 'unverified';
+  last_reviewed_date: string;
+  applicability_conditions: string;
+  certification_claim_allowed: boolean;
+  evidence_requirements: string[];
+  limitations: string;
+}
+
+export interface ComplianceRegistryCatalogDto {
+  organization: string;
+  certification_disclaimer: string;
+  frameworks: ComplianceRegistryCatalogEntryDto[];
 }
 
 export const listComplianceFrameworks = (
@@ -186,6 +217,15 @@ export const listComplianceFrameworks = (
 ) =>
   enterpriseRequestJson<PaginatedResponse<ComplianceFrameworkDto>>(
     `${orgApiPrefix(orgSlug)}/compliance/frameworks/${buildQueryString({ page })}`,
+    options
+  );
+
+export const getComplianceRegistryCatalog = (
+  orgSlug: string,
+  options: BackendApiClientOptions
+) =>
+  enterpriseRequestJson<ComplianceRegistryCatalogDto>(
+    `${orgApiPrefix(orgSlug)}/compliance/registry-catalog/`,
     options
   );
 

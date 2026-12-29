@@ -57,6 +57,7 @@ import {
   verifyRegulatorySource,
 } from '../../services/complianceApiService';
 import { EnterpriseApiError, isValidSha256Hex } from '../../services/enterpriseApiClient';
+import { CANONICAL_FRAMEWORK_REGISTRY } from '../../data/socRegulatoryRegistryData';
 
 type ComplianceTab = 'frameworks' | 'sources' | 'soa' | 'risks' | 'breaches';
 
@@ -486,12 +487,46 @@ export const OrgCompliancePage: React.FC = () => {
       </div>
 
       {dataSourceMode === 'demo' && (
-        <DemoNotice
-          text={t(
-            'حالت محیط دمو فعال است. داده‌های انطباق و دفتر نشت تنها در حالت API زنده از بکند واقعی خوانده و ثبت می‌شوند.',
-            'Demo Sandbox active. Switch to Live Backend API to manage real frameworks, regulatory source verification, SoA, risks, RTPs, and GDPR breach records.'
-          )}
-        />
+        <div className="space-y-4">
+          <DemoNotice
+            text={t(
+              'حالت محیط دمو فعال است. داده‌های عملیاتی انطباق و دفتر نشت تنها در حالت API زنده از بکند واقعی خوانده و ثبت می‌شوند.',
+              'Demo Sandbox active. Switch to Live Backend API to manage tenant frameworks, regulatory source verification, SoA, risks, RTPs, and GDPR breach records.'
+            )}
+          />
+          <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] overflow-hidden">
+            <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-[var(--text-primary)]">
+                {t('کاتالوگ مرجع چارچوب‌ها (فقط خواندنی)', 'Canonical Regulatory Registry Reference (Read-Only)')}
+              </span>
+              <span className="text-[var(--text-secondary)]">
+                {t('بدون ادعای گواهینامه ISO/NIST/AFTA', 'No certification claims')}
+              </span>
+            </div>
+            <div className="divide-y divide-[var(--border-subtle)] text-xs">
+              {CANONICAL_FRAMEWORK_REGISTRY.map((fw) => (
+                <div key={fw.frameworkCode} className="p-4 space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-[var(--text-primary)]">{fw.frameworkName}</span>
+                    <span
+                      className={`font-mono text-[11px] font-semibold ${
+                        fw.verificationStatus === 'verified'
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-amber-800 dark:text-amber-300'
+                      }`}
+                    >
+                      {fw.verificationStatus.toUpperCase()}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[var(--text-secondary)]">
+                    {fw.issuingAuthority} · {fw.version} · {fw.publicationDate}
+                  </p>
+                  <p className="text-[11px] text-[var(--text-muted)]">{fw.limitations}</p>
+                </div>
+              ))}
+            </div>
+          </section>
+        </div>
       )}
 
       {dataSourceMode === 'api' && errorMessage && (
@@ -873,6 +908,13 @@ export const OrgCompliancePage: React.FC = () => {
                       <p className="text-[11px] font-mono text-[var(--text-muted)]">
                         PII={String(b.is_personal_data_breach)} · GDPR={String(b.gdpr_scope_applies)} · Risk={String(b.risk_to_rights_and_freedoms)} · HighRisk={String(b.high_risk_to_individuals)}
                       </p>
+                      {b.obligation_assessment && (
+                        <p className="text-[11px] text-[var(--text-secondary)]">
+                          Art. 33(5) Register: <strong>{b.obligation_assessment.art33_5_internal_register_required ? 'Required' : 'Not Triggered'}</strong>{' '}
+                          · Art. 33 Supervisory: <strong>{b.obligation_assessment.art33_supervisory_notification_state}</strong>{' '}
+                          · Art. 34 Data Subject: <strong>{b.obligation_assessment.art34_data_subject_communication_state}</strong>
+                        </p>
+                      )}
                       {b.art33_decision_rationale && <p>{b.art33_decision_rationale}</p>}
                     </div>
                   ))}

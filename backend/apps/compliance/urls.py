@@ -5,6 +5,7 @@ from django.urls import path
 from apps.compliance.api import (
     ComplianceControlListView,
     ComplianceFrameworkListView,
+    ComplianceRegistryCatalogView,
     PersonalDataBreachDetailView,
     PersonalDataBreachListCreateView,
     RegulatorySourceListCreateView,
@@ -20,6 +21,7 @@ from apps.compliance.api import (
 
 urlpatterns = [
     path("compliance/frameworks/", ComplianceFrameworkListView.as_view(), name="compliance-framework-list"),
+    path("compliance/registry-catalog/", ComplianceRegistryCatalogView.as_view(), name="compliance-registry-catalog"),
     path("compliance/controls/", ComplianceControlListView.as_view(), name="compliance-control-list"),
     path("compliance/sources/", RegulatorySourceListCreateView.as_view(), name="compliance-source-list-create"),
     path(

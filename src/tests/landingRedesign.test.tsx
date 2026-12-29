@@ -159,7 +159,8 @@ describe('Landing Page Operational Flow & Architecture Redesign', () => {
     await waitFor(() => {
       expect(document.documentElement.getAttribute('dir')).toBe('ltr');
     });
-    expect(screen.getByRole('link', { name: /Explore Interactive Demo/i })).toBeTruthy();
+    expect(screen.getByRole('link', { name: /Explore Security Operations Demo/i })).toBeTruthy();
+    expect(screen.getByRole('link', { name: /Open Interactive Demo/i })).toBeTruthy();
     expect(screen.getByRole('link', { name: /Create Org Workspace/i })).toBeTruthy();
     expect(screen.getByRole('link', { name: /Apply as Expert/i })).toBeTruthy();
   });

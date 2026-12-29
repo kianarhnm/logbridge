@@ -10,8 +10,8 @@ LogBridge is a full-stack SaaS platform combining unified infrastructure/applica
 
 LogBridge operates across **four isolated application environments** defined in `src/app/router.tsx`:
 
-1. **Public Website & E-Commerce Dossier** (`/`, `/features`, `/how-it-works`, `/domains`, `/experts`, `/docs`, `/dossier`, `/pricing`, `/login`, `/signup`)
-2. **Organization Console** (`/org/:orgSlug/...`) — monitoring, live logs, alerts, observability, incidents, action items, reliability intelligence, policy engine, SLO governance, sanitization, expert requests, collaboration, services, dependencies, changes, integrations, teams/RBAC, analytics, billing, and audit logs
+1. **Public Website, Security Demo & E-Commerce Dossier** (`/`, `/security-demo`, `/features`, `/how-it-works`, `/domains`, `/experts`, `/docs`, `/dossier`, `/pricing`, `/login`, `/signup`)
+2. **Organization Console** (`/org/:orgSlug/...`) — monitoring, live logs, alerts, observability, incidents, security operations demo (`security-ops`), action items, reliability intelligence, policy engine, compliance & GDPR register, SLO governance, sanitization, expert requests, collaboration, services, dependencies, changes, integrations, teams/RBAC, analytics, billing, and audit logs
 3. **Expert Workspace** (`/expert/...`) — profile, skills, employment, credentials, opportunities, proposals, projects, collaboration, messages, resolution reports, reviews, and earnings
 4. **Platform Admin Console** (`/admin/...`) — organizations/users, expert verification, marketplace operations, disputes, revenue analytics, audit events, consented support access, platform config, and runtime observability
 
@@ -53,7 +53,7 @@ LogBridge is structured as a decoupled **React SPA frontend** and a **Django / D
                        │ Prod origin: VITE_API_BASE_URL
 ┌──────────────────────▼────────────────────────┐
 │  Django 5.1 + DRF Modular Monolith (backend/) │
-│  16 Domain Apps · RequestObservabilityMW      │
+│  18 Domain Apps · RequestObservabilityMW      │
 │  Health: GET /api/health/                     │
 └──────────┬───────────────────────┬────────────┘
            │                       │
@@ -114,8 +114,8 @@ LogBridge is structured as a decoupled **React SPA frontend** and a **Django / D
 5. `security` — Independent security module (IAM, WAF, anomaly/audit events).
 6. `storage_backup` — Disk capacity, object storage health, snapshots, and backup verification.
 
-### 16 Backend Django Apps (`backend/apps/`)
-`accounts`, `alerts`, `analytics`, `changes`, `collaboration`, `core`, `incidents`, `integrations`, `monitoring`, `organizations`, `platform_admin`, `policies`, `rbac`, `services`, `slos`, `telemetry`.
+### 18 Backend Django Apps (`backend/apps/`)
+`accounts`, `alerts`, `analytics`, `changes`, `collaboration`, `compliance`, `core`, `incidents`, `integrations`, `monitoring`, `organizations`, `platform_admin`, `policies`, `rbac`, `remediation`, `services`, `slos`, `telemetry`.
 
 ---
 
@@ -125,11 +125,19 @@ LogBridge is structured as a decoupled **React SPA frontend** and a **Django / D
 .
 ├── .env.example                       # Frontend env template
 ├── .github/workflows/
-│   ├── backend-postgres-ci.yml        # PostgreSQL 16 backend CI (untouched)
+│   ├── backend-postgres-ci.yml        # PostgreSQL 16 backend CI
+│   ├── generate-django-migrations.yml # Manual migration generation workflow
 │   └── frontend-ci.yml                # Bun frontend CI (typecheck, tests, build)
 ├── AI_DISCLOSURE.md                   # Academic AI usage disclosure
+├── DEMO_DATA_AND_SIMULATION_BOUNDARIES.md
+├── FRAMEWORK_ALIGNMENT_MATRIX.md
+├── POLICY_ENGINE_EVALUATION_SPEC.md
+├── PRODUCT_CAPABILITY_AND_EVIDENCE_MATRIX.md
 ├── README.md                          # Project documentation (this file)
+├── REGULATORY_CONTROL_TRACEABILITY.md
 ├── RELEASE_HANDOFF.md                 # Historical release snapshot (2026-12-19)
+├── SECURITY_INCIDENT_SCENARIOS.md
+├── SECURITY_OPERATIONS_DEMO.md
 ├── bun.lock                           # Authoritative frontend lockfile
 ├── index.html
 ├── package.json
@@ -137,30 +145,30 @@ LogBridge is structured as a decoupled **React SPA frontend** and a **Django / D
 ├── vercel.json                        # Frontend SPA Vercel rewrite config
 ├── vite.config.ts
 ├── src/
-│   ├── app/router.tsx                 # 4-environment route map
+│   ├── app/router.tsx                 # 4-environment route map (incl. /security-demo & /org/:orgSlug/security-ops)
 │   ├── components/                    # Shared UI, guards, layout components
 │   ├── context/PlatformStoreContext.tsx
-│   ├── data/ecommerceDossierData.ts   # Business dossier, 7 competitors, SC-01..SC-10
+│   ├── data/                          # Business dossier, regulatory registry, HyperShop SOC demo
 │   ├── demo/seedData.ts               # Synthetic demo organizations & accounts
 │   ├── pages/
-│   │   ├── public/                    # Landing, docs, auth, BusinessDossierPage
-│   │   ├── organization/              # L0–L8 org console pages
+│   │   ├── public/                    # Landing, Security Demo, docs, auth, BusinessDossierPage
+│   │   ├── organization/              # L0–L8 org console, Compliance & Security Operations pages
 │   │   ├── expert/                    # Expert workspace pages
 │   │   └── admin/                     # Platform admin console pages
-│   ├── services/                      # Sanitization, policy, workflow, RBAC, scenarios, APIs
-│   ├── tests/                         # 34 Vitest test files + runTests.ts
+│   ├── services/                      # Sanitization, policy, workflow, RBAC, SOC demo runner, APIs
+│   ├── tests/                         # Vitest test suite + runTests.ts
 │   └── types/                         # Shared TypeScript domain contracts
 └── backend/
     ├── .env.example                   # Backend env template
     ├── .python-version                # 3.12
     ├── pyproject.toml                 # Dependencies, Ruff, Pytest, Vercel entrypoint
     ├── vercel.json                    # Django Vercel config
-    ├── apps/                          # 16 modular-monolith Django apps
+    ├── apps/                          # 18 modular-monolith Django apps
     ├── config/                        # Settings (base/dev/test/prod), urls, wsgi
     ├── docs/DEPLOYMENT_AND_OPERATIONS.md
     ├── requirements/                  # base.txt, dev.txt, prod.txt
     ├── scripts/                       # check_ci_database_target.py, verify_postgres_schema.py
-    └── tests/                         # 29 test_*.py files (+1 in apps/services/tests/)
+    └── tests/                         # Django pytest + pure-Python unittest suites
 ```
 
 > **Note on root-level duplicate & legacy files**: Seven older diverging root-level files (`apiConfig.ts`, `collaborationApiService.ts`, `incidentApiService.ts`, `otelApiService.ts`, `base.py`, `prod.py`, `prod.txt`) remain untouched for historical archive continuity and are not imported by active builds. Root `pyproject.toml` is an identical copy of `backend/pyproject.toml` (also kept untouched; backend tooling and Vercel read `backend/pyproject.toml`).
@@ -411,6 +419,8 @@ The repository includes dual Vercel configuration files for decoupled hosting (s
 - **No committed Python lockfile**: `backend/requirements/*.txt` uses bounded version ranges (CI logs `pip-freeze.txt` for auditability).
 - **Non-blocking Vite warning**: `vite.config.ts` emits a minor `configLoader: 'native'` warning regarding `__dirname` (deferred).
 - **Historical snapshots**: `RELEASE_HANDOFF.md` (`2026-12-19`) and handoff zip/manifest files reflect earlier frozen snapshots and should not be read as live test counts.
+- **No regulatory certification claims**: LogBridge supports organizational ISMS and incident governance workflows only; it does **not** claim ISO/IEC 27001 certification, NIST SP 800-61 Rev. 3 certification, or Iranian AFTA compliance. AFTA remains strictly `UNVERIFIED` without official checksummed source documents. See `FRAMEWORK_ALIGNMENT_MATRIX.md`, `REGULATORY_CONTROL_TRACEABILITY.md`, and `PRODUCT_CAPABILITY_AND_EVIDENCE_MATRIX.md`.
+- **Stage 5H Security Operations Demo**: `/security-demo` and `/org/:orgSlug/security-ops` run a deterministic, isolated `SIMULATED LIVE` HyperShop scenario with zero production database connection. See `SECURITY_OPERATIONS_DEMO.md`, `SECURITY_INCIDENT_SCENARIOS.md`, and `DEMO_DATA_AND_SIMULATION_BOUNDARIES.md`.
 - **AI usage disclosure**: See `AI_DISCLOSURE.md` for tools, review findings, and `[CONFIRM: ...]` items requiring author confirmation before final academic submission.
 
 ---

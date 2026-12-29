@@ -7,6 +7,10 @@ import React from 'react';
 import { Link } from 'react-router-dom';
 import { useUiPreferences } from '../../context/UiPreferencesContext';
 import { CANONICAL_MODULES } from '../../demo/modulesMeta';
+import {
+  CANONICAL_FRAMEWORK_REGISTRY,
+  PLATFORM_CAPABILITY_STATUSES,
+} from '../../data/socRegulatoryRegistryData';
 import { ConceptualArchitectureDiagram } from '../../components/explanation/ConceptualArchitectureDiagram';
 import { HeroPipelineAnimation } from '../../components/explanation/HeroPipelineAnimation';
 import {
@@ -141,28 +145,27 @@ export const LandingPage: React.FC = () => {
 
             <div className="flex flex-wrap items-center gap-3 pt-1">
               <Link
-                to="/login"
+                to="/security-demo"
                 className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-semibold whitespace-nowrap shadow-sm transition"
               >
-                <span>{t('ورود به دموی تعاملی', 'Explore Interactive Demo')}</span>
+                <span>{t('بررسی دموی عملیات امنیت', 'Explore Security Operations Demo')}</span>
                 <ArrowRight className="w-4 h-4 rtl:rotate-180" />
               </Link>
               <Link
-                to="/register-organization"
+                to="/login"
                 className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] hover:border-emerald-500 text-xs sm:text-sm font-semibold whitespace-nowrap transition"
               >
-                <span>{t('شروع فضای کار سازمان', 'Create Org Workspace')}</span>
+                <span>{t('ورود به فضای کار', 'Open Interactive Demo')}</span>
               </Link>
               <Link
                 to="/dossier"
-                className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl border border-emerald-500/50 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-800 dark:text-emerald-300 text-xs sm:text-sm font-semibold whitespace-nowrap transition"
+                className="inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap"
               >
-                <BookOpen className="w-4 h-4 shrink-0" />
-                <span>{t('پرونده جامع (۴ فاز)', 'Business Dossier (4 Phases)')}</span>
+                <span>{t('پرونده جامع (۴ فاز)', 'Business Dossier')}</span>
               </Link>
               <Link
                 to="/experts/apply"
-                className="inline-flex items-center gap-1.5 px-2.5 py-2.5 text-xs sm:text-sm font-semibold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-2.5 py-2.5 text-xs sm:text-sm font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap"
               >
                 <span>{t('ثبت‌نام متخصصان', 'Apply as Expert')}</span>
               </Link>
@@ -314,6 +317,93 @@ export const LandingPage: React.FC = () => {
         <ConceptualArchitectureDiagram />
       </section>
 
+      {/* Regulatory Governance & Honest Capability Availability */}
+      <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pb-3 border-b border-[var(--border-subtle)]">
+          <div className="space-y-1 max-w-3xl">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 block">
+              {t('حاکمیت مقرراتی و شفافیت قابلیت‌ها', 'Governance & Capability Transparency')}
+            </span>
+            <h2 className="text-xl sm:text-2xl font-bold text-[var(--text-primary)]">
+              {t(
+                'هم‌راستایی با چارچوب‌های امنیتی، بدون ادعای گواهینامه جعلی',
+                'Aligned With Security Frameworks — Without Unverified Compliance Claims'
+              )}
+            </h2>
+          </div>
+          <Link
+            to="/security-demo"
+            className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap"
+          >
+            {t('مشاهده زنجیره ردیابی ۷ مرحله‌ای ←', 'Inspect 7-Stage Traceability →')}
+          </Link>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-5 border border-[var(--border-subtle)] rounded-2xl bg-[var(--bg-card)] overflow-hidden">
+            <div className="px-5 py-3 border-b border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)]">
+              {t('مرجع چارچوب‌های ثبت‌شده', 'Canonical Framework Registry')}
+            </div>
+            <ul className="divide-y divide-[var(--border-subtle)] text-xs">
+              {CANONICAL_FRAMEWORK_REGISTRY.map((fw) => (
+                <li key={fw.frameworkCode} className="px-5 py-3 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[var(--text-primary)]">{fw.frameworkName}</span>
+                    <span
+                      className={`font-mono text-[11px] ${
+                        fw.verificationStatus === 'verified'
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-amber-800 dark:text-amber-300 font-semibold'
+                      }`}
+                    >
+                      {fw.verificationStatus.toUpperCase()}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[var(--text-secondary)]">
+                    {fw.issuingAuthority} · {fw.version}
+                  </p>
+                </li>
+              ))}
+            </ul>
+            <p className="px-5 py-3 border-t border-[var(--border-subtle)] text-[11px] text-[var(--text-secondary)] leading-relaxed">
+              {t(
+                'LogBridge دارای گواهینامه ISO/IEC 27001، NIST یا افتا نیست؛ این پلتفرم ابزارهای فنی پشتیبانی از حاکمیت سازمانی را فراهم می‌کند.',
+                'LogBridge is NOT certified by ISO, NIST, or AFTA. It provides governance, evidence, and traceability workflows for organizations managing their own obligations.'
+              )}
+            </p>
+          </div>
+
+          <div className="lg:col-span-7 border border-[var(--border-subtle)] rounded-2xl bg-[var(--bg-card)] overflow-hidden">
+            <div className="px-5 py-3 border-b border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)]">
+              {t('وضعیت واقعی قابلیت‌های محصول', 'Product Capability Status')}
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-[var(--bg-surface)] text-[var(--text-secondary)]">
+                  <tr>
+                    <th className="text-start font-semibold px-4 py-2.5">{t('قابلیت', 'Capability')}</th>
+                    <th className="text-start font-semibold px-4 py-2.5">{t('وضعیت', 'Status')}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-subtle)]">
+                  {PLATFORM_CAPABILITY_STATUSES.map((row) => (
+                    <tr key={row.capability}>
+                      <td className="px-4 py-2.5">
+                        <div className="font-semibold text-[var(--text-primary)]">{row.capability}</div>
+                        <div className="text-[11px] text-[var(--text-secondary)]">{row.detail}</div>
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] whitespace-nowrap text-[var(--text-secondary)]">
+                        {row.availability}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
       {/* CTA Strip */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="p-7 sm:p-9 rounded-3xl bg-neutral-900 dark:bg-[#292426] border border-neutral-800 text-white flex flex-col md:flex-row items-center justify-between gap-6">
@@ -341,6 +431,12 @@ export const LandingPage: React.FC = () => {
               className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl border border-emerald-400/60 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 font-semibold text-xs whitespace-nowrap transition"
             >
               <span>{t('پرونده ۴ فاز و ۷۱ مؤلفه', '4-Phase Dossier & Rubric')}</span>
+            </Link>
+            <Link
+              to="/signup"
+              className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl border border-neutral-600 hover:border-emerald-400 text-white font-semibold text-xs whitespace-nowrap transition"
+            >
+              <span>{t('ساخت فضای کار سازمان', 'Create Org Workspace')}</span>
             </Link>
             <Link
               to="/docs"
