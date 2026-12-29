@@ -30,6 +30,15 @@ from enum import StrEnum
 from typing import Any
 
 
+INTERNAL_OUTBOX_EVENT_KINDS: tuple[str, ...] = (
+    "outbox_enqueued",
+    "outbox_delivered",
+    "outbox_failed",
+    "outbox_dead_letter",
+    "outbox_requeued",
+)
+
+
 class OutboxDeliveryStatus(StrEnum):
     PENDING = "pending"
     DELIVERED = "delivered"
@@ -54,6 +63,11 @@ class OutboxEvent:
     updated_at: datetime = field(default_factory=lambda: datetime.now(tz=UTC))
     delivered_at: datetime | None = None
     audit_trail: tuple[dict[str, Any], ...] = ()
+
+    @property
+    def consumer_idempotency_key(self) -> str:
+        """Tenant-scoped key consumers must deduplicate on for at-least-once delivery safety."""
+        return f"{self.organization_id}:{self.idempotency_key}"
 
 
 def compute_retry_backoff(attempts: int, *, base_seconds: int = 30, max_seconds: int = 3600) -> timedelta:
@@ -432,7 +446,21 @@ def dispatch_incident_outbox_events(
     handler: Callable[[OutboxEvent], None],
     now: datetime | None = None,
 ) -> dict[str, int]:
-    """Dispatch due outbox events for one tenant-scoped incident using append-only timeline transitions."""
+    """Dispatch due outbox events for one tenant-scoped incident using append-only timeline transitions.
+
+    Delivery semantics & known Stage 5G.2 limitations:
+    - Guarantees AT-LEAST-ONCE delivery inside PostgreSQL when paired with an idempotent consumer
+      keyed by ``event.consumer_idempotency_key`` (``organization_id:idempotency_key``).
+    - A process crash AFTER ``handler(event)`` succeeds against an external system and BEFORE the
+      ``outbox_delivered`` row commits will roll back the transition and retry the handler on the
+      next dispatch pass. External consumers MUST therefore deduplicate on
+      ``event.consumer_idempotency_key``.
+    - Holds ``select_for_update()`` on the parent ``Incident`` row for the duration of the dispatch
+      batch to serialize concurrent dispatchers; acceptable only for short, bounded in-process
+      handlers. Once Django migrations can run on PostgreSQL 16 (Stage 5H+), migrate to a dedicated
+      ``OutboxEvent`` table with ``status="processing"``, ``locked_until``, and ``SKIP LOCKED`` so
+      external I/O executes outside database row locks.
+    """
     from django.db import transaction
     from django.utils import timezone
 
@@ -440,20 +468,14 @@ def dispatch_incident_outbox_events(
 
     ts = now or timezone.now()
     with transaction.atomic():
-        # Serialize concurrent dispatchers per incident so retries never duplicate delivery.
+        # Serialize concurrent dispatchers per incident so retries never race each other.
         Incident.objects.select_for_update().filter(organization=organization, pk=incident.id).first()
         rows = list(
             IncidentTimelineEvent.objects.filter(
                 organization=organization,
                 incident=incident,
                 event_type=IncidentTimelineEvent.EventType.NOTE_ADDED,
-                metadata__event_kind__in=[
-                    "outbox_enqueued",
-                    "outbox_delivered",
-                    "outbox_failed",
-                    "outbox_dead_letter",
-                    "outbox_requeued",
-                ],
+                metadata__event_kind__in=list(INTERNAL_OUTBOX_EVENT_KINDS),
             ).order_by("occurred_at", "created_at", "id")
         )
         transitions: list[dict[str, Any]] = []

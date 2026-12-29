@@ -14,6 +14,7 @@ Endpoints mounted under /api/v1/organizations/<slug>/:
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Any
 
@@ -37,6 +38,8 @@ from apps.organizations.tenancy import resolve_organization_for_user
 from apps.rbac.engine import require_permission
 from apps.rbac.models import AuthorizationAuditLog
 from apps.rbac.services import record_authorization_audit
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def _corr_id(request: Request) -> str:
@@ -249,6 +252,17 @@ class TechnicalCaseDetailView(APIView):
         serializer = TechnicalCaseUpdateSerializer(data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+        if data.get("status") in {
+            TechnicalCase.Status.DRAFT,
+            TechnicalCase.Status.SANITIZING,
+            TechnicalCase.Status.READY_FOR_MATCHING,
+        } and tc.status in {
+            TechnicalCase.Status.RESOLVED,
+            TechnicalCase.Status.CLOSED,
+        }:
+            raise ValidationError(
+                {"status": [f"Cannot revert a '{tc.status}' TechnicalCase back to '{data['status']}'."]}
+            )
         if data.get("status") == TechnicalCase.Status.READY_FOR_MATCHING and not tc.sanitization_approved_at:
             raise ValidationError(
                 {"status": ["Sanitization must be independently approved before expert matching."]}
@@ -292,16 +306,26 @@ class TechnicalCaseApproveSanitizationView(APIView):
                 "Independent sanitization review required: case creator cannot approve sanitization.",
                 code="sod_self_approval_forbidden",
             )
+        if tc.status in {TechnicalCase.Status.RESOLVED, TechnicalCase.Status.CLOSED}:
+            raise ValidationError(
+                {"status": [f"Cannot approve sanitization on a '{tc.status}' TechnicalCase."]}
+            )
         serializer = TechnicalCaseSanitizationApprovalSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
-        if len(data["sanitized_artifact_sha256"].strip()) != 64:
+        sanitized_sha = data["sanitized_artifact_sha256"].strip()
+        if not _SHA256_HEX_RE.fullmatch(sanitized_sha):
             raise ValidationError(
-                {"sanitized_artifact_sha256": ["A 64-character SHA-256 hex digest is required."]}
+                {"sanitized_artifact_sha256": ["A 64-character hexadecimal SHA-256 digest is required."]}
+            )
+        original_sha = (data["original_artifact_sha256"] or "").strip()
+        if original_sha and not _SHA256_HEX_RE.fullmatch(original_sha):
+            raise ValidationError(
+                {"original_artifact_sha256": ["Must be a 64-character hexadecimal SHA-256 digest when provided."]}
             )
         tc.sanitization_method_version = data["sanitization_method_version"]
-        tc.original_artifact_sha256 = data["original_artifact_sha256"]
-        tc.sanitized_artifact_sha256 = data["sanitized_artifact_sha256"].strip().lower()
+        tc.original_artifact_sha256 = original_sha.lower()
+        tc.sanitized_artifact_sha256 = sanitized_sha.lower()
         tc.sanitization_approved_by = request.user
         tc.sanitization_approved_at = timezone.now()
         tc.status = TechnicalCase.Status.SANITIZATION_APPROVED
@@ -332,6 +356,8 @@ class TechnicalCaseAttachShareView(APIView):
         org, _ = resolve_organization_for_user(user=request.user, slug=slug)
         require_permission(request.user, "technical_case.manage", org, require_operational=True)
         tc = _get_case(org, case_id)
+        if tc.status == TechnicalCase.Status.CLOSED:
+            raise ValidationError({"status": ["Cannot attach an EvidenceShare to a closed TechnicalCase."]})
         serializer = TechnicalCaseAttachShareSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         share = EvidenceShare.objects.filter(
@@ -339,6 +365,16 @@ class TechnicalCaseAttachShareView(APIView):
         ).first()
         if share is None:
             raise ValidationError({"evidence_share_id": ["EvidenceShare not found in this organization."]})
+        if share.incident_id != tc.incident_id:
+            raise ValidationError(
+                {"evidence_share_id": ["EvidenceShare must belong to the same Incident as this TechnicalCase."]},
+                code="evidence_share_incident_mismatch",
+            )
+        if not share.is_active:
+            raise ValidationError(
+                {"evidence_share_id": ["Only an active immutable EvidenceShare snapshot can be attached."]},
+                code="evidence_share_inactive",
+            )
         tc.approved_evidence_share = share
         tc.save()
         return Response(TechnicalCaseSerializer(tc).data)
@@ -357,6 +393,10 @@ class TechnicalCaseCreateCollaborationView(APIView):
         org, membership = resolve_organization_for_user(user=request.user, slug=slug)
         require_permission(request.user, "expert_request.create", org, require_operational=True)
         tc = _get_case(org, case_id)
+        if tc.status in {TechnicalCase.Status.RESOLVED, TechnicalCase.Status.CLOSED}:
+            raise ValidationError(
+                {"status": [f"Cannot start a collaboration from a '{tc.status}' TechnicalCase."]}
+            )
         if tc.sanitization_approved_at is None:
             raise ValidationError(
                 {"status": ["TechnicalCase sanitization must be approved before creating a collaboration request."]}
@@ -413,6 +453,10 @@ class TechnicalCaseResolveView(APIView):
         org, membership = resolve_organization_for_user(user=request.user, slug=slug)
         require_permission(request.user, "technical_case.manage", org, require_operational=True)
         tc = _get_case(org, case_id)
+        if tc.status == TechnicalCase.Status.CLOSED:
+            raise ValidationError(
+                {"status": ["Cannot resolve a TechnicalCase that is already closed."]}
+            )
         serializer = TechnicalCaseResolveSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         summary = serializer.validated_data["resolution_summary"].strip()

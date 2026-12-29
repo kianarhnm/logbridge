@@ -26,11 +26,16 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.accounts.permissions import IsEligibleAccount, IsVerifiedAccount
+from apps.collaboration.models import EvidenceShare
 from apps.core.pagination import StandardResultsSetPagination
-from apps.incidents.models import Incident
+from apps.incidents.models import Incident, IncidentEvidenceItem
 from apps.organizations.models import Organization, OrganizationMembership
 from apps.organizations.tenancy import resolve_organization_for_user
-from apps.policies.governance import ThreeStateResult, normalize_condition_state
+from apps.policies.governance import (
+    ThreeStateResult,
+    evaluate_incident_policy_obligations,
+    normalize_condition_state,
+)
 from apps.policies.models import PolicyDomain, PolicyEnforcementMode, PolicyEvaluation
 from apps.rbac.engine import get_effective_permissions, has_permission, require_permission
 from apps.rbac.governance import ActionAuthorizationTier, SOCTier
@@ -619,13 +624,21 @@ class RemediationExecutionDryRunView(APIView):
 
         target_env = execution.target_asset.environment if execution.target_asset_id else None
         actor_permissions = frozenset(
-            get_effective_permissions(request.user, org, environment=target_env)
+            get_effective_permissions(
+                request.user,
+                org,
+                resource=execution.incident.service,
+                environment=target_env or execution.incident.environment,
+            )
         )
         actor_soc_tier = _resolve_actor_soc_tier(membership)
         violates_mandatory = False
         policy_state_value: str | None = None
         policy_scope_matches = False
+        obligation_blocked = False
         if execution.policy_evaluation_id is not None:
+            from apps.incidents.governance_api import _resolve_policy_control_mapping
+
             ev = execution.policy_evaluation
             if ev.service_id is not None and ev.service_id != execution.incident.service_id:
                 raise ValidationError(
@@ -647,7 +660,76 @@ class RemediationExecutionDryRunView(APIView):
             )
             policy_scope_matches = policy_state_value == ThreeStateResult.MET.value
             pol = ev.policy
-            if pol.domain == PolicyDomain.REGULATORY and pol.is_mandatory:
+            control_map = _resolve_policy_control_mapping(org, pol)
+            evidence_count = (
+                IncidentEvidenceItem.objects.filter(
+                    organization=org, incident=execution.incident
+                ).count()
+                + EvidenceShare.objects.filter(
+                    organization=org, incident=execution.incident
+                ).count()
+            )
+            has_indep_approval = bool(
+                execution.approved_by_id is not None
+                and execution.approved_by_id != execution.requested_by_id
+            )
+            obligation_eval = evaluate_incident_policy_obligations(
+                framework_code=control_map["framework_code"],
+                requirement_ref=control_map["requirement_ref"],
+                control_code=control_map["control_code"],
+                control_applicable=control_map["control_applicable"],
+                control_not_applicable_justification=control_map["control_not_applicable_justification"],
+                policy_id=str(pol.id),
+                policy_domain=pol.domain,
+                is_mandatory=bool(pol.is_mandatory),
+                regulatory_source_verified=control_map["regulatory_source_verified"],
+                enforcement_mode=pol.enforcement_mode,
+                policy_condition_state=policy_state_value,
+                incident_id=str(execution.incident_id),
+                incident_category=execution.incident.incident_category,
+                incident_priority=getattr(execution.incident, "priority", "") or execution.incident.severity,
+                incident_service_id=(
+                    str(execution.incident.service_id) if execution.incident.service_id else None
+                ),
+                incident_environment_id=(
+                    str(execution.incident.environment_id)
+                    if execution.incident.environment_id
+                    else None
+                ),
+                policy_service_id=str(ev.service_id) if ev.service_id else None,
+                policy_environment_id=str(ev.environment_id) if ev.environment_id else None,
+                target_asset_id=str(execution.target_asset_id) if execution.target_asset_id else None,
+                target_asset_service_id=(
+                    str(execution.target_asset.service_id)
+                    if execution.target_asset_id and execution.target_asset.service_id is not None
+                    else None
+                ),
+                target_asset_environment_id=(
+                    str(execution.target_asset.environment_id)
+                    if execution.target_asset_id and execution.target_asset.environment_id is not None
+                    else None
+                ),
+                target_scope_type=execution.action_definition.target_scope_type,
+                soc_tier=actor_soc_tier,
+                action_code=execution.action_definition.code,
+                action_tier=int(execution.action_tier_snapshot),
+                is_destructive=bool(execution.action_definition.is_destructive),
+                has_rollback_procedure=bool(
+                    (execution.action_definition.rollback_procedure or "").strip()
+                ),
+                has_independent_approval=has_indep_approval,
+                requester_id=str(execution.requested_by_id) if execution.requested_by_id else None,
+                approver_id=str(execution.approved_by_id) if execution.approved_by_id else None,
+                evidence_count=evidence_count,
+                is_emergency=False,
+                audit_reference=_corr_id(request),
+            )
+            if (
+                "mandatory_regulatory_source_unverified" in obligation_eval.blockers
+                or "mandatory_regulatory_not_met" in obligation_eval.blockers
+            ):
+                violates_mandatory = True
+            elif pol.domain == PolicyDomain.REGULATORY and pol.is_mandatory:
                 if not pol.source_verified:
                     violates_mandatory = True
                 elif (
@@ -655,12 +737,18 @@ class RemediationExecutionDryRunView(APIView):
                     and ev.evaluation_status in _FAIL_CLOSED_EVAL_STATUSES
                 ):
                     violates_mandatory = True
+            if obligation_eval.decision == "block" or (
+                not dry_run and obligation_eval.decision == "insufficient_data"
+            ):
+                obligation_blocked = True
 
         has_required_target = (
             execution.action_definition.target_scope_type != "asset"
             or execution.target_asset_id is not None
         )
-        is_within_policy_scope = bool(has_required_target and policy_scope_matches)
+        is_within_policy_scope = bool(
+            has_required_target and policy_scope_matches and not obligation_blocked
+        )
         if execution.target_asset_id is not None and (
             (
                 execution.target_asset.service_id is not None

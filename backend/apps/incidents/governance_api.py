@@ -52,7 +52,12 @@ from rest_framework.views import APIView
 
 from apps.accounts.permissions import IsEligibleAccount, IsVerifiedAccount
 from apps.collaboration.models import EvidenceShare, TechnicalCase
-from apps.compliance.models import PersonalDataBreachRecord
+from apps.compliance.models import (
+    Control,
+    OrganizationControlApplicability,
+    PersonalDataBreachRecord,
+    RegulatorySource,
+)
 from apps.core.pagination import StandardResultsSetPagination
 from apps.incidents.models import (
     Incident,
@@ -71,8 +76,13 @@ from apps.incidents.soc_operations import (
 )
 from apps.organizations.models import Organization, OrganizationMembership
 from apps.organizations.tenancy import resolve_organization_for_user
-from apps.policies.governance import ThreeStateResult, normalize_condition_state
+from apps.policies.governance import (
+    ThreeStateResult,
+    evaluate_incident_policy_obligations,
+    normalize_condition_state,
+)
 from apps.policies.models import (
+    OperationalPolicy,
     PolicyDomain,
     PolicyEnforcementMode,
     PolicyEvaluation,
@@ -1018,6 +1028,91 @@ def _evaluate_policy_block(policy_eval: PolicyEvaluation | None) -> tuple[str | 
     return policy_state, False, False
 
 
+def _resolve_policy_control_mapping(
+    org: Organization,
+    policy: OperationalPolicy,
+    *,
+    cache: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Map an OperationalPolicy.source_reference to tenant-scoped Control/RegulatorySource/SoA records.
+
+    Fails closed when a linked RegulatorySource is not verified, even if policy.source_verified is stale.
+    """
+    ref = (policy.source_reference or "").strip()
+    cache_key = f"{policy.id}:{ref}"
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+
+    result: dict[str, Any] = {
+        "framework_code": None,
+        "framework_name": "Organization Policy",
+        "requirement_ref": ref or None,
+        "control_code": None,
+        "control_title": None,
+        "control_applicable": True,
+        "control_not_applicable_justification": "",
+        "regulatory_source_verified": bool(policy.source_verified),
+        "regulatory_source_id": None,
+    }
+    if ref:
+        reg_source = (
+            RegulatorySource.objects.select_related("framework")
+            .filter(organization=org)
+            .exclude(verification_status=RegulatorySource.VerificationStatus.SUPERSEDED)
+            .filter(Q(source_reference=ref) | Q(exact_clause=ref) | Q(document_identifier=ref))
+            .order_by("-created_at")
+            .first()
+        )
+        control = None
+        if reg_source is not None:
+            result["regulatory_source_id"] = str(reg_source.id)
+            result["regulatory_source_verified"] = bool(
+                policy.source_verified
+                and reg_source.verification_status == RegulatorySource.VerificationStatus.VERIFIED
+            )
+            if reg_source.framework is not None:
+                result["framework_code"] = reg_source.framework.code
+                result["framework_name"] = reg_source.framework.name
+            control = (
+                Control.objects.select_related("framework")
+                .filter(regulatory_source=reg_source)
+                .order_by("control_code")
+                .first()
+            )
+        if control is None:
+            control = (
+                Control.objects.select_related("framework", "regulatory_source")
+                .filter(Q(regulatory_source__organization=org) | Q(regulatory_source__isnull=True))
+                .filter(control_code__iexact=ref)
+                .order_by("control_code")
+                .first()
+            )
+            if control is not None and control.regulatory_source is not None:
+                result["regulatory_source_id"] = str(control.regulatory_source.id)
+                result["regulatory_source_verified"] = bool(
+                    policy.source_verified
+                    and control.regulatory_source.verification_status
+                    == RegulatorySource.VerificationStatus.VERIFIED
+                )
+        if control is not None:
+            result["control_code"] = control.control_code
+            result["control_title"] = control.title
+            if control.framework is not None and result["framework_code"] is None:
+                result["framework_code"] = control.framework.code
+                result["framework_name"] = control.framework.name
+            soa = (
+                OrganizationControlApplicability.objects.filter(organization=org, control=control)
+                .first()
+            )
+            if soa is not None:
+                result["control_applicable"] = bool(soa.is_applicable)
+                result["control_not_applicable_justification"] = soa.justification or ""
+
+    if cache is not None:
+        cache[cache_key] = result
+    return result
+
+
 def _load_verified_execution_map(org: Organization, incident: Incident) -> dict[str, dict[str, Any]]:
     """Read authoritative append-only action verification events for an incident."""
     events = (
@@ -1353,6 +1448,75 @@ class IncidentEvaluateActionAuthorizationView(APIView):
         policy_state, violates_mandatory_regulatory, unverified_mandatory_regulatory = (
             _evaluate_policy_block(policy_eval)
         )
+        evidence_count = (
+            IncidentEvidenceItem.objects.filter(organization=org, incident=incident).count()
+            + EvidenceShare.objects.filter(organization=org, incident=incident).count()
+        )
+        actor_soc_tier = _resolve_actor_soc_tier(membership)
+        is_emergency = bool(data["is_emergency"])
+        dry_run = bool(data["dry_run"])
+
+        obligation_payload: dict[str, Any] | None = None
+        if policy_eval is not None:
+            control_map = _resolve_policy_control_mapping(org, policy_eval.policy)
+            obligation_eval = evaluate_incident_policy_obligations(
+                framework_code=control_map["framework_code"],
+                requirement_ref=control_map["requirement_ref"],
+                control_code=control_map["control_code"],
+                control_applicable=control_map["control_applicable"],
+                control_not_applicable_justification=control_map["control_not_applicable_justification"],
+                policy_id=str(policy_eval.policy_id),
+                policy_domain=policy_eval.policy.domain,
+                is_mandatory=bool(policy_eval.policy.is_mandatory),
+                regulatory_source_verified=control_map["regulatory_source_verified"],
+                enforcement_mode=policy_eval.policy.enforcement_mode,
+                policy_condition_state=policy_state or ThreeStateResult.INSUFFICIENT_DATA.value,
+                incident_id=str(incident.id),
+                incident_category=incident.incident_category,
+                incident_priority=getattr(incident, "priority", "") or incident.severity,
+                incident_service_id=str(incident.service_id) if incident.service_id else None,
+                incident_environment_id=str(incident.environment_id) if incident.environment_id else None,
+                policy_service_id=str(policy_eval.service_id) if policy_eval.service_id else None,
+                policy_environment_id=str(policy_eval.environment_id) if policy_eval.environment_id else None,
+                target_asset_id=str(target_asset.id) if target_asset is not None else None,
+                target_asset_service_id=(
+                    str(target_asset.service_id)
+                    if target_asset is not None and target_asset.service_id is not None
+                    else None
+                ),
+                target_asset_environment_id=(
+                    str(target_asset.environment_id)
+                    if target_asset is not None and target_asset.environment_id is not None
+                    else None
+                ),
+                target_scope_type=action_def.target_scope_type,
+                soc_tier=actor_soc_tier,
+                action_code=action_def.code,
+                action_tier=int(action_def.action_tier),
+                is_destructive=bool(action_def.is_destructive),
+                has_rollback_procedure=bool((action_def.rollback_procedure or "").strip()),
+                has_independent_approval=False,
+                requester_id=str(request.user.id),
+                approver_id=None,
+                evidence_count=evidence_count,
+                is_emergency=is_emergency,
+                audit_reference=_corr_id(request),
+            )
+            if "mandatory_regulatory_source_unverified" in obligation_eval.blockers:
+                unverified_mandatory_regulatory = True
+                violates_mandatory_regulatory = True
+            elif "mandatory_regulatory_not_met" in obligation_eval.blockers:
+                violates_mandatory_regulatory = True
+            obligation_payload = {
+                "decision": obligation_eval.decision,
+                "compliance_state": obligation_eval.compliance_state.value,
+                "fail_closed": obligation_eval.fail_closed,
+                "emergency_override_blocked": obligation_eval.emergency_override_blocked,
+                "blockers": list(obligation_eval.blockers),
+                "traceability_chain": obligation_eval.traceability_chain,
+                "rationale": obligation_eval.rationale,
+            }
+
         has_required_target = (
             action_def.target_scope_type != "asset" or target_asset is not None
         )
@@ -1411,7 +1575,6 @@ class IncidentEvaluateActionAuthorizationView(APIView):
                     "valid": True,
                 }
 
-        actor_soc_tier = _resolve_actor_soc_tier(membership)
         actor_permissions = frozenset(
             get_effective_permissions(
                 request.user,
@@ -1420,8 +1583,6 @@ class IncidentEvaluateActionAuthorizationView(APIView):
                 environment=incident.environment,
             )
         )
-        is_emergency = bool(data["is_emergency"])
-        dry_run = bool(data["dry_run"])
 
         decision = evaluate_action_authorization(
             action_tier=int(action_def.action_tier),
@@ -1461,6 +1622,9 @@ class IncidentEvaluateActionAuthorizationView(APIView):
                 "actor_soc_tier": actor_soc_tier,
                 "reason_code": decision.reason_code,
                 "violates_mandatory_regulatory": violates_mandatory_regulatory,
+                "policy_obligation_decision": (
+                    obligation_payload["decision"] if obligation_payload is not None else None
+                ),
                 "is_emergency": is_emergency,
                 "executed": False,
             },
@@ -1492,9 +1656,14 @@ class IncidentEvaluateActionAuthorizationView(APIView):
                     and (
                         violates_mandatory_regulatory
                         or int(decision.tier) == int(ActionAuthorizationTier.PROHIBITED)
+                        or (
+                            obligation_payload is not None
+                            and obligation_payload["emergency_override_blocked"]
+                        )
                     )
                 ),
                 "policy_state": policy_state,
+                "policy_obligation_evaluation": obligation_payload,
                 "exception_check": exception_check,
                 "dry_run": dry_run,
                 "is_simulated": dry_run,
@@ -1704,20 +1873,27 @@ class IncidentSocWorkflowView(APIView):
             closure_readiness=closure_readiness,
         )
 
-        policy_traceability = [
-            {
-                "framework": "Organization Policy",
-                "requirement": ev.policy.source_reference or "Unmapped / internal control",
-                "control": ev.policy.name,
-                "policy_id": str(ev.policy_id),
-                "policy_domain": ev.policy.domain,
-                "is_mandatory": ev.policy.is_mandatory,
-                "incident_id": str(incident.id),
-                "three_state": _eval_to_three_state(ev),
-                "evaluated_at": ev.evaluated_at.isoformat(),
-            }
-            for ev in evaluations[:20]
-        ]
+        mapping_cache: dict[str, dict[str, Any]] = {}
+        policy_traceability = []
+        for ev in evaluations[:20]:
+            cmap = _resolve_policy_control_mapping(org, ev.policy, cache=mapping_cache)
+            policy_traceability.append(
+                {
+                    "framework": cmap["framework_name"],
+                    "framework_code": cmap["framework_code"] or "UNMAPPED",
+                    "requirement": cmap["requirement_ref"] or "Unmapped / internal control",
+                    "control": cmap["control_title"] or ev.policy.name,
+                    "control_code": cmap["control_code"] or "UNMAPPED",
+                    "control_applicable": cmap["control_applicable"],
+                    "source_verified": cmap["regulatory_source_verified"],
+                    "policy_id": str(ev.policy_id),
+                    "policy_domain": ev.policy.domain,
+                    "is_mandatory": ev.policy.is_mandatory,
+                    "incident_id": str(incident.id),
+                    "three_state": _eval_to_three_state(ev),
+                    "evaluated_at": ev.evaluated_at.isoformat(),
+                }
+            )
 
         return Response(
             {

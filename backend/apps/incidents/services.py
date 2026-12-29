@@ -1149,9 +1149,16 @@ def list_incident_timeline(
         environment=incident.environment,
         resource_access_policy=resource_access_policy,
     )
+    from apps.incidents.outbox import INTERNAL_OUTBOX_EVENT_KINDS
+
     return list(
         IncidentTimelineEvent.objects.select_related("actor", "actor_membership")
         .filter(organization=organization, incident=incident)
+        .exclude(
+            Q(event_type=IncidentTimelineEvent.EventType.NOTE_ADDED)
+            & Q(metadata__has_key="event_kind")
+            & Q(metadata__event_kind__in=list(INTERNAL_OUTBOX_EVENT_KINDS))
+        )
         .order_by("occurred_at", "created_at", "id")
     )
 
@@ -1166,6 +1173,7 @@ def list_incident_timeline_page(
     event_type: str | None = None,
     event_group: str | None = None,
     actor_kind: str | None = None,
+    include_internal_outbox: bool = False,
     resource_access_policy: ResourceAccessPolicy | None = None,
 ) -> dict[str, Any]:
     """Return bounded, deterministically ordered timeline page for a permitted Incident."""
@@ -1192,6 +1200,14 @@ def list_incident_timeline_page(
         .filter(organization=organization, incident=incident)
         .order_by("occurred_at", "created_at", "id")
     )
+    if not include_internal_outbox:
+        from apps.incidents.outbox import INTERNAL_OUTBOX_EVENT_KINDS
+
+        qs = qs.exclude(
+            Q(event_type=IncidentTimelineEvent.EventType.NOTE_ADDED)
+            & Q(metadata__has_key="event_kind")
+            & Q(metadata__event_kind__in=list(INTERNAL_OUTBOX_EVENT_KINDS))
+        )
     cleaned_type = (event_type or "").strip()
     if cleaned_type:
         if cleaned_type not in IncidentTimelineEvent.EventType.values:
