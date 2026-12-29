@@ -1811,12 +1811,21 @@ def _enforce_incident_closure_gates(
 
     eval_qs = PolicyEvaluation.objects.select_related("policy").filter(organization=organization)
     if incident.service_id is not None:
-        eval_qs = eval_qs.filter(service_id=incident.service_id)
+        eval_qs = eval_qs.filter(Q(service_id=incident.service_id) | Q(service_id__isnull=True))
+    else:
+        eval_qs = eval_qs.filter(service_id__isnull=True)
     if incident.environment_id is not None:
-        eval_qs = eval_qs.filter(environment_id=incident.environment_id)
-    evaluations = list(eval_qs[:100])
+        eval_qs = eval_qs.filter(
+            Q(environment_id=incident.environment_id) | Q(environment_id__isnull=True)
+        )
+    else:
+        eval_qs = eval_qs.filter(environment_id__isnull=True)
+    eval_qs = eval_qs.order_by("-evaluated_at", "-created_at")
+
+    policy_evaluation_count = 0
     unresolved_mandatory = 0
-    for ev in evaluations:
+    for ev in eval_qs.iterator(chunk_size=100):
+        policy_evaluation_count += 1
         three_state = (
             ThreeStateResult.INSUFFICIENT_DATA.value
             if ev.evaluation_status == PolicyEvaluation.EvaluationStatus.EVALUATION_ERROR
@@ -1828,25 +1837,19 @@ def _enforce_incident_closure_gates(
         }:
             unresolved_mandatory += 1
 
-    executions = list(
-        RemediationExecution.objects.select_related("action_definition")
-        .filter(organization=organization, incident=incident)[:100]
-    )
-    pending_approvals = sum(
-        1 for ex in executions if ex.status == RemediationExecution.Status.PENDING_APPROVAL
-    )
-    pending_rollbacks = sum(
-        1
-        for ex in executions
-        if ex.status == RemediationExecution.Status.FAILED and ex.action_definition.is_destructive
-    )
+    exec_qs = RemediationExecution.objects.filter(organization=organization, incident=incident)
+    pending_approvals = exec_qs.filter(status=RemediationExecution.Status.PENDING_APPROVAL).count()
+    pending_rollbacks = exec_qs.filter(
+        status=RemediationExecution.Status.FAILED,
+        action_definition__is_destructive=True,
+    ).count()
 
     readiness = evaluate_closure_readiness(
         incident_status=incident.status,
         resolution_recorded=bool((incident.resolution_summary or "").strip()),
         evidence_count=evidence_count,
         pending_approval_count=pending_approvals,
-        policy_evaluation_count=len(evaluations),
+        policy_evaluation_count=policy_evaluation_count,
         unresolved_mandatory_control_count=unresolved_mandatory,
         closure_verified=incident.closure_verified_at is not None,
         pending_rollback_count=pending_rollbacks,

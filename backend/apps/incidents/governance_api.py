@@ -39,6 +39,7 @@ from typing import Any
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
+from django.db.models import Q
 from django.http import Http404
 from django.utils import timezone
 from drf_spectacular.utils import OpenApiResponse, extend_schema
@@ -985,7 +986,6 @@ def _validate_policy_eval_scope(policy_eval: PolicyEvaluation, incident: Inciden
         )
     if (
         policy_eval.environment_id is not None
-        and incident.environment_id is not None
         and policy_eval.environment_id != incident.environment_id
     ):
         raise ValidationError(
@@ -1365,7 +1365,6 @@ class IncidentEvaluateActionAuthorizationView(APIView):
             (target_asset.service_id is not None and target_asset.service_id != incident.service_id)
             or (
                 target_asset.environment_id is not None
-                and incident.environment_id is not None
                 and target_asset.environment_id != incident.environment_id
             )
         ):
@@ -1553,27 +1552,41 @@ class IncidentSocWorkflowView(APIView):
 
         eval_qs = PolicyEvaluation.objects.select_related("policy").filter(organization=org)
         if incident.service_id is not None:
-            eval_qs = eval_qs.filter(service_id=incident.service_id)
+            eval_qs = eval_qs.filter(Q(service_id=incident.service_id) | Q(service_id__isnull=True))
+        else:
+            eval_qs = eval_qs.filter(service_id__isnull=True)
         if incident.environment_id is not None:
-            eval_qs = eval_qs.filter(environment_id=incident.environment_id)
-        evaluations = list(eval_qs.order_by("-evaluated_at")[:50])
+            eval_qs = eval_qs.filter(
+                Q(environment_id=incident.environment_id) | Q(environment_id__isnull=True)
+            )
+        else:
+            eval_qs = eval_qs.filter(environment_id__isnull=True)
+        eval_qs = eval_qs.order_by("-evaluated_at", "-created_at")
+        evaluations = list(eval_qs[:50])
+        policy_evaluation_count = 0
         unresolved_mandatory = 0
-        for ev in evaluations:
+        for ev in eval_qs.iterator(chunk_size=100):
+            policy_evaluation_count += 1
             if ev.policy.is_mandatory and _eval_to_three_state(ev) in {
                 ThreeStateResult.NOT_MET.value,
                 ThreeStateResult.INSUFFICIENT_DATA.value,
             }:
                 unresolved_mandatory += 1
 
+        exec_base_qs = RemediationExecution.objects.filter(organization=org, incident=incident)
+        pending_approvals = exec_base_qs.filter(
+            status=RemediationExecution.Status.PENDING_APPROVAL
+        ).count()
+        pending_rollbacks = exec_base_qs.filter(
+            status=RemediationExecution.Status.FAILED,
+            action_definition__is_destructive=True,
+        ).count()
         executions = list(
-            RemediationExecution.objects.select_related("action_definition", "requested_by", "approved_by")
-            .filter(organization=org, incident=incident)
+            exec_base_qs.select_related("action_definition", "requested_by", "approved_by")
             .order_by("-created_at")[:50]
         )
         verified_map = _load_verified_execution_map(org, incident)
         action_lifecycles: list[dict[str, Any]] = []
-        pending_approvals = 0
-        pending_rollbacks = 0
         has_approved_action = False
         has_live_execution = False
         for ex in executions:
@@ -1592,10 +1605,6 @@ class IncidentSocWorkflowView(APIView):
                 verified=is_action_verified,
                 closed=incident.status == Incident.Status.CLOSED,
             )
-            if mapped["lifecycle_state"] == "AWAITING_APPROVAL":
-                pending_approvals += 1
-            if mapped["lifecycle_state"] in {"ROLLBACK_REQUIRED", "FAILED"}:
-                pending_rollbacks += 1
             if has_indep_approval:
                 has_approved_action = True
             if mapped["is_executed"]:
@@ -1670,7 +1679,7 @@ class IncidentSocWorkflowView(APIView):
             resolution_recorded=bool((incident.resolution_summary or "").strip()),
             evidence_count=evidence_count,
             pending_approval_count=pending_approvals,
-            policy_evaluation_count=len(evaluations),
+            policy_evaluation_count=policy_evaluation_count,
             unresolved_mandatory_control_count=unresolved_mandatory,
             closure_verified=incident.closure_verified_at is not None,
             pending_rollback_count=pending_rollbacks,
@@ -1685,7 +1694,7 @@ class IncidentSocWorkflowView(APIView):
             has_risk_inputs=incident_risk["risk_level"] != "INSUFFICIENT_DATA",
             linked_asset_count=asset_count,
             technical_case_count=technical_case_count,
-            policy_evaluation_count=len(evaluations),
+            policy_evaluation_count=policy_evaluation_count,
             action_states=[a["lifecycle_state"] for a in action_lifecycles],
             has_approved_action=has_approved_action,
             has_live_execution=has_live_execution,
@@ -1895,7 +1904,6 @@ class IncidentActionAssessmentView(APIView):
             )
             or (
                 execution.target_asset.environment_id is not None
-                and incident.environment_id is not None
                 and execution.target_asset.environment_id != incident.environment_id
             )
         ):

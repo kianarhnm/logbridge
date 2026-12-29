@@ -10,11 +10,16 @@ import ast
 import io
 import pathlib
 import re
+import sys
 import tokenize
 import unittest
 from datetime import UTC, datetime, timedelta
 
-from backend.apps.incidents.operational_intelligence import (
+BACKEND_DIR = pathlib.Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from apps.incidents.operational_intelligence import (  # noqa: E402
     IncidentSignalSnapshot,
     KnowledgeTag,
     build_operational_intelligence_bundle,
@@ -22,7 +27,7 @@ from backend.apps.incidents.operational_intelligence import (
     correlate_related_incidents,
     summarize_dependency_impact,
 )
-from backend.apps.incidents.soc_operations import (
+from apps.incidents.soc_operations import (  # noqa: E402
     ActionLifecycleState,
     SOCLifecycleStage,
     assess_action_risk,
@@ -33,7 +38,6 @@ from backend.apps.incidents.soc_operations import (
     map_execution_to_lifecycle_state,
 )
 
-BACKEND_DIR = pathlib.Path(__file__).resolve().parents[1]
 URLS_PATH = BACKEND_DIR / "apps" / "incidents" / "urls.py"
 GOV_API_PATH = BACKEND_DIR / "apps" / "incidents" / "governance_api.py"
 INTEL_API_PATH = BACKEND_DIR / "apps" / "incidents" / "intelligence_api.py"

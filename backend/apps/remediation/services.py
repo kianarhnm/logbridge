@@ -92,7 +92,10 @@ def execute_remediation_request(
         raise PermissionDenied(decision.message, code=decision.reason_code)
 
     # Live connector execution is intentionally blocked until adapter is independently approved.
-    if not dry_run and not action_definition.live_connector_enabled:
+    if not dry_run and (
+        not action_definition.live_connector_enabled
+        or action_definition.adapter_name == "dry_run_simulator"
+    ):
         raise ValidationError(
             {
                 "dry_run": [
@@ -109,6 +112,14 @@ def execute_remediation_request(
             idempotency_key=idempotency_key,
         ).first()
         if existing is not None:
+            if (
+                existing.incident_id != incident.id
+                or existing.action_definition_id != action_definition.id
+            ):
+                raise ValidationError(
+                    {"idempotency_key": ["Idempotency key already belongs to a different incident or action."]},
+                    code="idempotency_key_conflict",
+                )
             return existing
 
         execution_status = (

@@ -318,6 +318,38 @@ class TestStage5FSourceContracts(unittest.TestCase):
                     bad.append(f"{py_file.relative_to(BACKEND_ROOT)}:{tok.start[0]}")
         self.assertEqual(bad, [])
 
+    def test_stage5g_scope_truncation_simulator_and_ci_hygiene_contracts(self) -> None:
+        gov_src = (BACKEND_ROOT / "apps" / "incidents" / "governance_api.py").read_text(encoding="utf-8")
+        svc_src = (BACKEND_ROOT / "apps" / "incidents" / "services.py").read_text(encoding="utf-8")
+        rem_api_src = (BACKEND_ROOT / "apps" / "remediation" / "api.py").read_text(encoding="utf-8")
+        rem_svc_src = (BACKEND_ROOT / "apps" / "remediation" / "services.py").read_text(encoding="utf-8")
+        soc_src = (BACKEND_ROOT / "apps" / "incidents" / "soc_operations.py").read_text(encoding="utf-8")
+
+        # 1. Org-wide PolicyEvaluations included & deterministic ordering without 100-row drop
+        self.assertIn("Q(service_id=incident.service_id) | Q(service_id__isnull=True)", svc_src)
+        self.assertIn("Q(environment_id=incident.environment_id) | Q(environment_id__isnull=True)", svc_src)
+        self.assertIn('order_by("-evaluated_at", "-created_at")', svc_src)
+        self.assertNotIn("[:100]", svc_src[svc_src.index("def _enforce_incident_closure_gates") : svc_src.index("def _transition_incident_status")])
+        self.assertIn("Q(service_id=incident.service_id) | Q(service_id__isnull=True)", gov_src)
+        self.assertIn("Q(environment_id=incident.environment_id) | Q(environment_id__isnull=True)", gov_src)
+
+        # 2. Environment scope fails closed even when incident.environment_id is None
+        self.assertNotIn("and incident.environment_id is not None", gov_src)
+        self.assertNotIn("and incident.environment_id is not None", rem_api_src)
+        self.assertNotIn("and execution.incident.environment_id is not None", rem_api_src)
+
+        # 3. dry_run_simulator blocked from live execution & idempotency conflicts rejected
+        self.assertIn('adapter_name == "dry_run_simulator"', rem_api_src)
+        self.assertIn('adapter_name == "dry_run_simulator"', rem_svc_src)
+        self.assertIn("idempotency_key_conflict", rem_svc_src)
+
+        # 4. Confirmed CI Ruff F401 and pytest import issues remain fixed
+        self.assertNotIn("from dataclasses import dataclass", soc_src)
+        for test_name in ("test_stage5d_soc_and_intelligence.py", "test_stage5e_validation.py"):
+            t_src = (BACKEND_ROOT / "tests" / test_name).read_text(encoding="utf-8")
+            self.assertNotIn("from backend.", t_src)
+            self.assertNotIn("import backend.", t_src)
+
 
 if __name__ == "__main__":
     unittest.main()

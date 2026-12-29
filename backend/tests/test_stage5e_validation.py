@@ -7,10 +7,15 @@ Django/DRF/PostgreSQL 16/Redis integration tests in CI.
 from __future__ import annotations
 
 import pathlib
+import sys
 import unittest
 from datetime import UTC, datetime, timedelta
 
-from backend.apps.incidents.operational_intelligence import (
+BACKEND_DIR = pathlib.Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from apps.incidents.operational_intelligence import (  # noqa: E402
     IncidentSignalSnapshot,
     KnowledgeTag,
     build_operational_intelligence_bundle,
@@ -18,16 +23,14 @@ from backend.apps.incidents.operational_intelligence import (
     correlate_related_incidents,
     summarize_dependency_impact,
 )
-from backend.apps.incidents.soc_operations import (
+from apps.incidents.soc_operations import (  # noqa: E402
     ActionLifecycleState,
     assess_action_risk,
     assess_incident_risk,
     evaluate_closure_readiness,
     map_execution_to_lifecycle_state,
 )
-from backend.apps.rbac.governance import evaluate_action_authorization
-
-BACKEND_DIR = pathlib.Path(__file__).resolve().parents[1]
+from apps.rbac.governance import evaluate_action_authorization  # noqa: E402
 
 
 class Stage5ERiskEngineValidationTests(unittest.TestCase):

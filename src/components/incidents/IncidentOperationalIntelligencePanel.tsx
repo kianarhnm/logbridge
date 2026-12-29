@@ -18,6 +18,7 @@ import { EnterpriseApiError } from '../../services/enterpriseApiClient';
 import {
   getIncidentOperationalIntelligence,
   getIncidentSocWorkflow,
+  verifyIncidentAction,
   type OperationalIntelligenceDto,
   type SocWorkflowDto,
 } from '../../services/incidentGovernanceApiService';
@@ -60,6 +61,12 @@ export const IncidentOperationalIntelligencePanel: React.FC<
   const [intel, setIntel] = useState<OperationalIntelligenceDto | null>(null);
   const [intelError, setIntelError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [verifyingActionId, setVerifyingActionId] = useState<string | null>(null);
+  const [verifyRationale, setVerifyRationale] = useState('');
+  const [verifyEvidenceRef, setVerifyEvidenceRef] = useState('');
+  const [verifySubmitting, setVerifySubmitting] = useState(false);
+  const [verifyError, setVerifyError] = useState<string | null>(null);
+  const [verifySuccess, setVerifySuccess] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
     if (!isLiveMode) return;
@@ -102,6 +109,41 @@ export const IncidentOperationalIntelligencePanel: React.FC<
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  const handleVerifySubmit = useCallback(
+    async (executionId: string) => {
+      const cleanedRationale = verifyRationale.trim();
+      if (cleanedRationale.length < 5) {
+        setVerifyError('Verification rationale must be at least 5 characters.');
+        return;
+      }
+      setVerifySubmitting(true);
+      setVerifyError(null);
+      setVerifySuccess(null);
+      try {
+        await verifyIncidentAction(
+          orgSlug,
+          incidentId,
+          executionId,
+          {
+            rationale: cleanedRationale,
+            ...(verifyEvidenceRef.trim() ? { evidence_reference: verifyEvidenceRef.trim() } : {}),
+          },
+          clientOptions
+        );
+        setVerifyingActionId(null);
+        setVerifyRationale('');
+        setVerifyEvidenceRef('');
+        setVerifySuccess('Live action verification recorded on the server.');
+        await loadAll();
+      } catch (err) {
+        setVerifyError(formatError(err, 'Unable to verify remediation action.'));
+      } finally {
+        setVerifySubmitting(false);
+      }
+    },
+    [clientOptions, incidentId, loadAll, orgSlug, verifyEvidenceRef, verifyRationale]
+  );
 
   if (!isLiveMode || (!loading && !workflow && !workflowError && !intel && !intelError)) {
     return null;
@@ -186,6 +228,9 @@ export const IncidentOperationalIntelligencePanel: React.FC<
                   <ul className="space-y-1.5">
                     {workflow.action_lifecycle.map((act) => {
                       const isVerified = Boolean(act.verification?.verified && act.is_executed && !act.is_simulated);
+                      const canRequestVerify =
+                        act.is_executed && !act.is_simulated && !isVerified && act.action_tier !== 5;
+                      const isFormOpen = verifyingActionId === act.id;
                       const verificationLabel = isVerified
                         ? 'VERIFIED'
                         : act.is_simulated
@@ -201,24 +246,109 @@ export const IncidentOperationalIntelligencePanel: React.FC<
                       return (
                         <li
                           key={act.id}
-                          className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] first:border-t-0 pt-1.5 first:pt-0"
+                          className="space-y-2 border-t border-[var(--border-subtle)] first:border-t-0 pt-1.5 first:pt-0"
                         >
-                          <div className="min-w-0">
-                            <span className="font-bold">{act.action_name}</span>
-                            <span className="ms-2 text-[10px] font-mono text-[var(--text-muted)]">
-                              Tier {act.action_tier} · {act.action_code}
-                            </span>
-                            {isVerified && act.verification?.verified_by_email && (
-                              <span className="ms-2 text-[10px] text-emerald-700 dark:text-emerald-300">
-                                Verified by {act.verification.verified_by_email}
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <span className="font-bold">{act.action_name}</span>
+                              <span className="ms-2 text-[10px] font-mono text-[var(--text-muted)]">
+                                Tier {act.action_tier} · {act.action_code}
                               </span>
-                            )}
+                              {isVerified && act.verification?.verified_by_email && (
+                                <span className="ms-2 text-[10px] text-emerald-700 dark:text-emerald-300">
+                                  Verified by {act.verification.verified_by_email}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <StatusBadge label={verificationLabel} tone={verificationTone} mono />
+                              {canRequestVerify && !isFormOpen && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setVerifyingActionId(act.id);
+                                    setVerifyRationale('');
+                                    setVerifyEvidenceRef('');
+                                    setVerifyError(null);
+                                    setVerifySuccess(null);
+                                  }}
+                                  className="px-2 py-0.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-[10px] font-bold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-500/20 cursor-pointer"
+                                >
+                                  Verify Action
+                                </button>
+                              )}
+                            </div>
                           </div>
-                          <StatusBadge label={verificationLabel} tone={verificationTone} mono />
+                          {canRequestVerify && isFormOpen && (
+                            <div className="p-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated,transparent)] space-y-2">
+                              <p className="text-[10px] text-[var(--text-muted)]">
+                                Independent verification enforced server-side (requires{' '}
+                                <span className="font-mono">incident.verify_closure</span>; requester and
+                                approver cannot self-verify).
+                              </p>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                <input
+                                  type="text"
+                                  value={verifyRationale}
+                                  onChange={(e) => setVerifyRationale(e.target.value)}
+                                  placeholder="Verification rationale (min 5 chars)"
+                                  aria-label={`Verification rationale for ${act.action_name}`}
+                                  className="w-full px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[11px]"
+                                />
+                                <input
+                                  type="text"
+                                  value={verifyEvidenceRef}
+                                  onChange={(e) => setVerifyEvidenceRef(e.target.value)}
+                                  placeholder="Evidence reference (optional)"
+                                  aria-label={`Evidence reference for ${act.action_name}`}
+                                  className="w-full px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[11px]"
+                                />
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={verifySubmitting}
+                                  onClick={() => void handleVerifySubmit(act.id)}
+                                  className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[10px] font-bold disabled:opacity-50 cursor-pointer"
+                                >
+                                  {verifySubmitting ? 'Verifying…' : 'Confirm Verification'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={verifySubmitting}
+                                  onClick={() => {
+                                    setVerifyingActionId(null);
+                                    setVerifyError(null);
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] text-[10px] font-bold cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </div>
+                          )}
                         </li>
                       );
                     })}
                   </ul>
+                  {verifyError && (
+                    <div
+                      role="alert"
+                      className="p-2 rounded-lg border border-rose-500/30 bg-rose-500/10 text-[10px] text-rose-800 dark:text-rose-200 flex items-center gap-1.5"
+                    >
+                      <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                      <span>{verifyError}</span>
+                    </div>
+                  )}
+                  {verifySuccess && (
+                    <div
+                      role="status"
+                      className="p-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-[10px] text-emerald-800 dark:text-emerald-200 flex items-center gap-1.5"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>{verifySuccess}</span>
+                    </div>
+                  )}
                 </div>
               )}
 

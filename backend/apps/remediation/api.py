@@ -316,7 +316,6 @@ class RemediationExecutionListCreateView(APIView):
                 )
             if (
                 target_asset.environment_id is not None
-                and incident.environment_id is not None
                 and target_asset.environment_id != incident.environment_id
             ):
                 raise ValidationError(
@@ -343,7 +342,6 @@ class RemediationExecutionListCreateView(APIView):
                 )
             if (
                 policy_eval.environment_id is not None
-                and incident.environment_id is not None
                 and policy_eval.environment_id != incident.environment_id
             ):
                 raise ValidationError(
@@ -387,7 +385,10 @@ class RemediationExecutionListCreateView(APIView):
                 code="action_tier_prohibited",
             )
 
-        if not data["dry_run"] and not action_def.live_connector_enabled:
+        if not data["dry_run"] and (
+            not action_def.live_connector_enabled
+            or action_def.adapter_name == "dry_run_simulator"
+        ):
             raise ValidationError(
                 {
                     "dry_run": [
@@ -603,7 +604,10 @@ class RemediationExecutionDryRunView(APIView):
             incident=execution.incident,
             action_label="remediation.dry_run.denied",
         )
-        if not dry_run and not execution.action_definition.live_connector_enabled:
+        if not dry_run and (
+            not execution.action_definition.live_connector_enabled
+            or execution.action_definition.adapter_name == "dry_run_simulator"
+        ):
             raise ValidationError(
                 {
                     "dry_run": [
@@ -630,7 +634,6 @@ class RemediationExecutionDryRunView(APIView):
                 )
             if (
                 ev.environment_id is not None
-                and execution.incident.environment_id is not None
                 and ev.environment_id != execution.incident.environment_id
             ):
                 raise ValidationError(
@@ -665,7 +668,6 @@ class RemediationExecutionDryRunView(APIView):
             )
             or (
                 execution.target_asset.environment_id is not None
-                and execution.incident.environment_id is not None
                 and execution.target_asset.environment_id != execution.incident.environment_id
             )
         ):
