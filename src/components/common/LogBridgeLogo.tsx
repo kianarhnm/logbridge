@@ -84,7 +84,7 @@ export const LogBridgeLogo: React.FC<LogBridgeLogoProps> = ({
         </svg>
       </div>
 
-      <div className="flex flex-col leading-none select-none">
+      <div dir="ltr" className="flex flex-col leading-none select-none">
         <div className={`font-mono font-black tracking-tight flex items-baseline whitespace-nowrap ${textSizes[size]}`}>
           <span className="text-emerald-700 dark:text-emerald-400 font-extrabold tracking-tight">Log</span>
           <span

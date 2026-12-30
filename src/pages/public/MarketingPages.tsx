@@ -40,7 +40,7 @@ export const FeaturesPage: React.FC = () => {
       ),
     },
     {
-      title: t('چرخه کامل همکاری و ثبت دانش سازمانی', 'Scoped Collaboration -> Knowledge Base'),
+      title: t('چرخه کامل همکاری و ثبت دانش سازمانی', 'Scoped Collaboration → Knowledge Base'),
       desc: t(
         'انتخاب تک‌نفره پیشنهاد متخصص، فضای گفتگوی ایزوله، ارسال گزارش حل نهایی توسط کارشناس و ثبت آن در پایگاه دانش سازمان با تایید مدیر.',
         'Single-winner proposal acceptance, scoped collaboration rooms, structured Resolution Reports, and one-click archiving into searchable runbooks.'

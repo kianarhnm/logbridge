@@ -272,7 +272,7 @@ export const PLATFORM_CAPABILITY_STATUSES: PlatformCapabilityStatusRow[] = [
     detail: 'Deterministic redaction, approval invalidation on edit, immutable EvidenceShare snapshots.',
   },
   {
-    capability: 'Policy Engine (7-Stage Traceability & Fail-Closed)',
+    capability: 'Policy Engine (Fail-Closed · 7-Stage Core Chain → 9-Stage Lifecycle)',
     availability: 'Available',
     detail: 'MET / NOT_MET / INSUFFICIENT_DATA semantics; missing evidence never evaluates as MET.',
   },

@@ -485,8 +485,8 @@ export const LandingPage: React.FC = () => {
 
       {/* CTA Strip */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="p-7 sm:p-9 rounded-3xl bg-neutral-900 dark:bg-[#292426] border border-neutral-800 text-white flex flex-col md:flex-row items-center justify-between gap-6">
-          <div className="space-y-2">
+        <div className="p-7 sm:p-9 rounded-3xl bg-neutral-900 dark:bg-[#292426] border border-neutral-800 text-white flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+          <div className="space-y-2 min-w-0">
             <h2 className="text-xl sm:text-2xl font-bold">
               {t('آماده آزمودن هر ۴ محیط LogBridge هستید؟', 'Ready to Walk Through All 4 LogBridge Environments?')}
             </h2>
@@ -497,7 +497,7 @@ export const LandingPage: React.FC = () => {
               )}
             </p>
           </div>
-          <div className="flex flex-wrap gap-3 shrink-0">
+          <div className="flex flex-wrap gap-3 min-w-0 lg:justify-end">
             <Link
               to="/login"
               className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl bg-emerald-500 hover:bg-emerald-600 text-neutral-950 font-bold text-xs whitespace-nowrap transition"

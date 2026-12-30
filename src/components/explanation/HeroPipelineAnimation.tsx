@@ -331,7 +331,7 @@ export const HeroPipelineAnimation: React.FC = () => {
         </svg>
 
         {/* 6 Interactive Pipeline Stage Nodes (DOM order 1..6; sm:order places S-curve smoothly) */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-5 relative">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-5 relative z-10">
           {PIPELINE_STAGES.map((stage, idx) => {
             const Icon = stage.icon;
             const isActive = activeStage.id === stage.id;
@@ -339,14 +339,14 @@ export const HeroPipelineAnimation: React.FC = () => {
 
             const accentClasses = isGate
               ? isActive
-                ? 'border-amber-500 bg-amber-500/12 dark:bg-amber-500/15 ring-2 ring-amber-500/30'
+                ? 'border-amber-500 bg-amber-50 dark:bg-[#2e2414] ring-2 ring-amber-500/30'
                 : 'border-amber-500/50 bg-[var(--bg-elevated)] hover:border-amber-500'
               : stage.zone === 'intake'
               ? isActive
-                ? 'border-sky-500 bg-sky-500/10 ring-2 ring-sky-500/25'
+                ? 'border-sky-500 bg-sky-50 dark:bg-[#142533] ring-2 ring-sky-500/25'
                 : 'border-[var(--border-strong)]/70 bg-[var(--bg-elevated)] hover:border-sky-500/70'
               : isActive
-              ? 'border-emerald-500 bg-emerald-500/10 ring-2 ring-emerald-500/25'
+              ? 'border-emerald-500 bg-emerald-50 dark:bg-[#122b23] ring-2 ring-emerald-500/25'
               : 'border-[var(--border-strong)]/70 bg-[var(--bg-elevated)] hover:border-emerald-500/70';
 
             return (

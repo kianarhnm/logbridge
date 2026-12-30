@@ -6,8 +6,8 @@
 - Models: `OperationalPolicy`, `PolicyEvaluation`, `PolicyException` (`backend/apps/policies/models.py`), `RegulatorySource`, `ComplianceFramework`, `Control`, `OrganizationControlApplicability` (`backend/apps/compliance/models.py`)
 - Tests: `backend/tests/test_stage5g1_policy_and_outbox.py`, `backend/tests/test_stage5g2_integration.py`, `backend/tests/test_stage5h_regulatory_and_soc.py`
 
-## 7-Stage Traceability Chain
-Every obligation evaluation emits a structured `traceability_chain` linking:
+## 7-Stage Engine Traceability Chain (Extended to 9-Stage Governance Lifecycle)
+Every obligation evaluation emits a structured 7-key `traceability_chain` linking:
 1. `framework` (`code`)
 2. `requirement` (`reference`, `source_verified`)
 3. `control` (`code`, `applicable`, `soa_valid`)
@@ -15,6 +15,8 @@ Every obligation evaluation emits a structured `traceability_chain` linking:
 5. `incident` (`incident_id`, `category`, `priority`, `soc_tier`, `soc_tier_grants_action_tier: false`, `emergency_requested`)
 6. `action` (`action_code`, `action_tier`, `target_asset_id`, `asset_scope_valid`, `is_destructive`, `has_rollback_procedure`, `has_independent_approval`)
 7. `evidence` (`evidence_count`, `sufficient`, `audit_reference`)
+
+Downstream governance stages **8. Verification** (independent actor post-execution verification) and **9. Audit** (immutable audit trail record) complete the canonical 9-stage end-to-end traceability lifecycle (`Framework → Requirement → Control → Organization Policy → Incident → Action → Evidence → Verification → Audit`).
 
 ## Three-State Compliance Semantics
 - `MET` — Active verified policy evaluated true **and** valid evidence exists (`evidence_count > 0`) **and** SoA is valid.
