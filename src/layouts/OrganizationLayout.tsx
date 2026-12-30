@@ -280,24 +280,22 @@ export const OrganizationLayout: React.FC = () => {
   const SidebarContent = (
     <div className="flex flex-col h-full">
       <div className="p-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2">
-        <Link to="/">
+        <Link to="/" className="min-w-0">
           <LogBridgeLogo size="sm" />
         </Link>
-        <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-mono text-[10px] font-bold">
-          ORG
-        </span>
       </div>
 
       {/* Org Selector */}
       <div className="p-3 border-b border-[var(--border-subtle)] space-y-2">
-        <label className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] block">
+        <label htmlFor="org-workspace-switcher" className="text-[11px] font-semibold text-[var(--text-muted)] block">
           {t('سازمان فعال', 'Organization')}
         </label>
         {orgSwitcherOptions.length > 1 ? (
           <select
+            id="org-workspace-switcher"
             value={currentOrg.slug}
             onChange={(e) => navigate(`/org/${e.target.value}/overview`)}
-            className="w-full px-2.5 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs font-bold text-[var(--text-primary)] focus:outline-none focus:border-emerald-500"
+            className="w-full px-2.5 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)]"
           >
             {orgSwitcherOptions.map((item) => (
               <option key={item.slug} value={item.slug}>
@@ -306,20 +304,20 @@ export const OrganizationLayout: React.FC = () => {
             ))}
           </select>
         ) : (
-          <div className="px-2.5 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs font-bold text-[var(--text-primary)] truncate">
+          <div className="px-2.5 py-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)] truncate">
             {currentOrg.name[lang]}
           </div>
         )}
         <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] font-mono">
-          <span>{roleLabel}</span>
-          <span className="uppercase">{isDemoOrg ? currentOrg.planTier : 'LIVE'}</span>
+          <span className="truncate">{roleLabel}</span>
+          <span>{isDemoOrg ? currentOrg.planTier.toUpperCase() : 'LIVE'}</span>
         </div>
       </div>
 
       {/* Primary + Collapsible Secondary Navigation */}
-      <nav className="flex-1 overflow-y-auto p-3 space-y-4">
+      <nav aria-label="Organization workspace navigation" className="flex-1 overflow-y-auto p-3 space-y-4">
         <div className="space-y-1">
-          <div className="px-2.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-1">
+          <div className="px-2.5 text-[11px] font-semibold text-[var(--text-muted)] mb-1">
             {t('جریان اصلی عملیات', 'Core Workspace')}
           </div>
           {primaryNavItems.map((item) => {
@@ -332,9 +330,9 @@ export const OrganizationLayout: React.FC = () => {
                 onClick={() => setMobileNavOpen(false)}
                 className={({ isActive }) => {
                   const active = isPrimaryActive(item, isActive);
-                  return `flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-xs font-semibold transition ${
+                  return `flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-semibold transition ${
                     active
-                      ? 'bg-emerald-600 text-white shadow-xs'
+                      ? 'bg-emerald-700 text-white'
                       : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]'
                   }`;
                 }}
@@ -344,7 +342,7 @@ export const OrganizationLayout: React.FC = () => {
                   <span className="truncate">{item.label}</span>
                 </div>
                 {item.badge && (
-                  <span className="px-1.5 py-0.5 rounded-md bg-black/15 dark:bg-white/15 font-mono text-[10px] tabular-nums">
+                  <span className="font-mono text-[10px] tabular-nums opacity-90">
                     {item.badge}
                   </span>
                 )}
@@ -363,12 +361,14 @@ export const OrganizationLayout: React.FC = () => {
               <div key={group.id} className="space-y-1">
                 <button
                   type="button"
+                  aria-expanded={isOpen}
                   onClick={() => toggleGroup(group.id)}
                   className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[11px] font-semibold text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition cursor-pointer"
                 >
                   <span className="truncate">{group.title}</span>
                   <ChevronDown
                     className={`w-3.5 h-3.5 shrink-0 transition-transform ${isOpen ? 'rotate-180' : ''}`}
+                    aria-hidden="true"
                   />
                 </button>
 
@@ -430,8 +430,15 @@ export const OrganizationLayout: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-[var(--bg-app)] text-[var(--text-primary)] flex">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:start-2 focus:z-50 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-emerald-700 focus:text-white focus:text-xs focus:font-semibold"
+      >
+        {t('پرش به محتوای اصلی', 'Skip to main content')}
+      </a>
+
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:block w-68 shrink-0 border-e border-[var(--border-subtle)] bg-[var(--bg-card)] sticky top-0 h-screen">
+      <aside className="hidden lg:block w-64 shrink-0 border-e border-[var(--border-subtle)] bg-[var(--bg-card)] sticky top-0 h-screen">
         {SidebarContent}
       </aside>
 
@@ -456,22 +463,22 @@ export const OrganizationLayout: React.FC = () => {
       {/* Main Column */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Utility Header */}
-        <header className="sticky top-0 z-30 h-15 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur-md px-4 sm:px-6 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <header className="sticky top-0 z-30 h-14 border-b border-[var(--border-subtle)] bg-[var(--bg-card)]/95 backdrop-blur-md px-4 sm:px-6 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 min-w-0 text-xs">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
-              className="lg:hidden p-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] cursor-pointer"
+              className="lg:hidden p-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] cursor-pointer"
               aria-label="Open Navigation"
+              aria-expanded={mobileNavOpen}
             >
               <Menu className="w-4 h-4" />
             </button>
-            <span className="text-xs font-bold truncate text-[var(--text-primary)]">
+            <span className="font-bold truncate text-[var(--text-primary)]">
               {currentOrg.name[lang]}
             </span>
-            <span
-              className={`hidden sm:inline-flex items-center px-2 py-0.5 rounded-md border font-mono text-[10px] font-bold whitespace-nowrap ${modeBadge.classes}`}
-            >
+            <span aria-hidden="true" className="hidden sm:inline text-[var(--text-muted)]">·</span>
+            <span className="hidden sm:inline text-[11px] font-medium text-[var(--text-secondary)] whitespace-nowrap">
               {modeBadge.label}
             </span>
           </div>
@@ -482,9 +489,9 @@ export const OrganizationLayout: React.FC = () => {
               <button
                 type="button"
                 onClick={() => navigate('/expert')}
-                className="hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 text-xs font-bold whitespace-nowrap hover:bg-sky-500/20 transition cursor-pointer"
+                className="hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] text-xs font-semibold whitespace-nowrap hover:border-emerald-600 transition cursor-pointer"
               >
-                <Briefcase className="w-3.5 h-3.5" />
+                <Briefcase className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" aria-hidden="true" />
                 <span>{t('محیط متخصص', 'Expert View')}</span>
               </button>
             )}
@@ -492,9 +499,9 @@ export const OrganizationLayout: React.FC = () => {
               <button
                 type="button"
                 onClick={() => navigate('/admin')}
-                className="hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300 text-xs font-bold whitespace-nowrap hover:bg-violet-500/20 transition cursor-pointer"
+                className="hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] text-xs font-semibold whitespace-nowrap hover:border-emerald-600 transition cursor-pointer"
               >
-                <Shield className="w-3.5 h-3.5" />
+                <Shield className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" aria-hidden="true" />
                 <span>{t('پنل پلتفرم', 'Platform Admin')}</span>
               </button>
             )}
@@ -502,22 +509,27 @@ export const OrganizationLayout: React.FC = () => {
             <button
               type="button"
               onClick={() => navigate(`${base}/notifications`)}
-              className="relative p-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:border-emerald-500 transition cursor-pointer"
+              className="relative p-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-emerald-600 transition cursor-pointer"
               title={t('اعلان‌ها', 'Notifications')}
+              aria-label={t('اعلان‌ها', 'Notifications')}
             >
-              <Bell className="w-4 h-4" />
+              <Bell className="w-4 h-4" aria-hidden="true" />
               {unreadOrgNotifs > 0 && (
-                <span className="w-2 h-2 rounded-full bg-rose-500 absolute top-1.5 end-1.5" />
+                <span className="sr-only">{unreadOrgNotifs} unread notifications</span>
+              )}
+              {unreadOrgNotifs > 0 && (
+                <span className="w-2 h-2 rounded-full bg-rose-600 absolute top-1.5 end-1.5" aria-hidden="true" />
               )}
             </button>
 
             <button
               type="button"
               onClick={() => setHelpOpen(true)}
-              className="p-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:border-emerald-500 transition cursor-pointer"
+              className="p-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-emerald-600 transition cursor-pointer"
               title={t('راهنمای صفحه', 'Contextual Help')}
+              aria-label={t('راهنمای صفحه', 'Contextual Help')}
             >
-              <HelpCircle className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+              <HelpCircle className="w-4 h-4 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
             </button>
 
             <ThemeLangControls />
@@ -528,17 +540,18 @@ export const OrganizationLayout: React.FC = () => {
                 logout();
                 navigate('/login');
               }}
-              className="p-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:border-rose-500/60 text-rose-600 dark:text-rose-400 transition cursor-pointer"
+              className="p-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-rose-500/60 text-rose-700 dark:text-rose-400 transition cursor-pointer"
               title={t('خروج', 'Sign Out')}
+              aria-label={t('خروج', 'Sign Out')}
             >
-              <LogOut className="w-4 h-4" />
+              <LogOut className="w-4 h-4" aria-hidden="true" />
             </button>
           </div>
         </header>
 
         {/* Consented Support Banner */}
         {activeSupportSession && activeSupportSession.targetOrganizationId === currentOrg.id && (
-          <div className="bg-violet-600 text-white px-4 py-2 text-xs font-bold flex items-center justify-between gap-2">
+          <div className="bg-violet-700 text-white px-4 py-2 text-xs font-semibold flex items-center justify-between gap-2">
             <span>
               {t(
                 `نشست پشتیبانی زمان‌دار فعال (فقط خواندنی) — دلیل: ${activeSupportSession.reason}`,
@@ -551,7 +564,7 @@ export const OrganizationLayout: React.FC = () => {
           </div>
         )}
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">
+        <main id="main-content" className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">
           <Outlet />
         </main>
       </div>

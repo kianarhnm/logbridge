@@ -1,0 +1,14 @@
+# Risk Register — LogBridge
+
+| ID | Risk Description | Category | Likelihood | Impact | Status / Mitigation |
+|---|---|---|---|---|---|
+| **R-01** | Missing Django 5.1 initial migrations for `compliance` (9 models) & `remediation` (2 models) block fresh DB bootstrap | Technical / Release | High | Critical | **OPEN (`BLOCKED`)** — Generate & review via `.github/workflows/generate-django-migrations.yml` on disposable PG16 DBs. Never `--fake`. |
+| **R-02** | Untested PostgreSQL 16 runtime & Ruff lint checks in local sandbox | Quality / CI | High | High | **OPEN (`BLOCKED`)** — Must pass `.github/workflows/backend-postgres-ci.yml` on GitHub Actions before merge. |
+| **R-03** | Unverified live Vercel `backend` 6 mandatory env vars (`DJANGO_SECRET_KEY`, `DATABASE_URL`, `REDIS_URL`, `ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS`, `CSRF_TRUSTED_ORIGINS`) | Ops / Security | Medium | Critical | **OPEN (`BLOCKED`)** — Verify in Vercel dashboard without exposing secrets; confirm `/api/health/` returns HTTP 200. |
+| **R-04** | Rendered desktop/mobile browser screenshot inspection unavailable in sandbox (no Playwright/Chromium) | UX / QA | Medium | Low | **OPEN (`VERIFIED_WITH_LIMITATIONS`)** — Run Playwright capture against `logbridge-six.vercel.app` & staging preview externally. |
+| **R-05** | Iranian AFTA clauses unverified; premature activation could cause regulatory misrepresentation | Compliance | Medium | High | **MITIGATED (fail-closed)** — Zero clauses hardcoded; `can_activate_regulatory_control` blocks unverified sources. |
+| **R-06** | Transitive npm/bun vulnerabilities (e.g., prior `ws@8.22.2`) | Supply Chain | Low | Medium | **MITIGATED (Stage 5J)** — Upgraded `ws@8.23.4`; `bun audit` reports 0 vulnerabilities (337 packages). Keep automated CI audit active. |
+| **R-07** | Over-reliance on simulated marketplace/escrow/remediation appearing production-live to evaluators | Product / Trust | Medium | High | **MITIGATED** — Explicit `SIMULATED LIVE`, `DEMO_ONLY`, `dry_run_completed`, and non-certification disclaimers across UI & docs. |
+| **R-08** | At-least-once Outbox (`IncidentTimelineEvent` adapter) could deliver duplicate events on retry | Reliability | Medium | Medium | **ACCEPTED (with consumer idempotency)** — Consumers must be idempotent; dedicated `OutboxEvent` table planned if throughput requires. |
+| **R-09** | Historical AI session model IDs/subscription tiers missing from repository | Academic / Governance | Low | Low | **OPEN (`NOT VERIFIED`)** — Owner must fill confirmation checklist in `AI_USAGE_AND_DEVELOPMENT_DISCLOSURE.md` prior to submission. |
+| **R-10** | Live market demand for governance/sanitization bridge layer unvalidated | Commercial | High | Medium | **OPEN (Pre-commercial)** — Run 3–5 design-partner pilots before enabling paid billing or live escrow settlement. |

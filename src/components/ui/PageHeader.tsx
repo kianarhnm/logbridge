@@ -45,11 +45,11 @@ export const PageHeader: React.FC<PageHeaderProps> = ({
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="space-y-1.5 min-w-0">
           {eyebrow && (
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400 block">
+            <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 block">
               {eyebrow}
             </span>
           )}
-          <h1 className="text-xl sm:text-2xl font-extrabold text-[var(--text-primary)] tracking-tight leading-snug">
+          <h1 className="text-xl sm:text-2xl font-bold text-[var(--text-primary)] tracking-tight leading-snug">
             {title}
           </h1>
           {subtitle && (

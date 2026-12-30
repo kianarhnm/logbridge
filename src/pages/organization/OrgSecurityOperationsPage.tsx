@@ -381,6 +381,7 @@ export const SecurityOperationsConsole: React.FC<SecurityOperationsConsoleProps>
               <button
                 key={stage.step}
                 type="button"
+                aria-pressed={active}
                 title={`Step ${stage.step}: ${stage.title}`}
                 onClick={() => {
                   setState((prev) => jumpToSocStep(prev, stage.step));
@@ -667,8 +668,16 @@ export const SecurityOperationsConsole: React.FC<SecurityOperationsConsoleProps>
                         return (
                           <tr
                             key={ev.eventId}
+                            tabIndex={0}
+                            aria-selected={isSelected}
                             onClick={() => setSelectedEventId(ev.eventId)}
-                            className={`cursor-pointer transition ${
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                setSelectedEventId(ev.eventId);
+                              }
+                            }}
+                            className={`cursor-pointer transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-600 ${
                               isSelected ? 'bg-emerald-600/10' : 'hover:bg-[var(--bg-surface)]/70'
                             }`}
                           >
@@ -964,12 +973,12 @@ export const SecurityOperationsConsole: React.FC<SecurityOperationsConsoleProps>
             </div>
           </section>
 
-          {/* 7-Stage Policy Traceability Table */}
+          {/* 9-Stage Policy Traceability Table */}
           <section className="border border-[var(--border-subtle)] rounded-xl bg-[var(--bg-card)] overflow-hidden">
             <div className="px-4 py-3 border-b border-[var(--border-subtle)] text-sm font-semibold text-[var(--text-primary)]">
               {t(
-                'زنجیره ردیابی ۷ مرحله‌ای: چارچوب → الزام → کنترل → سیاست → رخداد → اقدام → شاهد',
-                '7-Stage Traceability: Framework → Requirement → Control → Policy → Incident → Action → Evidence'
+                'زنجیره ردیابی ۹ مرحله‌ای: چارچوب → الزام → کنترل → سیاست سازمان → رخداد → اقدام → شاهد → راستی‌آزمایی → ممیزی',
+                '9-Stage Traceability: Framework → Requirement → Control → Organization Policy → Incident → Action → Evidence → Verification → Audit'
               )}
             </div>
             <div className="divide-y divide-[var(--border-subtle)]">

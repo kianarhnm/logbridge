@@ -192,6 +192,7 @@ jobs:
             tests/test_stage5g2_integration.py \
             tests/test_stage5g3_completion.py \
             tests/test_stage5h_regulatory_and_soc.py \
+            tests/test_stage5j_release_blockers.py \
             tests/test_observability_phase46.py \
             tests/test_telemetry.py \
             tests/test_opentelemetry_integrations.py \

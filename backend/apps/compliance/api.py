@@ -458,10 +458,10 @@ class PersonalDataBreachSerializer(serializers.ModelSerializer):
 
 class PersonalDataBreachWriteSerializer(serializers.Serializer):
     incident_id = serializers.UUIDField(required=False)
-    is_personal_data_breach = serializers.BooleanField(default=False)
-    gdpr_scope_applies = serializers.BooleanField(default=False)
-    risk_to_rights_and_freedoms = serializers.BooleanField(default=False)
-    high_risk_to_individuals = serializers.BooleanField(default=False)
+    is_personal_data_breach = serializers.BooleanField(required=False, allow_null=True, default=None)
+    gdpr_scope_applies = serializers.BooleanField(required=False, allow_null=True, default=None)
+    risk_to_rights_and_freedoms = serializers.BooleanField(required=False, allow_null=True, default=None)
+    high_risk_to_individuals = serializers.BooleanField(required=False, allow_null=True, default=None)
     awareness_at = serializers.DateTimeField(required=False, allow_null=True, default=None)
     art33_decision_rationale = serializers.CharField(required=False, allow_blank=True, default="")
     supervisory_notice_status = serializers.ChoiceField(
@@ -1084,10 +1084,10 @@ class PersonalDataBreachListCreateView(APIView):
         record = PersonalDataBreachRecord.objects.create(
             organization=org,
             incident=incident,
-            is_personal_data_breach=data["is_personal_data_breach"],
-            gdpr_scope_applies=data["gdpr_scope_applies"],
-            risk_to_rights_and_freedoms=data["risk_to_rights_and_freedoms"],
-            high_risk_to_individuals=data["high_risk_to_individuals"],
+            is_personal_data_breach=data.get("is_personal_data_breach"),
+            gdpr_scope_applies=data.get("gdpr_scope_applies"),
+            risk_to_rights_and_freedoms=data.get("risk_to_rights_and_freedoms"),
+            high_risk_to_individuals=data.get("high_risk_to_individuals"),
             awareness_at=data["awareness_at"],
             art33_decision_rationale=data["art33_decision_rationale"].strip(),
             supervisory_notice_status=data["supervisory_notice_status"],

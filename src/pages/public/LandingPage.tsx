@@ -317,11 +317,86 @@ export const LandingPage: React.FC = () => {
         <ConceptualArchitectureDiagram />
       </section>
 
+      {/* Four Product Pillars & Differentiated B2B Positioning */}
+      <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2 pb-3 border-b border-[var(--border-subtle)]">
+          <div className="space-y-1 max-w-3xl">
+            <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 block">
+              {t('موقعیت‌یابی محصول', 'Platform Positioning')}
+            </span>
+            <h2 className="text-xl sm:text-2xl font-bold text-[var(--text-primary)]">
+              {t(
+                'چهار ستون LogBridge برای عملیات قابل‌ممیزی و همکاری تخصصی',
+                'Four Pillars Unifying Operations, Governance, and Specialist Resolution'
+              )}
+            </h2>
+          </div>
+          <Link
+            to="/features"
+            className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap"
+          >
+            {t('مرور کامل قابلیت‌ها ←', 'Explore Platform Features →')}
+          </Link>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 border border-[var(--border-subtle)] rounded-xl bg-[var(--bg-card)] divide-y sm:divide-y-0 sm:divide-x rtl:sm:divide-x-reverse divide-[var(--border-subtle)] overflow-hidden">
+          {[
+            {
+              num: '01',
+              title: t('پایش و جمع‌آوری', 'Monitor & Collect'),
+              status: t('در دسترس (API و دمو)', 'Available'),
+              desc: t(
+                'اتصال OTLP و وب‌هوک از ابزارهای پایش موجود در ۶ ماژول استاندارد بدون جایگزینی عامل‌ها.',
+                'Ingests OTLP and webhook telemetry across 6 canonical modules without replacing existing agents.'
+              ),
+            },
+            {
+              num: '02',
+              title: t('تحلیل و مدیریت', 'Analyze & Manage'),
+              status: t('در دسترس (بخش‌هایی دمو)', 'Available'),
+              desc: t(
+                'چرخه عمر واحد رخداد، همبسته‌سازی غیردقیق‌نما (متمایز از علیت اثبات‌شده) و تحلیل اثر تغییرات.',
+                'Single Incident source of truth, dependency-aware correlation (distinct from causation), and change impact.'
+              ),
+            },
+            {
+              num: '03',
+              title: t('محافظت و همکاری', 'Protect & Collaborate'),
+              status: t('در دسترس (هش SHA-256)', 'Available'),
+              desc: t(
+                'دروازه پالایش اسرار با تأیید انسانی، ابطال خودکار تأیید پس از ویرایش و اسنپ‌شات تغییرناپذیر EvidenceShare.',
+                'Sanitization gate with human approval, edit-based invalidation, and immutable SHA-256 EvidenceShare.'
+              ),
+            },
+            {
+              num: '04',
+              title: t('اتصال و حل مسئله', 'Connect & Resolve'),
+              status: t('دمو / پرداخت برنامه‌ریزی‌شده', 'Partial / External'),
+              desc: t(
+                'تطبیق متخصص و ثبت راه‌حل در پایگاه دانش؛ تسویه مالی زنده و اتصال‌دهنده‌های اجرایی نیازمند ادغام بیرونی هستند.',
+                'Specialist collaboration and runbook archiving; live escrow settlement and live infra connectors require external setup.'
+              ),
+            },
+          ].map((pillar) => (
+            <div key={pillar.num} className="p-5 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
+                <span className="font-mono font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
+                  {pillar.num}
+                </span>
+                <span className="text-[11px]">{pillar.status}</span>
+              </div>
+              <h3 className="text-sm font-bold text-[var(--text-primary)]">{pillar.title}</h3>
+              <p className="text-xs text-[var(--text-secondary)] leading-relaxed">{pillar.desc}</p>
+            </div>
+          ))}
+        </div>
+      </section>
+
       {/* Regulatory Governance & Honest Capability Availability */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pb-3 border-b border-[var(--border-subtle)]">
           <div className="space-y-1 max-w-3xl">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 block">
+            <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 block">
               {t('حاکمیت مقرراتی و شفافیت قابلیت‌ها', 'Governance & Capability Transparency')}
             </span>
             <h2 className="text-xl sm:text-2xl font-bold text-[var(--text-primary)]">
@@ -335,12 +410,16 @@ export const LandingPage: React.FC = () => {
             to="/security-demo"
             className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap"
           >
-            {t('مشاهده زنجیره ردیابی ۷ مرحله‌ای ←', 'Inspect 7-Stage Traceability →')}
+            {t('مشاهده زنجیره ردیابی ۹ مرحله‌ای ←', 'Inspect 9-Stage Traceability →')}
           </Link>
         </div>
 
+        <p className="text-xs text-[var(--text-secondary)] bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-xl px-4 py-3 font-mono overflow-x-auto whitespace-nowrap">
+          Framework → Requirement → Control → Organization Policy → Incident → Action → Evidence → Verification → Audit
+        </p>
+
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <div className="lg:col-span-5 border border-[var(--border-subtle)] rounded-2xl bg-[var(--bg-card)] overflow-hidden">
+          <div className="lg:col-span-5 border border-[var(--border-subtle)] rounded-xl bg-[var(--bg-card)] overflow-hidden">
             <div className="px-5 py-3 border-b border-[var(--border-subtle)] text-xs font-semibold text-[var(--text-primary)]">
               {t('مرجع چارچوب‌های ثبت‌شده', 'Canonical Framework Registry')}
             </div>

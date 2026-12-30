@@ -44,6 +44,7 @@ export const LogBridgeLogo: React.FC<LogBridgeLogoProps> = ({
           fill="none"
           xmlns="http://www.w3.org/2000/svg"
           className="w-5/6 h-5/6 relative z-10"
+          aria-hidden="true"
         >
           {/* Left log bracket [ */}
           <path
@@ -55,7 +56,7 @@ export const LogBridgeLogo: React.FC<LogBridgeLogoProps> = ({
           />
           {/* Right log bracket ] */}
           <path
-            d="M24 8H27V24H27"
+            d="M24 8H27V24H24"
             stroke="#10B981"
             strokeWidth="2.4"
             strokeLinecap="round"
@@ -68,7 +69,7 @@ export const LogBridgeLogo: React.FC<LogBridgeLogoProps> = ({
             strokeWidth="2.2"
             strokeLinecap="round"
           />
-          {/* Bridge pillars / log entry indicator dots */}
+          {/* Bridge pillars */}
           <circle cx="12" cy="19.5" r="1.3" fill="#10B981" />
           <circle cx="16" cy="15.5" r="1.6" fill="#34D399" />
           <circle cx="20" cy="19.5" r="1.3" fill="#10B981" />
@@ -83,12 +84,9 @@ export const LogBridgeLogo: React.FC<LogBridgeLogoProps> = ({
         </svg>
       </div>
 
-      {/* Typography:
-          "Log" in refined emerald, "Bridge" in text primary / white.
-      */}
       <div className="flex flex-col leading-none select-none">
-        <div className={`font-mono font-black tracking-tight flex items-baseline ${textSizes[size]}`}>
-          <span className="text-emerald-600 dark:text-emerald-400 font-extrabold tracking-tight">Log</span>
+        <div className={`font-mono font-black tracking-tight flex items-baseline whitespace-nowrap ${textSizes[size]}`}>
+          <span className="text-emerald-700 dark:text-emerald-400 font-extrabold tracking-tight">Log</span>
           <span
             className={`font-sans font-bold tracking-normal ml-0.5 transition-colors ${
               onDarkBackground
@@ -98,12 +96,11 @@ export const LogBridgeLogo: React.FC<LogBridgeLogoProps> = ({
           >
             Bridge
           </span>
-          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 inline-block ml-1 shadow-xs" />
         </div>
 
         {showTagline && (
-          <span className="text-[10px] font-mono text-neutral-500 dark:text-neutral-400 tracking-wider uppercase mt-0.5">
-            Ops & Expert Network
+          <span className="text-[10px] font-medium text-[var(--text-muted)] tracking-wide mt-0.5">
+            Incident Operations & Expert Network
           </span>
         )}
       </div>

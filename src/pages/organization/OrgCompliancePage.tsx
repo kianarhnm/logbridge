@@ -158,10 +158,10 @@ export const OrgCompliancePage: React.FC = () => {
 
   const [breachModal, setBreachModal] = useState(Boolean(initialIncidentId && initialTab === 'breaches'));
   const [bIncidentId, setBIncidentId] = useState(initialIncidentId);
-  const [bIsPdb, setBIsPdb] = useState(false);
-  const [bGdprScope, setBGdprScope] = useState(false);
-  const [bRiskRights, setBRiskRights] = useState(false);
-  const [bHighRisk, setBHighRisk] = useState(false);
+  const [bIsPdb, setBIsPdb] = useState<boolean | null>(null);
+  const [bGdprScope, setBGdprScope] = useState<boolean | null>(null);
+  const [bRiskRights, setBRiskRights] = useState<boolean | null>(null);
+  const [bHighRisk, setBHighRisk] = useState<boolean | null>(null);
   const [bAwarenessAt, setBAwarenessAt] = useState('');
   const [bRationale, setBRationale] = useState('');
 
@@ -906,14 +906,24 @@ export const OrgCompliancePage: React.FC = () => {
                         </div>
                       </div>
                       <p className="text-[11px] font-mono text-[var(--text-muted)]">
-                        PII={String(b.is_personal_data_breach)} · GDPR={String(b.gdpr_scope_applies)} · Risk={String(b.risk_to_rights_and_freedoms)} · HighRisk={String(b.high_risk_to_individuals)}
+                        PII={b.is_personal_data_breach === null ? 'UNASSESSED' : String(b.is_personal_data_breach)}
+                        {' · '}GDPR={b.gdpr_scope_applies === null ? 'UNASSESSED' : String(b.gdpr_scope_applies)}
+                        {' · '}Risk={b.risk_to_rights_and_freedoms === null ? 'UNASSESSED' : String(b.risk_to_rights_and_freedoms)}
+                        {' · '}HighRisk={b.high_risk_to_individuals === null ? 'UNASSESSED' : String(b.high_risk_to_individuals)}
                       </p>
                       {b.obligation_assessment && (
-                        <p className="text-[11px] text-[var(--text-secondary)]">
-                          Art. 33(5) Register: <strong>{b.obligation_assessment.art33_5_internal_register_required ? 'Required' : 'Not Triggered'}</strong>{' '}
-                          · Art. 33 Supervisory: <strong>{b.obligation_assessment.art33_supervisory_notification_state}</strong>{' '}
-                          · Art. 34 Data Subject: <strong>{b.obligation_assessment.art34_data_subject_communication_state}</strong>
-                        </p>
+                        <div className="space-y-1 text-[11px] text-[var(--text-secondary)]">
+                          <p>
+                            Art. 33(5) Register: <strong>{b.obligation_assessment.art33_5_internal_register_required ? 'Required' : 'Not Triggered'}</strong>{' '}
+                            · Art. 33 Supervisory: <strong>{b.obligation_assessment.art33_supervisory_notification_state}</strong>{' '}
+                            · Art. 34 Data Subject: <strong>{b.obligation_assessment.art34_data_subject_communication_state}</strong>
+                          </p>
+                          {b.obligation_assessment.missing_fields.length > 0 && (
+                            <p className="font-mono text-amber-800 dark:text-amber-300">
+                              Missing / Conflict: {b.obligation_assessment.missing_fields.join(', ')}
+                            </p>
+                          )}
+                        </div>
                       )}
                       {b.art33_decision_rationale && <p>{b.art33_decision_rationale}</p>}
                     </div>
@@ -1054,10 +1064,28 @@ export const OrgCompliancePage: React.FC = () => {
       <Modal open={breachModal} onClose={() => setBreachModal(false)} title={t('ارزیابی نشت داده شخصی (GDPR)', 'Personal Data Breach Assessment')}>
         <form onSubmit={handleCreateBreach} className="space-y-3">
           <input type="text" value={bIncidentId} onChange={(e) => setBIncidentId(e.target.value)} placeholder="Incident UUID *" className="w-full px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono" required />
-          <label className="flex items-center gap-2"><input type="checkbox" checked={bIsPdb} onChange={(e) => setBIsPdb(e.target.checked)} className="accent-emerald-600" /> Confirmed Personal Data Breach</label>
-          <label className="flex items-center gap-2"><input type="checkbox" checked={bGdprScope} onChange={(e) => setBGdprScope(e.target.checked)} className="accent-emerald-600" /> GDPR Scope Applies</label>
-          <label className="flex items-center gap-2"><input type="checkbox" checked={bRiskRights} onChange={(e) => setBRiskRights(e.target.checked)} className="accent-emerald-600" /> Risk to Rights & Freedoms (Art. 33)</label>
-          <label className="flex items-center gap-2"><input type="checkbox" checked={bHighRisk} onChange={(e) => setBHighRisk(e.target.checked)} className="accent-emerald-600" /> High Risk to Individuals (Art. 34)</label>
+          {(
+            [
+              ['Confirmed Personal Data Breach', bIsPdb, setBIsPdb],
+              ['GDPR Scope Applies', bGdprScope, setBGdprScope],
+              ['Risk to Rights & Freedoms (Art. 33)', bRiskRights, setBRiskRights],
+              ['High Risk to Individuals (Art. 34)', bHighRisk, setBHighRisk],
+            ] as Array<[string, boolean | null, React.Dispatch<React.SetStateAction<boolean | null>>]>
+          ).map(([labelText, val, setter]) => (
+            <label key={labelText} className="flex items-center justify-between gap-3 text-xs">
+              <span>{labelText}</span>
+              <select
+                aria-label={labelText}
+                value={val === null ? 'unknown' : val ? 'yes' : 'no'}
+                onChange={(e) => setter(e.target.value === 'unknown' ? null : e.target.value === 'yes')}
+                className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-xs font-mono"
+              >
+                <option value="unknown">Unassessed (null)</option>
+                <option value="yes">Yes (true)</option>
+                <option value="no">No (false)</option>
+              </select>
+            </label>
+          ))}
           <input type="datetime-local" value={bAwarenessAt} onChange={(e) => setBAwarenessAt(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono" />
           <textarea value={bRationale} onChange={(e) => setBRationale(e.target.value)} rows={2} placeholder="Decision rationale" className="w-full px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)]" />
           <div className="flex justify-end gap-2">

@@ -32,15 +32,16 @@ export function DataTable<T>({
   }
 
   return (
-    <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] overflow-hidden shadow-xs">
+    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] overflow-hidden">
       <div className="overflow-x-auto">
-        <table className="w-full text-xs">
+        <table className="w-full text-xs tabular-nums">
           <thead className="bg-[var(--bg-surface)] border-b border-[var(--border-subtle)] text-[var(--text-secondary)]">
             <tr>
               {columns.map((col) => (
                 <th
                   key={col.key}
-                  className={`py-3 px-4 font-bold text-start whitespace-nowrap ${col.className || ''}`}
+                  scope="col"
+                  className={`py-2.5 px-4 font-semibold text-start whitespace-nowrap ${col.className || ''}`}
                 >
                   {col.header}
                 </th>
@@ -52,14 +53,25 @@ export function DataTable<T>({
               <tr
                 key={keyExtractor(row)}
                 onClick={onRowClick ? () => onRowClick(row) : undefined}
-                className={`${
+                onKeyDown={
                   onRowClick
-                    ? 'cursor-pointer hover:bg-[var(--bg-surface)] transition-colors'
+                    ? (e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onRowClick(row);
+                        }
+                      }
+                    : undefined
+                }
+                tabIndex={onRowClick ? 0 : undefined}
+                className={
+                  onRowClick
+                    ? 'cursor-pointer hover:bg-[var(--bg-surface)] focus-visible:bg-[var(--bg-surface)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-600 transition-colors'
                     : ''
-                }`}
+                }
               >
                 {columns.map((col) => (
-                  <td key={col.key} className={`py-3 px-4 text-start align-middle ${col.className || ''}`}>
+                  <td key={col.key} className={`py-2.5 px-4 text-start align-middle ${col.className || ''}`}>
                     {col.render(row)}
                   </td>
                 ))}

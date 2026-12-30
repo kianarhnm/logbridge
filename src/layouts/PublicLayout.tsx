@@ -35,7 +35,15 @@ export const PublicLayout: React.FC = () => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [envMenuOpen, setEnvMenuOpen] = useState(false);
 
-  const navLinks = [
+  const primaryNavLinks = [
+    { to: '/features', label: t('ویژگی‌ها', 'Features') },
+    { to: '/how-it-works', label: t('نحوه عملکرد', 'How It Works') },
+    { to: '/security-demo', label: t('دموی امنیت', 'Security Demo') },
+    { to: '/dossier', label: t('پرونده پروژه', 'Business Dossier') },
+    { to: '/docs', label: t('مستندات', 'Docs') },
+  ];
+
+  const allNavLinks = [
     { to: '/', label: t('خانه', 'Home'), end: true },
     { to: '/how-it-works', label: t('نحوه عملکرد', 'How It Works') },
     { to: '/features', label: t('ویژگی‌ها', 'Features') },
@@ -70,25 +78,31 @@ export const PublicLayout: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-[var(--bg-app)] text-[var(--text-primary)] flex flex-col">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:start-2 focus:z-50 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-emerald-700 focus:text-white focus:text-xs focus:font-semibold"
+      >
+        {t('پرش به محتوای اصلی', 'Skip to main content')}
+      </a>
+
       {/* Public Top Navigation */}
-      <header className="sticky top-0 z-40 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur-md">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+      <header className="sticky top-0 z-40 border-b border-[var(--border-subtle)] bg-[var(--bg-card)]/95 backdrop-blur-md">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-6">
           <Link to="/" className="shrink-0">
             <LogBridgeLogo size="sm" showTagline={false} />
           </Link>
 
-          {/* Desktop Public Nav */}
-          <nav className="hidden lg:flex items-center gap-1">
-            {navLinks.map((item) => (
+          {/* Desktop Public Nav — 5 concise single-line links */}
+          <nav aria-label="Primary navigation" className="hidden lg:flex items-center gap-6">
+            {primaryNavLinks.map((item) => (
               <NavLink
                 key={item.to}
                 to={item.to}
-                end={item.end}
                 className={({ isActive }) =>
-                  `px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition ${
+                  `py-1 text-xs font-semibold whitespace-nowrap shrink-0 border-b-2 transition-colors ${
                     isActive
-                      ? 'bg-emerald-600 text-white shadow-xs'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-panel)]'
+                      ? 'border-emerald-700 text-emerald-800 dark:border-emerald-400 dark:text-emerald-300'
+                      : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]'
                   }`
                 }
               >
@@ -122,8 +136,10 @@ export const PublicLayout: React.FC = () => {
               <div className="relative">
                 <button
                   type="button"
+                  aria-expanded={envMenuOpen}
+                  aria-haspopup="menu"
                   onClick={() => setEnvMenuOpen(!envMenuOpen)}
-                  className="flex items-center gap-2 px-3 py-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 text-xs font-bold text-[var(--text-primary)] cursor-pointer"
+                  className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-emerald-600/40 bg-emerald-500/10 text-xs font-semibold text-[var(--text-primary)] cursor-pointer"
                 >
                   <span className="w-6 h-6 rounded-lg bg-emerald-600 text-white text-[10px] font-mono flex items-center justify-center">
                     {accountAvatar}
@@ -195,8 +211,9 @@ export const PublicLayout: React.FC = () => {
             <button
               type="button"
               onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-              className="lg:hidden p-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] cursor-pointer"
+              className="lg:hidden p-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] cursor-pointer"
               aria-label="Toggle Menu"
+              aria-expanded={mobileMenuOpen}
             >
               {mobileMenuOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
             </button>
@@ -207,15 +224,15 @@ export const PublicLayout: React.FC = () => {
         {mobileMenuOpen && (
           <div className="lg:hidden border-t border-[var(--border-subtle)] bg-[var(--bg-card)] px-4 py-3 space-y-2">
             <div className="grid grid-cols-2 gap-1.5">
-              {navLinks.map((item) => (
+              {allNavLinks.map((item) => (
                 <NavLink
                   key={item.to}
                   to={item.to}
                   end={item.end}
                   onClick={() => setMobileMenuOpen(false)}
                   className={({ isActive }) =>
-                    `px-3 py-2 rounded-xl text-xs font-bold ${
-                      isActive ? 'bg-emerald-600 text-white' : 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
+                    `px-3 py-2 rounded-lg text-xs font-semibold ${
+                      isActive ? 'bg-emerald-700 text-white' : 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
                     }`
                   }
                 >
@@ -228,14 +245,14 @@ export const PublicLayout: React.FC = () => {
                 <Link
                   to="/login"
                   onClick={() => setMobileMenuOpen(false)}
-                  className="flex-1 text-center py-2 rounded-xl border border-[var(--border-subtle)] text-xs font-bold"
+                  className="flex-1 text-center py-2 rounded-lg border border-[var(--border-subtle)] text-xs font-semibold"
                 >
                   {t('ورود', 'Sign In')}
                 </Link>
                 <Link
                   to="/register-organization"
                   onClick={() => setMobileMenuOpen(false)}
-                  className="flex-1 text-center py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold"
+                  className="flex-1 text-center py-2 rounded-lg bg-emerald-700 text-white text-xs font-semibold"
                 >
                   {t('ثبت‌نام سازمان', 'Register Org')}
                 </Link>
@@ -246,7 +263,7 @@ export const PublicLayout: React.FC = () => {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1">
+      <main id="main-content" className="flex-1">
         <Outlet />
       </main>
 
@@ -261,9 +278,12 @@ export const PublicLayout: React.FC = () => {
                 'Incident-Centric IT Operations & Expert Collaboration Platform. Connects your existing monitoring tools, correlates events into incidents, enforces sanitization review gates before specialist sharing, and turns approved resolutions into runbooks.'
               )}
             </p>
-            <span className="inline-block font-mono text-[10px] px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-800 dark:text-emerald-300">
-              {t('پشتیبانی از API بکند زنده + محیط دموی تعاملی', 'Live Backend API + Isolated Demo Sandbox Ready')}
-            </span>
+            <p className="text-[11px] text-[var(--text-muted)]">
+              {t(
+                'API بکند زنده · محیط دموی ایزوله · بدون ادعای گواهینامه ISO/NIST/AFTA',
+                'Live Backend API · Isolated Demo Sandbox · Not ISO/NIST/AFTA Certified'
+              )}
+            </p>
           </div>
           <div className="space-y-2">
             <h4 className="font-extrabold text-[var(--text-primary)]">{t('پلتفرم', 'Platform')}</h4>

@@ -200,6 +200,22 @@ class Stage5HGdprObligationTests(unittest.TestCase):
         self.assertEqual(res.art34_data_subject_communication_state, "required")
         self.assertEqual(res.missing_fields, ())
 
+    def test_contradictory_high_risk_without_art33_risk_fails_closed(self) -> None:
+        res = evaluate_gdpr_breach_obligations(
+            is_personal_data_breach=True,
+            gdpr_scope_applies=True,
+            risk_to_rights_and_freedoms=False,
+            high_risk_to_individuals=True,
+            awareness_at=datetime(2026, 12, 29, 8, 15, tzinfo=UTC),
+            affected_data_summary="EU customer payment profile metadata",
+            art33_decision_rationale="Contradictory flag test",
+        )
+        self.assertTrue(res.art33_5_internal_register_required)
+        self.assertEqual(res.art33_supervisory_notification_state, "insufficient_data")
+        self.assertIsNone(res.art33_notification_deadline)
+        self.assertEqual(res.art34_data_subject_communication_state, "required")
+        self.assertIn("contradictory_risk_assessment", res.missing_fields)
+
 
 class Stage5HPolicyObligationTests(unittest.TestCase):
     def _base_kwargs(self) -> dict[str, object]:

@@ -266,24 +266,40 @@ def can_activate_regulatory_control(
 
 def compute_conditional_gdpr_art33_deadline(
     *,
-    is_personal_data_breach: bool,
-    gdpr_scope_applies: bool,
-    risk_to_rights_and_freedoms: bool,
+    is_personal_data_breach: bool | None,
+    gdpr_scope_applies: bool | None,
+    risk_to_rights_and_freedoms: bool | None,
     awareness_at: datetime | None,
 ) -> tuple[datetime | None, str]:
     """Compute conditional GDPR Art. 33(1) 72-hour deadline ONLY when legally applicable.
 
     Returns (deadline_utc_or_None, rationale).
+    Never treats None (unassessed/unknown) as False.
     """
+    if is_personal_data_breach is None:
+        return (
+            None,
+            "Personal-data breach status is unassessed (INSUFFICIENT_DATA); no deadline computed.",
+        )
     if not is_personal_data_breach:
         return (
             None,
             "No personal-data breach confirmed; GDPR Art. 33 72-hour clock does not apply.",
         )
+    if gdpr_scope_applies is None:
+        return (
+            None,
+            "GDPR territorial/processing scope is unassessed (INSUFFICIENT_DATA); no deadline computed.",
+        )
     if not gdpr_scope_applies:
         return (
             None,
             "GDPR territorial/processing scope not applicable; record rationale in internal register if needed.",
+        )
+    if risk_to_rights_and_freedoms is None:
+        return (
+            None,
+            "Risk to rights and freedoms is unassessed (INSUFFICIENT_DATA); no deadline computed.",
         )
     if not risk_to_rights_and_freedoms:
         return (
@@ -343,6 +359,19 @@ def evaluate_gdpr_breach_obligations(
         )
 
     if not is_personal_data_breach:
+        if risk_to_rights_and_freedoms is True or high_risk_to_individuals is True:
+            missing.append("contradictory_breach_assessment")
+            return GdprBreachObligationAssessment(
+                art33_5_internal_register_required=False,
+                art33_supervisory_notification_state="insufficient_data",
+                art33_notification_deadline=None,
+                art34_data_subject_communication_state="insufficient_data",
+                missing_fields=tuple(missing),
+                rationale=(
+                    "Contradictory assessment: is_personal_data_breach=False conflicts with positive "
+                    "risk flags; failing closed as INSUFFICIENT_DATA."
+                ),
+            )
         return GdprBreachObligationAssessment(
             art33_5_internal_register_required=False,
             art33_supervisory_notification_state="not_applicable",
@@ -403,6 +432,10 @@ def evaluate_gdpr_breach_obligations(
         art34_state = "insufficient_data"
     elif high_risk_to_individuals:
         art34_state = "required"
+        if risk_to_rights_and_freedoms is False:
+            missing.append("contradictory_risk_assessment")
+            art33_state = "insufficient_data"
+            deadline = None
     else:
         art34_state = "not_required"
 

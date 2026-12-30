@@ -162,10 +162,10 @@ export interface PersonalDataBreachRecordDto {
   organization: string;
   incident: string;
   incident_title: string;
-  is_personal_data_breach: boolean;
-  gdpr_scope_applies: boolean;
-  risk_to_rights_and_freedoms: boolean;
-  high_risk_to_individuals: boolean;
+  is_personal_data_breach: boolean | null;
+  gdpr_scope_applies: boolean | null;
+  risk_to_rights_and_freedoms: boolean | null;
+  high_risk_to_individuals: boolean | null;
   awareness_at: string | null;
   art33_notification_deadline: string | null;
   art33_decision_rationale: string;
@@ -456,10 +456,10 @@ export const createBreachRecord = (
   orgSlug: string,
   payload: {
     incident_id: string;
-    is_personal_data_breach: boolean;
-    gdpr_scope_applies: boolean;
-    risk_to_rights_and_freedoms: boolean;
-    high_risk_to_individuals: boolean;
+    is_personal_data_breach?: boolean | null;
+    gdpr_scope_applies?: boolean | null;
+    risk_to_rights_and_freedoms?: boolean | null;
+    high_risk_to_individuals?: boolean | null;
     awareness_at?: string | null;
     art33_decision_rationale?: string;
     supervisory_notice_status?: 'not_required' | 'pending' | 'draft' | 'submitted';

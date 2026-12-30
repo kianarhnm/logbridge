@@ -475,10 +475,12 @@ class PersonalDataBreachRecord(UUIDTimestampedModel):
         on_delete=models.PROTECT,
         related_name="breach_records",
     )
-    is_personal_data_breach = models.BooleanField(default=False)
-    gdpr_scope_applies = models.BooleanField(default=False)
-    risk_to_rights_and_freedoms = models.BooleanField(default=False)
-    high_risk_to_individuals = models.BooleanField(default=False)
+    # Nullable tri-state booleans: True=explicitly present, False=explicitly absent,
+    # None=unassessed/unknown/insufficient evidence. Additive DDL preserves historical False rows.
+    is_personal_data_breach = models.BooleanField(null=True, blank=True, default=None)
+    gdpr_scope_applies = models.BooleanField(null=True, blank=True, default=None)
+    risk_to_rights_and_freedoms = models.BooleanField(null=True, blank=True, default=None)
+    high_risk_to_individuals = models.BooleanField(null=True, blank=True, default=None)
     awareness_at = models.DateTimeField(null=True, blank=True)
     art33_notification_deadline = models.DateTimeField(null=True, blank=True)
     art33_decision_rationale = models.TextField(blank=True, default="")
