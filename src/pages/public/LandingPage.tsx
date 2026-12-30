@@ -122,14 +122,21 @@ export const LandingPage: React.FC = () => {
               </span>
             </span>
 
-            <h1 className="text-3xl sm:text-4xl lg:text-[2.65rem] font-bold tracking-tight leading-snug sm:leading-[1.22] text-[var(--text-primary)]">
+            <h1 className="text-3xl sm:text-4xl lg:text-[2.6rem] font-bold text-[var(--text-primary)]">
               {t(
                 'مدیریت رخدادهای فنی و همکاری امن با متخصصان، بدون افشای داده‌های محرمانه',
                 'Resolve Complex Incidents With Verified Experts—Without Exposing Raw Secrets'
               )}
             </h1>
 
-            <p className="text-sm sm:text-[15px] text-[var(--text-secondary)] leading-relaxed">
+            <p className="text-sm sm:text-[15.5px] font-medium text-emerald-800 dark:text-emerald-300 editorial-prose">
+              {t(
+                'LogBridge پیوند میان تشخیص عملیاتی و رفع کنترل‌شده رخداد است.',
+                'LogBridge bridges operational detection and governed resolution.'
+              )}
+            </p>
+
+            <p className="text-sm sm:text-[15px] text-[var(--text-secondary)] leading-relaxed editorial-prose">
               {lang === 'fa' ? (
                 <>
                   <span className="bidi-tech font-semibold text-[var(--text-primary)]">LogBridge</span> جایگزین{' '}
@@ -244,8 +251,8 @@ export const LandingPage: React.FC = () => {
                 )}
               </div>
 
-              <h3 className="text-sm font-bold text-[var(--text-primary)]">{stage.title}</h3>
-              <p className="text-xs text-[var(--text-secondary)] leading-relaxed">{stage.desc}</p>
+              <h3 className="text-sm sm:text-[15px] font-bold text-[var(--text-primary)]">{stage.title}</h3>
+              <p className="text-xs sm:text-[13.5px] text-[var(--text-secondary)] leading-relaxed">{stage.desc}</p>
             </li>
           ))}
         </ol>
@@ -385,9 +392,76 @@ export const LandingPage: React.FC = () => {
                 </span>
                 <span className="text-[11px]">{pillar.status}</span>
               </div>
-              <h3 className="text-sm font-bold text-[var(--text-primary)]">{pillar.title}</h3>
-              <p className="text-xs text-[var(--text-secondary)] leading-relaxed">{pillar.desc}</p>
+              <h3 className="text-sm sm:text-[15px] font-bold text-[var(--text-primary)]">{pillar.title}</h3>
+              <p className="text-xs sm:text-[13.5px] text-[var(--text-secondary)] leading-relaxed">{pillar.desc}</p>
             </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Four Audience Entry Paths */}
+      <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-5">
+        <div className="space-y-1 pb-3 border-b border-[var(--border-subtle)]">
+          <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 block">
+            {t('مسیرهای مطالعه بر اساس نقش', 'Tailored Evaluation Paths')}
+          </span>
+          <h2 className="text-xl sm:text-2xl font-bold text-[var(--text-primary)]">
+            {t('LogBridge را از زاویه نیاز خود بررسی کنید', 'Explore LogBridge From Your Perspective')}
+          </h2>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {[
+            {
+              role: t('مدیران ارشد و امنیت', 'Executives & Security Leaders'),
+              question: t(
+                'چه سیاست‌ها، کنترل‌ها، تفکیک وظایف و ریسک‌هایی بر عملیات حاکم است؟',
+                'How are policies, approvals, accountability, and regulatory obligations governed?'
+              ),
+              cta: t('مرور دموی حاکمیت ←', 'Inspect Governance Demo →'),
+              to: '/security-demo',
+            },
+            {
+              role: t('تیم‌های DevOps، SRE و SOC', 'Ops, DevOps, SRE & SOC'),
+              question: t(
+                'زنجیره دریافت داده، پالایش SHA-256، سطوح اقدام ۱ تا ۵ و محدودیت‌ها چیست؟',
+                'How do ingestion, SHA-256 sanitization, Tiers 1–5, and API boundaries actually work?'
+              ),
+              cta: t('مطالعه مستندات فنی ←', 'Read Technical Docs →'),
+              to: '/docs',
+            },
+            {
+              role: t('اساتید و ارزیابان دانشگاهی', 'Professors & Evaluators'),
+              question: t(
+                'مسئله، معماری، ADRها، شواهد تست و افشای شفاف استفاده از هوش مصنوعی چیست؟',
+                'What motivated the design, how was it validated, and where was AI used?'
+              ),
+              cta: t('ورود به پرونده ۴ فاز ←', 'Open 4-Phase Dossier →'),
+              to: '/dossier',
+            },
+            {
+              role: t('مشتریان، شرکا و سرمایه‌گذاران', 'Customers, Partners & Investors'),
+              question: t(
+                'تمایز واقعی نسبت به رقبا، فرضیات مدل درآمدی و نقشه راه محصول کدام است؟',
+                'How does LogBridge differ from 6 alternatives, and what is live vs planned?'
+              ),
+              cta: t('ویژگی‌ها و مقایسه ←', 'Features & Comparison →'),
+              to: '/features',
+            },
+          ].map((path) => (
+            <Link
+              key={path.to}
+              to={path.to}
+              className="group p-5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:border-emerald-600/60 transition-colors flex flex-col justify-between gap-4"
+            >
+              <div className="space-y-2">
+                <h3 className="text-[15px] font-bold text-[var(--text-primary)]">{path.role}</h3>
+                <p className="text-[13px] text-[var(--text-secondary)] leading-relaxed">{path.question}</p>
+              </div>
+              <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 group-hover:underline">
+                {path.cta}
+              </span>
+            </Link>
           ))}
         </div>
       </section>
@@ -461,18 +535,28 @@ export const LandingPage: React.FC = () => {
                 <thead className="bg-[var(--bg-surface)] text-[var(--text-secondary)]">
                   <tr>
                     <th className="text-start font-semibold px-4 py-2.5">{t('قابلیت', 'Capability')}</th>
-                    <th className="text-start font-semibold px-4 py-2.5">{t('وضعیت', 'Status')}</th>
+                    <th className="text-start font-semibold px-4 py-2.5">{t('وضعیت استاندارد', 'Canonical Status')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-subtle)]">
                   {PLATFORM_CAPABILITY_STATUSES.map((row) => (
                     <tr key={row.capability}>
-                      <td className="px-4 py-2.5">
+                      <td className="px-4 py-3">
                         <div className="font-semibold text-[var(--text-primary)]">{row.capability}</div>
-                        <div className="text-[11px] text-[var(--text-secondary)]">{row.detail}</div>
+                        <div className="text-xs text-[var(--text-secondary)] mt-0.5 leading-relaxed">{row.detail}</div>
                       </td>
-                      <td className="px-4 py-2.5 font-mono text-[11px] whitespace-nowrap text-[var(--text-secondary)]">
-                        {row.availability}
+                      <td className="px-4 py-3 align-top whitespace-nowrap">
+                        <span
+                          className={`bidi-code font-semibold px-2 py-0.5 rounded border text-[11px] ${
+                            row.canonicalStatus === 'VERIFIED' || row.canonicalStatus === 'VERIFIED_WITH_LIMITATIONS'
+                              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300'
+                              : row.canonicalStatus === 'BLOCKED' || row.canonicalStatus === 'FAILED'
+                              ? 'border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-300'
+                              : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          {row.canonicalStatus}
+                        </span>
                       </td>
                     </tr>
                   ))}

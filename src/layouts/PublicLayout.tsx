@@ -268,41 +268,47 @@ export const PublicLayout: React.FC = () => {
       </main>
 
       {/* Public Footer */}
-      <footer className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] py-10 mt-12">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 grid grid-cols-1 md:grid-cols-4 gap-8 text-xs">
-          <div className="space-y-3 md:col-span-2">
+      <footer className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] py-12 mt-12">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-8 text-sm">
+          <div className="space-y-3 sm:col-span-2">
             <LogBridgeLogo size="sm" showTagline />
-            <p className="text-[var(--text-secondary)] leading-relaxed max-w-md">
+            <p className="text-[var(--text-secondary)] leading-relaxed max-w-md text-xs sm:text-[13px]">
               {t(
-                'پلتفرم رخدادمحور عملیات فناوری اطلاعات و همکاری با متخصصان: اتصال ابزارهای پایش موجود، همبسته‌سازی رخدادها، پالایش کنترل‌شده اسرار پیش از اشتراک‌گذاری و حفظ دانش حل بحران.',
-                'Incident-Centric IT Operations & Expert Collaboration Platform. Connects your existing monitoring tools, correlates events into incidents, enforces sanitization review gates before specialist sharing, and turns approved resolutions into runbooks.'
+                'LogBridge پیوند میان تشخیص عملیاتی و رفع کنترل‌شده رخداد است: اتصال به ابزارهای پایش موجود، همبسته‌سازی رخدادها، پالایش اسرار با تأیید انسانی و حفظ دانش حل بحران.',
+                'LogBridge bridges operational detection and governed resolution — connecting existing monitoring tools, sanitizing evidence under human approval, coordinating vetted specialists, and archiving runbooks.'
               )}
             </p>
-            <p className="text-[11px] text-[var(--text-muted)]">
+            <p className="text-xs text-[var(--text-muted)]">
               {t(
                 'API بکند زنده · محیط دموی ایزوله · بدون ادعای گواهینامه ISO/NIST/AFTA',
                 'Live Backend API · Isolated Demo Sandbox · Not ISO/NIST/AFTA Certified'
               )}
             </p>
           </div>
-          <div className="space-y-2">
-            <h4 className="font-extrabold text-[var(--text-primary)]">{t('پلتفرم', 'Platform')}</h4>
-            <div className="flex flex-col gap-1.5 text-[var(--text-secondary)]">
-              <Link to="/features" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('ویژگی‌ها', 'Features')}</Link>
-              <Link to="/how-it-works" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('فرآیند ۶ گام', 'How It Works')}</Link>
-              <Link to="/domains" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('۶ ماژول پایش', '6 Monitoring Modules')}</Link>
-              <Link to="/security-demo" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('دموی عملیات امنیت', 'Security Operations Demo')}</Link>
-              <Link to="/dossier" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('پرونده ۴ فاز (۷۱ مؤلفه)', '4-Phase Dossier (71 Items)')}</Link>
-              <Link to="/docs" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('مستندات فنی', 'Documentation')}</Link>
+          <div className="space-y-2.5">
+            <h4 className="text-xs font-bold uppercase tracking-wide text-[var(--text-primary)]">{t('پلتفرم', 'Platform')}</h4>
+            <div className="flex flex-col gap-2 text-xs sm:text-[13px] text-[var(--text-secondary)]">
+              <Link to="/features" className="hover:text-emerald-700 dark:hover:text-emerald-400 transition-colors">{t('ویژگی‌ها و مقایسه', 'Features & Comparison')}</Link>
+              <Link to="/how-it-works" className="hover:text-emerald-700 dark:hover:text-emerald-400 transition-colors">{t('فرآیند سرتاسری', 'How It Works')}</Link>
+              <Link to="/domains" className="hover:text-emerald-700 dark:hover:text-emerald-400 transition-colors">{t('۶ ماژول پایش', '6 Monitoring Modules')}</Link>
+              <Link to="/security-demo" className="hover:text-emerald-700 dark:hover:text-emerald-400 transition-colors">{t('دموی عملیات امنیت', 'Security Operations Demo')}</Link>
             </div>
           </div>
-          <div className="space-y-2">
-            <h4 className="font-extrabold text-[var(--text-primary)]">{t('شروع به کار', 'Get Started')}</h4>
-            <div className="flex flex-col gap-1.5 text-[var(--text-secondary)]">
-              <Link to="/login" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('ورود به پنل', 'Sign In')}</Link>
-              <Link to="/register-organization" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('ثبت‌نام سازمان جدید', 'Register Organization')}</Link>
-              <Link to="/experts/apply" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('درخواست عضویت متخصصان', 'Apply as Expert')}</Link>
-              <Link to="/pricing" className="hover:text-emerald-600 dark:hover:text-emerald-400">{t('طرح‌ها و تعرفه', 'Plans & Pricing')}</Link>
+          <div className="space-y-2.5">
+            <h4 className="text-xs font-bold uppercase tracking-wide text-[var(--text-primary)]">{t('ارزیابی و مستندات', 'Evaluation & Docs')}</h4>
+            <div className="flex flex-col gap-2 text-xs sm:text-[13px] text-[var(--text-secondary)]">
+              <Link to="/dossier" className="hover:text-emerald-700 dark:hover:text-emerald-400 transition-colors">{t('پرونده ۴ فاز (۷۱ مؤلفه)', '4-Phase Dossier (71 Items)')}</Link>
+              <Link to="/docs" className="hover:text-emerald-700 dark:hover:text-emerald-400 transition-colors">{t('مستندات معماری', 'Architecture Docs')}</Link>
+              <Link to="/pricing" className="hover:text-emerald-700 dark:hover:text-emerald-400 transition-colors">{t('طرح‌های نمایشی', 'Plans (Hypotheses)')}</Link>
+              <Link to="/experts" className="hover:text-emerald-700 dark:hover:text-emerald-400 transition-colors">{t('شبکه متخصصان', 'Verified Experts')}</Link>
+            </div>
+          </div>
+          <div className="space-y-2.5">
+            <h4 className="text-xs font-bold uppercase tracking-wide text-[var(--text-primary)]">{t('شروع به کار', 'Get Started')}</h4>
+            <div className="flex flex-col gap-2 text-xs sm:text-[13px] text-[var(--text-secondary)]">
+              <Link to="/login" className="hover:text-emerald-700 dark:hover:text-emerald-400 transition-colors">{t('ورود / دموی تعاملی', 'Sign In / Demo Persona')}</Link>
+              <Link to="/register-organization" className="hover:text-emerald-700 dark:hover:text-emerald-400 transition-colors">{t('ثبت‌نام سازمان جدید', 'Register Organization')}</Link>
+              <Link to="/experts/apply" className="hover:text-emerald-700 dark:hover:text-emerald-400 transition-colors">{t('درخواست عضویت متخصصان', 'Apply as Expert')}</Link>
             </div>
           </div>
         </div>

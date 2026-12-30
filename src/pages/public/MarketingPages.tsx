@@ -48,26 +48,201 @@ export const FeaturesPage: React.FC = () => {
     },
   ];
 
+  const capabilityMatrix = [
+    {
+      name: t('جمع‌آوری در ۶ ماژول استاندارد', '6-Module Telemetry Ingestion'),
+      value: t('دریافت یکسان هشدارها بدون تعویض ابزار فعلی', 'Normalizes existing telemetry without agent replacement'),
+      roles: 'Ops / SRE / DevOps',
+      controls: 'Tenant RBAC · OTLP / Webhook',
+      output: t('رویداد ساختاریافته با زمان‌بندی یکسان', 'Normalized Event timeline'),
+      status: 'VERIFIED_WITH_LIMITATIONS',
+    },
+    {
+      name: t('رخداد واحد و تحلیل همبستگی', 'Single Incident & Correlation'),
+      value: t('یک منبع حقیقت برای رخدادهای فنی و امنیتی', 'One source of truth (no SecurityIncident split)'),
+      roles: 'Ops / SOC L1–L2',
+      controls: 'Deterministic heuristics (non-causal)',
+      output: t('پرونده رخداد و کاندیداهای همبسته', 'Correlated Incident record'),
+      status: 'VERIFIED_WITH_LIMITATIONS',
+    },
+    {
+      name: t('پالایش اسرار و EvidenceShare تغییرناپذیر', 'Sanitization Gate & SHA-256 Snapshot'),
+      value: t('خروج کنترل‌شده شواهد با تأیید انسانی', 'Zero raw secret leakage outside tenant boundary'),
+      roles: 'Privacy Reviewer / Org Admin',
+      controls: 'SHA-256 digest · Edit invalidates approval',
+      output: t('بسته شواهد امضاشده و قفل‌شده', 'Immutable EvidenceShare'),
+      status: 'VERIFIED_WITH_LIMITATIONS',
+    },
+    {
+      name: t('موتور سیاست Fail-Closed', 'Fail-Closed Policy Engine'),
+      value: t('شواهد ناکافی هیچ‌گاه MET محسوب نمی‌شود', 'Missing evidence never evaluates as MET'),
+      roles: 'Security / Compliance Manager',
+      controls: 'MET / NOT_MET / INSUFFICIENT_DATA · 7→9 chain',
+      output: t('نتیجه قابل‌ممیزی ارزیابی خط‌مشی', 'Auditable PolicyEvaluation'),
+      status: 'VERIFIED_WITH_LIMITATIONS',
+    },
+    {
+      name: t('دفتر نقض GDPR (شرطی ۷۲ ساعته)', 'GDPR Conditional Breach Register'),
+      value: t('تفکیک ماده ۳۳(۵)، ۳۳ و ۳۴ با وضعیت سه‌حالته', 'Separates internal docs, supervisory, and subject notices'),
+      roles: 'DPO / Legal / Admin',
+      controls: 'Nullable tri-state booleans · Contradiction guard',
+      output: t('رکورد تصمیم و ساعت شرطی ۷۲ ساعته', 'Breach register decision log'),
+      status: 'BLOCKED',
+    },
+    {
+      name: t('اقدامات اصلاحی کنترل‌شده (سطوح ۱ تا ۵)', 'Controlled Remediation (Tiers 1–5)'),
+      value: t('جداسازی سطح SOC از مجوز اجرا', 'SOC tier never grants execution rights; Tier 5 blocked'),
+      roles: 'Requester ≠ Independent Approver',
+      controls: 'SoD · Dry-run default (dry_run_completed)',
+      output: t('گزارش شبیه‌سازی و تأیید مستقل', 'Dry-run & verification record'),
+      status: 'BLOCKED',
+    },
+  ];
+
+  const competitors = [
+    {
+      name: 'Sentry',
+      strength: t('ردیابی خطای اپلیکیشن، استک‌تریس و عملکرد کد', 'Application error tracking, stack traces & APM'),
+      role: t('مکمل (منبع ورودی)', 'Complementary (Upstream)'),
+      diff: t('لاگ‌های Sentry را به چرخه رخداد، پالایش و همکاری متخصص پیوند می‌دهد.', 'Ingests Sentry signals into governed incidents & sanitized collaboration.'),
+    },
+    {
+      name: 'Datadog',
+      strength: t('پلتفرم جامع مانیتورینگ، APM، لاگ و SIEM در مقیاس بالا', 'Broad cloud observability, APM, logs & SIEM ecosystem'),
+      role: t('مکمل / هم‌پوشان جزئی', 'Complementary / Partial Overlap'),
+      diff: t('جایگزین APM/SIEM نیست؛ تمرکز بر دروازه پالایش و همکاری برون‌سازمانی است.', 'Not a telemetry suite replacement; focuses on human-gated sharing & specialist workflow.'),
+    },
+    {
+      name: 'Better Stack',
+      strength: t('مانیتورینگ آپتایم، مدیریت لاگ و آنکال سبک', 'Uptime monitoring, log management & modern on-call'),
+      role: t('هم‌پوشان در هشداردهی', 'Overlap in Alerting'),
+      diff: t('تلفن/آنکال زنده ندارد؛ بر سیاست‌های Fail-Closed و شواهد ممیزی تمرکز دارد.', 'No live telephony paging; centers on fail-closed policy & audit evidence.'),
+    },
+    {
+      name: 'PagerDuty',
+      strength: t('تشدید هشدار، برنامه‌ریزی شیفت آنکال و پاسخ رخداد سازمانی', 'Enterprise on-call scheduling, escalation & paging'),
+      role: t('هم‌پوشان در تریاژ', 'Overlap in Escalation'),
+      diff: t('دروازه پالایش SHA-256، ثبت GDPR و اتاق همکاری متخصص تأییدشده را اضافه می‌کند.', 'Adds SHA-256 sanitization gate, GDPR register & vetted expert room.'),
+    },
+    {
+      name: 'Upwork',
+      strength: t('بازارچه جهانی فریلنسری با نقدینگی و اسکرو واقعی', 'Global freelance liquidity with live escrow & contracts'),
+      role: t('جایگزین در تأمین متخصص', 'Alternative for Talent'),
+      diff: t('اسکرو زنده هنوز فعال نیست؛ مزیت LogBridge اتصال مستقیم به رخداد و شواهد پالایش‌شده است.', 'LogBridge escrow is contract-only/planned; differentiator is incident-bound sanitized evidence.'),
+    },
+    {
+      name: 'Freelancer.com',
+      strength: t('شبکه گسترده فریلنسر، رقابت و پرداخت نقطه‌عطفی', 'Large global talent pool, contests & milestone payments'),
+      role: t('جایگزین در تأمین متخصص', 'Alternative for Talent'),
+      diff: t('برای پروژه عمومی نیست؛ اختصاصاً برای همکاری کنترل‌شده روی رخدادهای فنی طراحی شده است.', 'Purpose-built for scoped incident resolution rather than general freelance bidding.'),
+    },
+  ];
+
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8">
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-12">
       <PageHeader
-        eyebrow="CAPABILITIES"
+        eyebrow="CAPABILITIES & DIFFERENTIATION"
         title={t('ویژگی‌های هسته LogBridge', 'Core Platform Capabilities')}
         subtitle={t(
-          'طراحی‌شده برای تیم‌های مهندسی که می‌خواهند مدیریت رخداد و همکاری برون‌سپاری امن را در یک پلتفرم یکپارچه داشته باشند.',
-          'Purpose-built for engineering organizations needing unified incident triage, controlled secret redaction, and vetted specialist collaboration.'
+          'LogBridge پیوند میان تشخیص عملیاتی و رفع کنترل‌شده رخداد است — طراحی‌شده برای تیم‌هایی که ابزارهای پایش فعلی را حفظ کرده و حاکمیت، پالایش و همکاری امن را اضافه می‌کنند.',
+          'LogBridge bridges operational detection and governed resolution — complementing existing monitoring tools with incident governance, secret redaction, and vetted specialist collaboration.'
         )}
       />
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
         {capabilities.map((cap, idx) => (
-          <div key={idx} className="p-6 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-2">
-            <span className="font-mono text-xs font-bold text-emerald-600 dark:text-emerald-400">0{idx + 1}</span>
-            <h3 className="text-base font-extrabold">{cap.title}</h3>
-            <p className="text-xs text-[var(--text-secondary)] leading-relaxed">{cap.desc}</p>
+          <div key={idx} className="p-6 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-2.5">
+            <span className="font-mono text-xs font-bold text-emerald-700 dark:text-emerald-400">0{idx + 1}</span>
+            <h3 className="text-base font-bold text-[var(--text-primary)]">{cap.title}</h3>
+            <p className="text-sm text-[var(--text-secondary)] leading-relaxed">{cap.desc}</p>
           </div>
         ))}
       </div>
+
+      {/* Standardized Capability Specification Matrix */}
+      <section className="space-y-4">
+        <div className="space-y-1">
+          <h2 className="text-xl sm:text-2xl font-bold text-[var(--text-primary)]">
+            {t('مشخصات استاندارد قابلیت‌ها و وضعیت واقعی', 'Standardized Capability Specifications')}
+          </h2>
+          <p className="text-sm text-[var(--text-secondary)] editorial-prose">
+            {t(
+              'وضعیت هر قابلیت صرفاً از ۶ برچسب رسمی پروژه پیروی می‌کند. موارد نیازمند مایگریشن PostgreSQL 16 صریحاً BLOCKED علامت‌گذاری شده‌اند.',
+              'Every capability uses one of the 6 canonical statuses. Capabilities awaiting PostgreSQL 16 migrations or CI are marked BLOCKED.'
+            )}
+          </p>
+        </div>
+
+        <div className="overflow-x-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)]">
+          <table className="w-full text-sm">
+            <thead className="bg-[var(--bg-surface)] text-xs text-[var(--text-secondary)]">
+              <tr>
+                <th className="text-start font-semibold px-4 py-3">{t('قابلیت', 'Capability')}</th>
+                <th className="text-start font-semibold px-4 py-3">{t('نقش‌ها', 'Roles')}</th>
+                <th className="text-start font-semibold px-4 py-3">{t('کنترل امنیتی / سیاست', 'Policy & Security Control')}</th>
+                <th className="text-start font-semibold px-4 py-3">{t('خروجی', 'Output')}</th>
+                <th className="text-start font-semibold px-4 py-3">{t('وضعیت', 'Status')}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border-subtle)]">
+              {capabilityMatrix.map((row) => (
+                <tr key={row.name}>
+                  <td className="px-4 py-3 align-top">
+                    <div className="font-semibold text-[var(--text-primary)]">{row.name}</div>
+                    <div className="text-xs text-[var(--text-secondary)] mt-0.5">{row.value}</div>
+                  </td>
+                  <td className="px-4 py-3 align-top text-xs text-[var(--text-secondary)]">{row.roles}</td>
+                  <td className="px-4 py-3 align-top text-xs text-[var(--text-secondary)]">{row.controls}</td>
+                  <td className="px-4 py-3 align-top text-xs text-[var(--text-secondary)]">{row.output}</td>
+                  <td className="px-4 py-3 align-top whitespace-nowrap">
+                    <span className="bidi-code px-2 py-0.5 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[11px] font-semibold">
+                      {row.status}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Evidence-Based Competitive Positioning */}
+      <section className="space-y-4">
+        <div className="space-y-1">
+          <h2 className="text-xl sm:text-2xl font-bold text-[var(--text-primary)]">
+            {t('مقایسه مستند با ۶ ابزار و بازارچه موجود', 'Grounded Positioning vs. 6 Existing Platforms')}
+          </h2>
+          <p className="text-sm text-[var(--text-secondary)] editorial-prose">
+            {t(
+              'ماتریس کامل ۲۳ بُعدی و منابع رسمی در پرونده پروژه موجود است. عبارت «NOT FOUND IN REVIEWED SOURCES» هیچ‌گاه به معنای نبود قطعی قابلیت در رقیب نیست و هیچ ادعای برتری جهانی بدون شاهد مطرح نمی‌شود.',
+              'The full 23-dimension matrix and source URLs live in the project dossier. This summary credits competitor strengths honestly and treats unverified absences as NOT FOUND IN REVIEWED SOURCES.'
+            )}
+          </p>
+        </div>
+
+        <div className="overflow-x-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-card)]">
+          <table className="w-full text-sm">
+            <thead className="bg-[var(--bg-surface)] text-xs text-[var(--text-secondary)]">
+              <tr>
+                <th className="text-start font-semibold px-4 py-3">{t('پلتفرم', 'Platform')}</th>
+                <th className="text-start font-semibold px-4 py-3">{t('نقطه قوت اصلی رقیب', 'Primary Strength')}</th>
+                <th className="text-start font-semibold px-4 py-3">{t('نسبت با LogBridge', 'Relationship')}</th>
+                <th className="text-start font-semibold px-4 py-3">{t('تفاوت یا شکاف واقعی', 'Differentiation / Honest Gap')}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border-subtle)]">
+              {competitors.map((c) => (
+                <tr key={c.name}>
+                  <td className="px-4 py-3 font-semibold text-[var(--text-primary)] whitespace-nowrap">{c.name}</td>
+                  <td className="px-4 py-3 text-xs sm:text-[13px] text-[var(--text-secondary)]">{c.strength}</td>
+                  <td className="px-4 py-3 text-xs font-medium text-emerald-800 dark:text-emerald-300 whitespace-nowrap">{c.role}</td>
+                  <td className="px-4 py-3 text-xs sm:text-[13px] text-[var(--text-secondary)]">{c.diff}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
     </div>
   );
 };
@@ -107,8 +282,8 @@ export const HowItWorksPage: React.FC = () => {
                 }
               />
             </div>
-            <h3 className="text-sm font-extrabold">{node.name[lang]}</h3>
-            <p className="text-xs text-[var(--text-secondary)] leading-relaxed">{node.detailedDesc[lang]}</p>
+            <h3 className="text-sm sm:text-[15px] font-bold">{node.name[lang]}</h3>
+            <p className="text-xs sm:text-[13.5px] text-[var(--text-secondary)] leading-relaxed">{node.detailedDesc[lang]}</p>
           </div>
         ))}
       </div>
@@ -142,12 +317,12 @@ export const DomainsOverviewPage: React.FC = () => {
               </span>
               <StatusBadge label={mod.shortTitle[lang]} tone="success" />
             </div>
-            <h3 className="text-base font-extrabold">{mod.title[lang]}</h3>
-            <p className="text-xs text-[var(--text-secondary)] leading-relaxed">{mod.subtitle[lang]}</p>
+            <h3 className="text-base font-bold">{mod.title[lang]}</h3>
+            <p className="text-sm text-[var(--text-secondary)] leading-relaxed">{mod.subtitle[lang]}</p>
             <ul className="space-y-1.5 pt-2 border-t border-[var(--border-subtle)]">
               {mod.subLayers[lang].map((sub, i) => (
-                <li key={i} className="text-xs text-[var(--text-primary)] flex items-center gap-2">
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                <li key={i} className="text-xs sm:text-[13px] text-[var(--text-primary)] flex items-center gap-2">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                   <span>{sub}</span>
                 </li>
               ))}
@@ -269,18 +444,18 @@ export const PricingPage: React.FC = () => {
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8">
       <PageHeader
-        eyebrow="PLANS & ENTITLEMENTS"
-        title={t('طرح‌های اشتراک سازمانی (نمایشی)', 'Subscription Plans & Feature Entitlements')}
+        eyebrow="COMMERCIAL HYPOTHESES · DEMO_ONLY"
+        title={t('طرح‌های اشتراک سازمانی (فرضیات نمایشی)', 'Subscription Plans & Commercial Hypotheses')}
         subtitle={t(
-          'سطوح دسترسی قابلیت‌هایی مانند سرویس‌های نامحدود، تحلیل‌ها و تایید دوگانه در محیط دمو بر اساس طرح اشتراک سازمان کنترل می‌شود.',
-          'Feature entitlements such as service quotas, advanced analytics, and dual-approval privacy gates are enforced per organization plan tier.'
+          'مبالغ و سطوح اشتراک صرفاً فرضیات مدل کسب‌وکار و قوانین دسترسی نمایشی هستند. هیچ مشتری پولی، درآمد تاییدشده یا درگاه پرداخت زنده‌ای وجود ندارد.',
+          'Tiers and prices represent business-model hypotheses and simulated feature entitlements only — no paying customers, revenue claims, or live PSP billing exist.'
         )}
       />
 
       <DemoNotice
         text={t(
-          'مبالغ و وضعیت پرداخت در این نسخه کاملاً نمایشی بوده و هیچ درگاه پرداخت واقعی متصل نیست.',
-          'Pricing tiers and invoices in this release represent simulated entitlement rules only — no live billing gateway is connected.'
+          'مبالغ و وضعیت پرداخت در این نسخه کاملاً نمایشی بوده (DEMO_ONLY / PLANNED) و هیچ درگاه پرداخت واقعی متصل نیست.',
+          'Pricing tiers and invoices are DEMO_ONLY / PLANNED — live settlement and PSP integration remain disabled (LIVE_SETTLEMENT_ENABLED=False).'
         )}
       />
 

@@ -1,6 +1,8 @@
 # LogBridge Positioning and Differentiation
 
 ## 1. Core Positioning Statement
+> **LogBridge bridges operational detection and governed resolution.**
+>
 > **For engineering, DevOps, SRE, and security operations teams** who already run monitoring tools (such as Sentry, Prometheus, Zabbix, or Datadog) yet lack a safe, auditable way to turn critical incidents into verified, governed resolutions—especially when bringing in external specialists—**LogBridge is a two-sided B2B incident-operations and governance platform** that unifies monitoring ingestion, incident lifecycle, privacy-gated evidence sharing, policy traceability, and scoped specialist collaboration.
 
 Unlike standalone observability tools, standalone on-call pagers, or general-purpose freelance marketplaces, LogBridge focuses on the **governed bridge between operational detection and verified resolution**—keeping raw telemetry inside the tenant boundary.

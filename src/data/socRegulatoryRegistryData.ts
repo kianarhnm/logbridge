@@ -254,9 +254,18 @@ export type CapabilityAvailability =
   | 'Planned'
   | 'Requires External Integration';
 
+export type CanonicalCapabilityStatus =
+  | 'VERIFIED'
+  | 'VERIFIED_WITH_LIMITATIONS'
+  | 'BLOCKED'
+  | 'FAILED'
+  | 'DEMO_ONLY'
+  | 'PLANNED';
+
 export interface PlatformCapabilityStatusRow {
   capability: string;
   availability: CapabilityAvailability;
+  canonicalStatus: CanonicalCapabilityStatus;
   detail: string;
 }
 
@@ -264,46 +273,55 @@ export const PLATFORM_CAPABILITY_STATUSES: PlatformCapabilityStatusRow[] = [
   {
     capability: 'Incident Lifecycle & 6 Canonical Modules',
     availability: 'Available',
-    detail: 'Single Incident source of truth across software, infrastructure, database, network, security, and storage_backup.',
+    canonicalStatus: 'VERIFIED_WITH_LIMITATIONS',
+    detail: 'Single Incident source of truth across software, infrastructure, database, network, security, and storage_backup. PG16 runtime CI pending.',
   },
   {
     capability: 'Sanitization Gate & SHA-256 EvidenceShare',
     availability: 'Available',
-    detail: 'Deterministic redaction, approval invalidation on edit, immutable EvidenceShare snapshots.',
+    canonicalStatus: 'VERIFIED_WITH_LIMITATIONS',
+    detail: 'Deterministic redaction, approval invalidation on edit, immutable EvidenceShare snapshots. Live PG16 tests pending.',
   },
   {
     capability: 'Policy Engine (Fail-Closed · 7-Stage Core Chain → 9-Stage Lifecycle)',
     availability: 'Available',
+    canonicalStatus: 'VERIFIED_WITH_LIMITATIONS',
     detail: 'MET / NOT_MET / INSUFFICIENT_DATA semantics; missing evidence never evaluates as MET.',
   },
   {
     capability: 'GDPR Conditional Breach Register (Art. 33(5)/33/34)',
     availability: 'Available',
-    detail: 'Conditional 72-hour clock; separate internal documentation, supervisory, and data-subject decisions.',
+    canonicalStatus: 'BLOCKED',
+    detail: 'Tri-state nullable fields with conditional 72-hour clock; initial compliance migration & PG16 CI pending.',
   },
   {
     capability: 'HyperShop Security Operations Live Playback',
     availability: 'Demonstration Only',
+    canonicalStatus: 'DEMO_ONLY',
     detail: 'Deterministic synthetic 14-step scenario isolated in the Demo Sandbox — never touches production DB.',
   },
   {
     capability: 'Controlled Remediation Actions (Tier 1–5)',
     availability: 'Demonstration Only',
-    detail: 'Authorization and SoD engine active; execution runs strictly in safe dry_run_completed simulation mode.',
+    canonicalStatus: 'BLOCKED',
+    detail: 'Authorization and SoD engine active; execution stays in safe dry_run_completed mode; initial remediation migration pending.',
   },
   {
     capability: 'Live Firewall / EDR / IAM / Network Connectors',
     availability: 'Requires External Integration',
+    canonicalStatus: 'PLANNED',
     detail: 'Disabled by default; requires customer-managed API credentials, TLS transport, and change-control sign-off.',
   },
   {
     capability: 'Official Iranian AFTA Clause Catalog',
     availability: 'Planned',
+    canonicalStatus: 'BLOCKED',
     detail: 'AFTA remains UNVERIFIED pending import and independent SHA-256 verification of official afta.gov.ir directives.',
   },
   {
     capability: 'Dedicated OutboxEvent Database Migration & Live PG16 CI Verification',
     availability: 'Planned',
+    canonicalStatus: 'BLOCKED',
     detail: 'Code and workflow ready; requires execution against GitHub Actions Django 5.1 + PostgreSQL 16 runner.',
   },
 ];
