@@ -51,13 +51,13 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_DB: logbridge_mig_fresh
+          POSTGRES_DB: logbridge_ci_mig_fresh
           POSTGRES_USER: logbridge_ci
           POSTGRES_PASSWORD: logbridge_ci_password
         ports:
           - "5432:5432"
         options: >-
-          --health-cmd="pg_isready -U logbridge_ci -d logbridge_mig_fresh"
+          --health-cmd="pg_isready -U logbridge_ci -d logbridge_ci_mig_fresh"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=12
@@ -120,14 +120,14 @@ jobs:
                   ver = cur.fetchone()[0]
                   if not (160000 <= ver < 170000):
                       raise SystemExit(f"Expected PostgreSQL 16, got version_num={ver}")
-                  cur.execute("CREATE DATABASE logbridge_mig_upgrade")
+                  cur.execute("CREATE DATABASE logbridge_ci_mig_upgrade")
           print("Created disposable logbridge_mig_upgrade database on PostgreSQL 16.")
           EOF
 
       - name: Record makemigrations dry-run plan
         env:
           POSTGRES_DB: logbridge_mig_fresh
-          DATABASE_URL: postgresql://logbridge_ci:logbridge_ci_password@127.0.0.1:5432/logbridge_mig_fresh
+          DATABASE_URL: postgresql://logbridge_ci:logbridge_ci_password@127.0.0.1:5432/logbridge_ci_mig_fresh
           TARGET_APPS: ${{ inputs.apps }}
         run: |
           set -euo pipefail
@@ -156,10 +156,10 @@ jobs:
       - name: Validate fresh PostgreSQL 16 install migration
         env:
           POSTGRES_DB: logbridge_mig_fresh
-          DATABASE_URL: postgresql://logbridge_ci:logbridge_ci_password@127.0.0.1:5432/logbridge_mig_fresh
+          DATABASE_URL: postgresql://logbridge_ci:logbridge_ci_password@127.0.0.1:5432/logbridge_ci_mig_fresh
         run: |
           set -euo pipefail
-          python scripts/check_ci_database_target.py --expected-db logbridge_mig_fresh
+          python scripts/check_ci_database_target.py --expected-db logbridge_ci_mig_fresh
           python manage.py migrate --noinput
           python manage.py migrate --check
           python scripts/verify_postgres_schema.py
@@ -167,10 +167,10 @@ jobs:
       - name: Validate existing database upgrade migration path
         env:
           POSTGRES_DB: logbridge_mig_upgrade
-          DATABASE_URL: postgresql://logbridge_ci:logbridge_ci_password@127.0.0.1:5432/logbridge_mig_upgrade
+          DATABASE_URL: postgresql://logbridge_ci:logbridge_ci_password@127.0.0.1:5432/logbridge_ci_mig_upgrade
         run: |
           set -euo pipefail
-          python scripts/check_ci_database_target.py --expected-db logbridge_mig_upgrade
+          python scripts/check_ci_database_target.py --expected-db logbridge_ci_mig_upgrade
           # Step 1: Initialize database strictly from prior committed migration history.
           (cd /tmp/logbridge_baseline_backend && python manage.py migrate --noinput)
           # Step 2: Upgrade forward using the newly generated migrations (never --fake).
