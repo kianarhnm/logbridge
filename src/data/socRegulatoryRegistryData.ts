@@ -14,6 +14,14 @@
  *   and verified by an authorized reviewer.
  */
 
+export interface FrameworkVerificationDimensions {
+  referenceVerified: 'VERIFIED' | 'UNVERIFIED';
+  requirementMappingReviewed: 'REVIEWED' | 'PARTIAL' | 'PENDING';
+  productImplementationVerified: 'VERIFIED_WITH_LIMITATIONS' | 'PARTIAL' | 'PLANNED';
+  orgControlEffectivenessVerified: 'PENDING_TENANT_EVIDENCE';
+  externalCertification: 'NOT_CLAIMED';
+}
+
 export interface FrameworkRegistryEntry {
   frameworkCode: string;
   frameworkName: string;
@@ -25,6 +33,7 @@ export interface FrameworkRegistryEntry {
   category: 'isms' | 'guidance' | 'regulation' | 'national_directive';
   mandateType: string;
   verificationStatus: 'verified' | 'unverified';
+  verificationDimensions: FrameworkVerificationDimensions;
   lastReviewedDate: string;
   applicabilityConditions: string;
   certificationClaimAllowed: false;
@@ -46,6 +55,13 @@ export const CANONICAL_FRAMEWORK_REGISTRY: FrameworkRegistryEntry[] = [
     category: 'isms',
     mandateType: 'voluntary_standard',
     verificationStatus: 'verified',
+    verificationDimensions: {
+      referenceVerified: 'VERIFIED',
+      requirementMappingReviewed: 'PARTIAL',
+      productImplementationVerified: 'VERIFIED_WITH_LIMITATIONS',
+      orgControlEffectivenessVerified: 'PENDING_TENANT_EVIDENCE',
+      externalCertification: 'NOT_CLAIMED',
+    },
     lastReviewedDate: '2026-12-29',
     applicabilityConditions:
       'Organizations establishing and maintaining an ISMS. Annex A provides 93 controls across 4 themes: Organizational (37), People (8), Physical (14), and Technological (34).',
@@ -79,6 +95,13 @@ export const CANONICAL_FRAMEWORK_REGISTRY: FrameworkRegistryEntry[] = [
     category: 'guidance',
     mandateType: 'guidance',
     verificationStatus: 'verified',
+    verificationDimensions: {
+      referenceVerified: 'VERIFIED',
+      requirementMappingReviewed: 'PARTIAL',
+      productImplementationVerified: 'VERIFIED_WITH_LIMITATIONS',
+      orgControlEffectivenessVerified: 'PENDING_TENANT_EVIDENCE',
+      externalCertification: 'NOT_CLAIMED',
+    },
     lastReviewedDate: '2026-12-29',
     applicabilityConditions:
       'Concept-level alignment across five lifecycle phases: Plan and Prepare, Detection and Reporting, Assessment and Decision, Responses, and Lessons Learnt.',
@@ -112,6 +135,13 @@ export const CANONICAL_FRAMEWORK_REGISTRY: FrameworkRegistryEntry[] = [
     category: 'guidance',
     mandateType: 'guidance',
     verificationStatus: 'verified',
+    verificationDimensions: {
+      referenceVerified: 'VERIFIED',
+      requirementMappingReviewed: 'REVIEWED',
+      productImplementationVerified: 'VERIFIED_WITH_LIMITATIONS',
+      orgControlEffectivenessVerified: 'PENDING_TENANT_EVIDENCE',
+      externalCertification: 'NOT_CLAIMED',
+    },
     lastReviewedDate: '2026-12-29',
     applicabilityConditions:
       'Voluntary incident-response guidance aligned with the six NIST CSF 2.0 functions: Govern, Identify, Protect, Detect, Respond, and Recover.',
@@ -146,6 +176,13 @@ export const CANONICAL_FRAMEWORK_REGISTRY: FrameworkRegistryEntry[] = [
     category: 'regulation',
     mandateType: 'regulation',
     verificationStatus: 'verified',
+    verificationDimensions: {
+      referenceVerified: 'VERIFIED',
+      requirementMappingReviewed: 'REVIEWED',
+      productImplementationVerified: 'VERIFIED_WITH_LIMITATIONS',
+      orgControlEffectivenessVerified: 'PENDING_TENANT_EVIDENCE',
+      externalCertification: 'NOT_CLAIMED',
+    },
     lastReviewedDate: '2026-12-29',
     applicabilityConditions:
       'Conditional legal obligation ONLY when GDPR territorial/material scope applies and an incident involves a personal data breach. Art. 33(5), Art. 33, and Art. 34 remain separate assessments.',
@@ -178,6 +215,13 @@ export const CANONICAL_FRAMEWORK_REGISTRY: FrameworkRegistryEntry[] = [
     category: 'national_directive',
     mandateType: 'national_directive',
     verificationStatus: 'unverified',
+    verificationDimensions: {
+      referenceVerified: 'UNVERIFIED',
+      requirementMappingReviewed: 'PENDING',
+      productImplementationVerified: 'PLANNED',
+      orgControlEffectivenessVerified: 'PENDING_TENANT_EVIDENCE',
+      externalCertification: 'NOT_CLAIMED',
+    },
     lastReviewedDate: '2026-12-29',
     applicabilityConditions:
       'Applies only to organizations within the statutory scope of AFTA directives (critical infrastructure, public bodies, accredited vendors). Exact clauses MUST be imported from official checksummed documents and independently verified.',

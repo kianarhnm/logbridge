@@ -8,6 +8,7 @@ import {
   AlertTriangle,
   BookOpen,
   ClipboardCheck,
+  Download,
   FileCheck2,
   Plus,
   RefreshCw,
@@ -427,6 +428,62 @@ export const OrgCompliancePage: React.FC = () => {
     { id: 'breaches', label: t('دفتر نشت (GDPR)', 'Breach Register'), icon: AlertTriangle },
   ];
 
+  const handleExportAuditPackage = () => {
+    const exportedAt = new Date().toISOString();
+    const payload = {
+      schemaVersion: '1.0.0',
+      exportedAt,
+      organizationSlug: activeOrgSlug,
+      sourceMode: dataSourceMode === 'api' ? 'LIVE_API' : 'DEMO_ONLY',
+      certificationDisclaimer:
+        'LogBridge provides workflow tooling supporting ISMS readiness and breach recordkeeping. ' +
+        'No ISO/IEC 27001, ISO/IEC 27035, NIST, GDPR, or AFTA certification or legal compliance is claimed.',
+      canonicalFrameworks: CANONICAL_FRAMEWORK_REGISTRY.map((fw) => ({
+        frameworkCode: fw.frameworkCode,
+        frameworkName: fw.frameworkName,
+        issuingAuthority: fw.issuingAuthority,
+        version: fw.version,
+        officialSourceUrl: fw.officialSourceUrl,
+        verificationDimensions: fw.verificationDimensions,
+        certificationClaimAllowed: fw.certificationClaimAllowed,
+        limitations: fw.limitations,
+      })),
+      tenantRecords:
+        dataSourceMode === 'api'
+          ? {
+              frameworksCount: frameworks.length,
+              controlsCount: controls.length,
+              regulatorySourcesCount: sources.length,
+              soaEntriesCount: soaEntries.length,
+              risksCount: risks.length,
+              rtpsCount: rtps.length,
+              breachRecordsCount: breaches.length,
+              regulatorySources: sources.map((s) => ({
+                id: s.id,
+                documentTitle: s.document_title,
+                verificationStatus: s.verification_status,
+                sourceReference: s.source_reference,
+                exactClause: s.exact_clause,
+                checksumSha256: s.document_checksum_sha256,
+              })),
+            }
+          : null,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `logbridge-audit-package-${activeOrgSlug}-${exportedAt.slice(0, 10)}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    pushToast(
+      t('بسته ممیزی JSON با برچسب منبع و سلب مسئولیت گواهینامه دریافت شد.', 'Audit package JSON exported with explicit source tag and non-certification disclaimer.'),
+      'success'
+    );
+  };
+
   return (
     <div className="space-y-6 animate-fadeIn">
       <PageHeader
@@ -439,6 +496,14 @@ export const OrgCompliancePage: React.FC = () => {
         actions={
           <>
             <DataModeToggle mode={dataSourceMode} onChange={setDataSourceMode} />
+            <button
+              type="button"
+              onClick={handleExportAuditPackage}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs font-bold cursor-pointer hover:border-emerald-600 transition"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {t('خروجی بسته ممیزی', 'Export Audit Package')}
+            </button>
             {dataSourceMode === 'api' && (
               <button
                 type="button"
@@ -505,7 +570,7 @@ export const OrgCompliancePage: React.FC = () => {
             </div>
             <div className="divide-y divide-[var(--border-subtle)] text-xs">
               {CANONICAL_FRAMEWORK_REGISTRY.map((fw) => (
-                <div key={fw.frameworkCode} className="p-4 space-y-1">
+                <div key={fw.frameworkCode} className="p-4 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-semibold text-[var(--text-primary)]">{fw.frameworkName}</span>
                     <span
@@ -521,6 +586,48 @@ export const OrgCompliancePage: React.FC = () => {
                   <p className="text-[11px] text-[var(--text-secondary)]">
                     {fw.issuingAuthority} · {fw.version} · {fw.publicationDate}
                   </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 pt-1 text-[11px]">
+                    <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-2">
+                      <div className="text-[var(--text-muted)]">
+                        {t('مرجع رسمی', 'Reference Verified')}
+                      </div>
+                      <div className={`font-mono font-semibold ${fw.verificationDimensions.referenceVerified === 'VERIFIED' ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-800 dark:text-amber-300'}`}>
+                        {fw.verificationDimensions.referenceVerified}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-2">
+                      <div className="text-[var(--text-muted)]">
+                        {t('نگاشت الزامات', 'Requirement Mapping Reviewed')}
+                      </div>
+                      <div className="font-mono font-semibold text-[var(--text-primary)]">
+                        {fw.verificationDimensions.requirementMappingReviewed}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-2">
+                      <div className="text-[var(--text-muted)]">
+                        {t('پیاده‌سازی محصول', 'Product Implementation Verified')}
+                      </div>
+                      <div className="font-mono font-semibold text-[var(--text-primary)]">
+                        {fw.verificationDimensions.productImplementationVerified}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-2">
+                      <div className="text-[var(--text-muted)]">
+                        {t('اثربخشی کنترل سازمان', 'Org Control Effectiveness')}
+                      </div>
+                      <div className="font-mono font-semibold text-amber-800 dark:text-amber-300">
+                        {fw.verificationDimensions.orgControlEffectivenessVerified}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-2">
+                      <div className="text-[var(--text-muted)]">
+                        {t('گواهینامه خارجی', 'External Certification')}
+                      </div>
+                      <div className="font-mono font-semibold text-[var(--text-secondary)]">
+                        {fw.verificationDimensions.externalCertification}
+                      </div>
+                    </div>
+                  </div>
                   <p className="text-[11px] text-[var(--text-muted)]">{fw.limitations}</p>
                 </div>
               ))}

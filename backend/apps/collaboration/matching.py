@@ -12,7 +12,9 @@ Invariants:
 
 from __future__ import annotations
 
+import re
 import uuid
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from django.db.models import Count, Q
@@ -51,6 +53,181 @@ def _normalize_slugs(values: list[str] | None) -> list[str]:
             seen.add(slug)
             result.append(slug)
     return result
+
+
+_ISO_CURRENCY_RE = re.compile(r"\b(USD|EUR|GBP|CAD|AUD|CHF|JPY|AED|TRY|IRR|IRT)\b", re.IGNORECASE)
+_AMOUNT_RE = re.compile(r"\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?")
+_NEGOTIABLE_HINTS = ("negotiable", "flexible", "tbd", "open", "upon request", "توافقی")
+
+
+def parse_monetary_summary(raw_value: str | None) -> dict[str, Any]:
+    """Safely extract currency code and Decimal min/max bounds from free-text budget/rate strings."""
+    cleaned = (raw_value or "").strip()
+    if not cleaned:
+        return {"raw": "", "currency": None, "min_amount": None, "max_amount": None, "is_negotiable": False}
+
+    lowered = cleaned.lower()
+    is_negotiable = any(token in lowered for token in _NEGOTIABLE_HINTS)
+
+    currency: str | None = None
+    iso_match = _ISO_CURRENCY_RE.search(cleaned)
+    if iso_match:
+        currency = iso_match.group(1).upper()
+    elif "$" in cleaned:
+        currency = "USD"
+    elif "€" in cleaned:
+        currency = "EUR"
+    elif "£" in cleaned:
+        currency = "GBP"
+    elif "تومان" in cleaned:
+        currency = "IRT"
+    elif "ریال" in cleaned:
+        currency = "IRR"
+
+    amounts: list[Decimal] = []
+    for token in _AMOUNT_RE.findall(cleaned):
+        try:
+            val = Decimal(token.replace(",", ""))
+        except InvalidOperation:
+            continue
+        if val.is_finite() and val > 0:
+            amounts.append(val)
+
+    min_amount = min(amounts) if amounts else None
+    max_amount = max(amounts) if amounts else None
+    return {
+        "raw": cleaned,
+        "currency": currency,
+        "min_amount": str(min_amount) if min_amount is not None else None,
+        "max_amount": str(max_amount) if max_amount is not None else None,
+        "is_negotiable": is_negotiable,
+    }
+
+
+def evaluate_budget_compatibility(
+    *,
+    org_budget_summary: str | None,
+    expert_rate_summary: str | None,
+    exchange_rate_to_org_currency: Decimal | str | None = None,
+    exchange_rate_source: str = "",
+    exchange_rate_timestamp: str = "",
+) -> dict[str, Any]:
+    """Evaluate explainable budget fit using Decimal arithmetic.
+
+    Invariants:
+    - Never silently excludes experts with negotiable or unspecified rates.
+    - Never compares two different currencies unless an explicit FX rate, source,
+      and timestamp are all provided.
+    """
+    org_parsed = parse_monetary_summary(org_budget_summary)
+    exp_parsed = parse_monetary_summary(expert_rate_summary)
+
+    if org_parsed["is_negotiable"] or exp_parsed["is_negotiable"]:
+        return {
+            "status": "negotiable",
+            "comparable": False,
+            "excluded": False,
+            "org_budget": org_parsed,
+            "expert_rate": exp_parsed,
+            "fx_applied": None,
+            "explanation": "Budget or rate is marked negotiable; candidate is retained for human review.",
+        }
+
+    if org_parsed["max_amount"] is None or exp_parsed["min_amount"] is None:
+        return {
+            "status": "unspecified",
+            "comparable": False,
+            "excluded": False,
+            "org_budget": org_parsed,
+            "expert_rate": exp_parsed,
+            "fx_applied": None,
+            "explanation": "Budget or rate amount is unspecified; candidate is retained without silent exclusion.",
+        }
+
+    org_cur = org_parsed["currency"]
+    exp_cur = exp_parsed["currency"]
+    if not org_cur or not exp_cur:
+        return {
+            "status": "currency_missing",
+            "comparable": False,
+            "excluded": False,
+            "org_budget": org_parsed,
+            "expert_rate": exp_parsed,
+            "fx_applied": None,
+            "explanation": "Currency code missing on budget or rate; amounts cannot be safely compared.",
+        }
+
+    org_max = Decimal(org_parsed["max_amount"])
+    exp_min = Decimal(exp_parsed["min_amount"])
+    fx_applied: dict[str, str] | None = None
+
+    if org_cur != exp_cur:
+        fx_src = (exchange_rate_source or "").strip()
+        fx_ts = (exchange_rate_timestamp or "").strip()
+        if exchange_rate_to_org_currency is None or not fx_src or not fx_ts:
+            return {
+                "status": "currency_mismatch",
+                "comparable": False,
+                "excluded": False,
+                "org_budget": org_parsed,
+                "expert_rate": exp_parsed,
+                "fx_applied": None,
+                "explanation": (
+                    f"Cannot compare {exp_cur} against {org_cur} without an explicit exchange rate, source, and timestamp."
+                ),
+            }
+        try:
+            fx_rate = Decimal(str(exchange_rate_to_org_currency))
+        except InvalidOperation:
+            return {
+                "status": "currency_mismatch",
+                "comparable": False,
+                "excluded": False,
+                "org_budget": org_parsed,
+                "expert_rate": exp_parsed,
+                "fx_applied": None,
+                "explanation": "Supplied exchange rate is invalid; cross-currency comparison skipped.",
+            }
+        if not fx_rate.is_finite() or fx_rate <= 0:
+            return {
+                "status": "currency_mismatch",
+                "comparable": False,
+                "excluded": False,
+                "org_budget": org_parsed,
+                "expert_rate": exp_parsed,
+                "fx_applied": None,
+                "explanation": "Supplied exchange rate must be finite and strictly positive.",
+            }
+        exp_min = exp_min * fx_rate
+        fx_applied = {
+            "from_currency": exp_cur,
+            "to_currency": org_cur,
+            "rate": str(fx_rate),
+            "source": fx_src,
+            "timestamp": fx_ts,
+        }
+
+    if exp_min <= org_max:
+        return {
+            "status": "compatible",
+            "comparable": True,
+            "excluded": False,
+            "org_budget": org_parsed,
+            "expert_rate": exp_parsed,
+            "fx_applied": fx_applied,
+            "explanation": f"Expected rate ({exp_min} {org_cur}) is within stated budget ceiling ({org_max} {org_cur}).",
+        }
+    return {
+        "status": "above_budget",
+        "comparable": True,
+        "excluded": False,
+        "org_budget": org_parsed,
+        "expert_rate": exp_parsed,
+        "fx_applied": fx_applied,
+        "explanation": (
+            f"Minimum expected rate ({exp_min} {org_cur}) exceeds stated budget ceiling ({org_max} {org_cur}); retained for negotiation."
+        ),
+    }
 
 
 def _collect_incident_service_context(
@@ -191,6 +368,10 @@ def match_experts_for_incident_or_collaboration(
     availability_status: str | None = None,
     include_unavailable: bool = False,
     include_weak: bool = False,
+    budget_summary: str | None = None,
+    exchange_rate_to_org_currency: Decimal | str | None = None,
+    exchange_rate_source: str = "",
+    exchange_rate_timestamp: str = "",
     limit: int = 25,
     resource_access_policy: ResourceAccessPolicy | None = None,
 ) -> dict[str, Any]:
@@ -552,6 +733,24 @@ def match_experts_for_incident_or_collaboration(
         # Annotate completion count onto instance for serializer consumption
         expert._completed_collaborations_count = completed_count  # type: ignore[attr-defined]
 
+        effective_budget_summary = (
+            budget_summary
+            if budget_summary is not None
+            else (collab.budget_summary if collab is not None else "")
+        )
+        budget_eval = evaluate_budget_compatibility(
+            org_budget_summary=effective_budget_summary,
+            expert_rate_summary=getattr(expert, "hourly_rate_summary", "")
+            or getattr(expert, "rate_summary", ""),
+            exchange_rate_to_org_currency=exchange_rate_to_org_currency,
+            exchange_rate_source=exchange_rate_source,
+            exchange_rate_timestamp=exchange_rate_timestamp,
+        )
+        if budget_eval["status"] == "compatible":
+            reasons.append(budget_eval["explanation"])
+        elif budget_eval["status"] in {"above_budget", "currency_mismatch", "currency_missing"}:
+            warnings.append(budget_eval["explanation"])
+
         results.append(
             {
                 "expert_obj": expert,
@@ -566,6 +765,7 @@ def match_experts_for_incident_or_collaboration(
                     "experience": experience_score,
                     "availability": availability_score,
                 },
+                "budget_compatibility": budget_eval,
                 "matched_verified_skills": matched_verified,
                 "matched_unverified_skills": matched_unverified,
                 "missing_skills": missing_skills,
@@ -631,6 +831,11 @@ def match_experts_for_incident_or_collaboration(
             "minimum_experience_years": effective_min_exp,
             "require_verified_skills": effective_require_verified,
             "availability_filter": norm_avail,
+            "budget_summary": (
+                budget_summary
+                if budget_summary is not None
+                else (collab.budget_summary if collab is not None else "")
+            ),
         },
         "results": results,
     }

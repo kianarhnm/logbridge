@@ -239,6 +239,12 @@ export const SecurityOperationsConsole: React.FC<SecurityOperationsConsoleProps>
       {/* Header & Honest Simulation Disclosure */}
       <header className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pb-5 border-b border-[var(--border-subtle)]">
         <div className="space-y-1.5 max-w-3xl">
+          <div
+            role="note"
+            className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-900 dark:text-amber-200"
+          >
+            <span>HyperShop Interactive SOC Simulation — Synthetic Data / No Production Access</span>
+          </div>
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--text-secondary)]">
             <span className="font-semibold text-amber-800 dark:text-amber-300">
               SIMULATED LIVE

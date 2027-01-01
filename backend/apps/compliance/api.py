@@ -644,7 +644,36 @@ class RegulatorySourceVerifyView(APIView):
             )
         serializer = RegulatorySourceVerifySerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        checksum = serializer.validated_data["document_checksum_sha256"].lower()
+        checksum = serializer.validated_data["document_checksum_sha256"].strip().lower()
+        incoming_clause = serializer.validated_data.get("exact_clause", "").strip()
+        incoming_reference = serializer.validated_data.get("source_reference", "").strip()
+        resolved_clause = incoming_clause or (src.exact_clause or "").strip()
+        resolved_reference = incoming_reference or (src.source_reference or "").strip()
+        resolved_version = (src.version or "").strip()
+
+        if len(checksum) != 64 or any(ch not in "0123456789abcdef" for ch in checksum):
+            raise ValidationError(
+                {"document_checksum_sha256": ["SHA-256 checksum must be exactly 64 hexadecimal characters."]}
+            )
+        if not resolved_reference.lower().startswith("https://"):
+            raise ValidationError(
+                {
+                    "source_reference": [
+                        "Cannot verify a regulatory source with a checksum alone. "
+                        "Provide an official https:// source reference URL."
+                    ]
+                }
+            )
+        if not resolved_clause and not resolved_version:
+            raise ValidationError(
+                {
+                    "exact_clause": [
+                        "Cannot verify a regulatory source with a checksum alone. "
+                        "Provide an exact clause reference or official document version."
+                    ]
+                }
+            )
+
         ok, msg = can_activate_regulatory_control(
             verification_status="verified",
             document_checksum=checksum,
@@ -654,10 +683,8 @@ class RegulatorySourceVerifyView(APIView):
             raise ValidationError({"verification_status": [msg]})
         with transaction.atomic():
             src.document_checksum_sha256 = checksum
-            if serializer.validated_data["exact_clause"].strip():
-                src.exact_clause = serializer.validated_data["exact_clause"].strip()
-            if serializer.validated_data["source_reference"].strip():
-                src.source_reference = serializer.validated_data["source_reference"].strip()
+            src.exact_clause = resolved_clause
+            src.source_reference = resolved_reference
             src.verification_status = RegulatorySource.VerificationStatus.VERIFIED
             src.verified_by = request.user
             src.verified_at = timezone.now()
@@ -670,7 +697,11 @@ class RegulatorySourceVerifyView(APIView):
             target_id=src.id,
             outcome=AuthorizationAuditLog.Outcome.SUCCESS,
             correlation_id=_corr_id(request),
-            metadata={"document_checksum_sha256": checksum},
+            metadata={
+                "document_checksum_sha256": checksum,
+                "source_reference": resolved_reference,
+                "exact_clause": resolved_clause,
+            },
         )
         return Response(RegulatorySourceSerializer(src).data)
 

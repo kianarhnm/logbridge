@@ -210,6 +210,13 @@ jobs:
           set -euo pipefail
           ruff check --output-format=full . 2>&1 | tee test-results/ruff.log
 
+      - name: 8b. Run Ruff static checks on Django migrations
+        id: ruff-migrations
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          ruff check --no-cache --exclude .venv,venv --select F,B,DJ,UP --output-format=full apps/*/migrations/ 2>&1 | tee test-results/ruff-migrations.log
+
       - name: Write verification summary
         if: always()
         env:
@@ -221,6 +228,7 @@ jobs:
           OUTCOME_CHANGES: ${{ steps.pytest-changes.outcome }}
           OUTCOME_RELATED: ${{ steps.pytest-related.outcome }}
           OUTCOME_RUFF: ${{ steps.ruff.outcome }}
+          OUTCOME_RUFF_MIG: ${{ steps.ruff-migrations.outcome }}
         run: |
           {
             echo "## Backend PostgreSQL 16 Verification Summary"
@@ -235,6 +243,7 @@ jobs:
             echo "| 6 | Focused Change Impact & Related Changes tests | \`${OUTCOME_CHANGES:-skipped}\` |"
             echo "| 7 | Related incident, observability & RBAC tests | \`${OUTCOME_RELATED:-skipped}\` |"
             echo "| 8 | Ruff static checks | \`${OUTCOME_RUFF:-skipped}\` |"
+            echo "| 8b | Ruff migration checks | \`${OUTCOME_RUFF_MIG:-skipped}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload verification reports and logs
